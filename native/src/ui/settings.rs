@@ -1,6 +1,10 @@
+pub(super) mod list;
+
 use super::*;
 use crate::config::wireguard::list as csv;
+use crate::themes::SettingsItem;
 use crate::{APP_NAME, DISPLAY_VERSION};
+use list::Badge;
 
 fn flag(s: State, title: &'static str, detail: &'static str, key: &'static str, app: bool) -> View {
     let get = move || {
@@ -12,10 +16,10 @@ fn flag(s: State, title: &'static str, detail: &'static str, key: &'static str, 
             }
         })
     };
-    setting(
+    list::item(
         title,
         detail,
-        toggle(title, get, move || {
+        list::switch(title, get, move || {
             let patch = json!({key:!get()});
             s.change(if app {
                 Change::Settings(patch)
@@ -34,45 +38,26 @@ fn nested(
     detail: &'static str,
 ) -> View {
     let get = move || s.config().is_some_and(|c| c.control[group][key] == true);
-    setting(
+    list::item(
         title,
         detail,
-        toggle(title, get, move || {
+        list::switch(title, get, move || {
             s.change(Change::Set(json!({group:{key:!get()}})))
         }),
     )
 }
 
-fn chips(
+fn core_picker<const N: usize>(
     s: State,
-    choices: &'static [(&'static str, &'static str)],
     key: &'static str,
-    app: bool,
+    choices: [(&'static str, &'static str); N],
 ) -> View {
-    row()
-        .flex_wrap()
-        .children(choices.iter().copied().map(|(id, title)| {
-            chip(
-                title,
-                move || {
-                    s.config().is_some_and(|c| {
-                        if app {
-                            c.app[key] == id
-                        } else {
-                            c.control[key] == id
-                        }
-                    })
-                },
-                move || {
-                    let patch = json!({key:id});
-                    s.change(if app {
-                        Change::Settings(patch)
-                    } else {
-                        Change::Set(patch)
-                    })
-                },
-            )
-        }))
+    list::picker(
+        choices,
+        move |id| s.config().is_some_and(|c| c.control[key] == id),
+        move |id| s.change(Change::Set(json!({key:id}))),
+        || false,
+    )
 }
 
 fn edit_control(s: State) -> View {
@@ -97,7 +82,7 @@ fn smart_settings(s: State) -> View {
         return view();
     }
     let id = s.config().unwrap().current().to_owned();
-    let mut panel = section("Smart 组").child(secondary(
+    let mut panel = list::form().child(secondary(
         "倍率越大越优先。容差内保留原节点。实际出口请查看连接。",
     ));
     for g in groups.iter() {
@@ -150,7 +135,7 @@ fn smart_settings(s: State) -> View {
                     .child(button("恢复订阅值", restore)),
             );
     }
-    panel
+    list::group("Smart 组", panel)
 }
 
 pub(super) fn check_report(s: State) -> View {
@@ -238,64 +223,67 @@ fn maintenance(s: State) -> View {
             s.confirm(title, message, Action::Maintain(operation.clone()))
         }));
     }
-    section("内核维护").child(actions)
+    list::group("内核维护", list::form().child(actions))
 }
 
 fn network_tools(s: State) -> View {
     use crate::engine::maintenance::Maintenance::*;
     let servers = signal(String::new());
-    section("DNS 与网络维护")
-        .child(
-            row()
-                .flex_wrap()
-                .child(button("清除 DNS 缓存", move || {
-                    s.send(Action::Maintain(ClearDns))
-                }))
-                .child(button("重置上游连接", move || {
-                    s.send(Action::Maintain(ResetResolvers))
-                }))
-                .child(button("清空 Fake IP", move || {
-                    s.confirm(
-                        "清空 Fake IP 映射",
-                        "已缓存的地址可能暂时无法访问，应用需要重新解析域名。",
-                        Action::Maintain(FlushFakeIp),
-                    )
-                })),
-        )
-        .child(field(
-            "临时系统 DNS",
-            "可选，IP:端口，多个用逗号分隔",
-            servers,
-            false,
-        ))
-        .child(secondary(
-            "仅通知当前内核，留空保留现有 DNS。重启内核可恢复系统自动识别。",
-        ))
-        .child(
-            row()
-                .flex_wrap()
-                .children([false, true].map(move |interface| {
-                    let label = if interface {
-                        "切换网络并断开连接"
-                    } else {
-                        "刷新网络信息"
-                    };
-                    button(label, move || {
+    list::group(
+        "DNS 与网络维护",
+        list::form()
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(button("清除 DNS 缓存", move || {
+                        s.send(Action::Maintain(ClearDns))
+                    }))
+                    .child(button("重置上游连接", move || {
+                        s.send(Action::Maintain(ResetResolvers))
+                    }))
+                    .child(button("清空 Fake IP", move || {
                         s.confirm(
-                            label,
-                            if interface {
-                                "关闭内核全部连接、重置出站会话和 DNS 缓存，并更新网络信息。"
-                            } else {
-                                "刷新内核的网络接口信息、DNS 上游连接和解析缓存。"
-                            },
-                            Action::Maintain(Network {
-                                servers: servers.get_untracked(),
-                                interface,
-                            }),
+                            "清空 Fake IP 映射",
+                            "已缓存的地址可能暂时无法访问，应用需要重新解析域名。",
+                            Action::Maintain(FlushFakeIp),
                         )
-                    })
-                })),
-        )
+                    })),
+            )
+            .child(field(
+                "临时系统 DNS",
+                "可选，IP:端口，多个用逗号分隔",
+                servers,
+                false,
+            ))
+            .child(secondary(
+                "仅通知当前内核，留空保留现有 DNS。重启内核可恢复系统自动识别。",
+            ))
+            .child(
+                row()
+                    .flex_wrap()
+                    .children([false, true].map(move |interface| {
+                        let label = if interface {
+                            "切换网络并断开连接"
+                        } else {
+                            "刷新网络信息"
+                        };
+                        button(label, move || {
+                            s.confirm(
+                                label,
+                                if interface {
+                                    "关闭内核全部连接、重置出站会话和 DNS 缓存，并更新网络信息。"
+                                } else {
+                                    "刷新内核的网络接口信息、DNS 上游连接和解析缓存。"
+                                },
+                                Action::Maintain(Network {
+                                    servers: servers.get_untracked(),
+                                    interface,
+                                }),
+                            )
+                        })
+                    })),
+            ),
+    )
 }
 
 fn core(s: State) -> View {
@@ -315,71 +303,78 @@ fn core(s: State) -> View {
     }
     scrolled(
         stack()
-            .child(
-                section("Concord")
+            .child(list::group(
+                "内核与配置",
+                list::form()
                     .child(cores::status(s))
-                    .child(flag(
-                        s,
-                        "Smart 自动覆写",
-                        "自动转换测速和负载均衡组",
-                        "enableSmartOverride",
-                        true,
-                    ))
+                    .child(flag(s, "Smart 自动覆写", "自动转换测速和负载均衡组", "enableSmartOverride", true))
                     .child(edit_control(s))
                     .child(capabilities(s)),
-            )
+            ))
             .child(check_report(s))
             .child(when(
                 move || !s.diagnostics.with(Vec::is_empty),
                 move || {
-                    section("内核运行诊断")
-                        .child(secondary(move || {
-                            s.summary
-                                .with(|summary| format!("常驻内存    {}", bytes(summary.memory)))
-                        }))
-                        .child(dynamic_view(move || {
-                            view()
-                                .gap_2()
-                                .children(s.diagnostics.get().into_iter().map(secondary))
-                        }))
+                    list::group(
+                        "内核运行诊断",
+                        list::form()
+                            .child(secondary(move || {
+                                s.summary.with(|summary| format!("常驻内存    {}", bytes(summary.memory)))
+                            }))
+                            .child(dynamic_view(move || {
+                                view().gap_2().children(s.diagnostics.get().into_iter().map(secondary))
+                            })),
+                    )
                 },
             ))
             .child(when(
                 move || s.running(),
                 move || {
-                    section("节点诊断").child(
-                        row().flex_wrap()
-                            .child(field("节点或代理组", "运行配置中的名称", node, false).flex_1().min_w(px(148.)))
-                            .child(
-                                button("查看定义", move || {
-                                    s.confirm(
-                                        "查看节点定义",
-                                        "将显示此节点的明文配置，可能包含密码和密钥。",
-                                        Action::Profile(
-                                            crate::engine::profiles::Request::Definition(
+                    list::group(
+                        "节点诊断",
+                        list::form().child(
+                            row()
+                                .flex_wrap()
+                                .child(field("节点或代理组", "运行配置中的名称", node, false).flex_1().min_w(px(148.)))
+                                .child(
+                                    button("查看定义", move || {
+                                        s.confirm(
+                                            "查看节点定义",
+                                            "将显示此节点的明文配置，可能包含密码和密钥。",
+                                            Action::Profile(crate::engine::profiles::Request::Definition(
                                                 node.get_untracked().trim().to_owned(),
-                                            ),
-                                        ),
-                                    )
-                                })
-                                .disabled(move || node.with(|n| n.trim().is_empty())),
-                            )
-                            .children([false,true].map(move|services|{
-                                let label=if services{"检查服务"}else{"探测出口 IP"};
-                                button(label,move||{
-                                    let proxy=node.get_untracked().trim().to_owned();
-                                    let target=if services{"内核内置的 13 项外部服务"}else{"外部 IP 查询服务"};
-                                    s.confirm(label,format!("将通过「{proxy}」访问{target}。结果仅代表指定出口，概览页仍按实际分流探测。"),Action::Tool(crate::engine::tools::Tool::Probe{proxy,services}));
-                                }).disabled(move||node.with(|n|n.trim().is_empty()))
-                            })),
+                                            )),
+                                        )
+                                    })
+                                    .disabled(move || node.with(|n| n.trim().is_empty())),
+                                )
+                                .children([false, true].map(move |services| {
+                                    let label = if services { "检查服务" } else { "探测出口 IP" };
+                                    button(label, move || {
+                                        let proxy = node.get_untracked().trim().to_owned();
+                                        let target = if services {
+                                            "内核内置的 13 项外部服务"
+                                        } else {
+                                            "外部 IP 查询服务"
+                                        };
+                                        s.confirm(
+                                            label,
+                                            format!("将通过「{proxy}」访问{target}。结果仅代表指定出口，概览页仍按实际分流探测。"),
+                                            Action::Tool(crate::engine::tools::Tool::Probe { proxy, services }),
+                                        );
+                                    })
+                                    .disabled(move || node.with(|n| n.trim().is_empty()))
+                                })),
+                        ),
                     )
                 },
             ))
             .child(mitm::settings(s))
             .child(when(move || s.running(), move || maintenance(s)))
             .child(smart_settings(s))
-            .child(
-                section("监听端口")
+            .child(list::group(
+                "监听端口",
+                list::form()
                     .child(secondary("端口设为 0 时关闭对应入口。"))
                     .child(listeners)
                     .child(row().child(primary_button("应用端口", move || {
@@ -393,62 +388,40 @@ fn core(s: State) -> View {
                         }
                         s.change(Change::Set(patch));
                     }))),
-            )
-            .child(
-                section("常规")
-                    .child(flag(
-                        s,
-                        "允许局域网连接",
-                        "开启后请在内核 YAML 中检查认证和来源限制",
-                        "allow-lan",
-                        false,
-                    ))
-                    .child(flag(s, "IPv6", "允许解析和使用 IPv6 地址", "ipv6", false))
-                    .child(flag(
-                        s,
-                        "统一延迟",
-                        "使用相同的延迟计算方式",
-                        "unified-delay",
-                        false,
-                    ))
-                    .child(flag(
-                        s,
-                        "TCP 并发",
-                        "同时尝试目标的多个地址",
-                        "tcp-concurrent",
-                        false,
-                    ))
-                    .child(setting(
+            ))
+            .child(list::group(
+                "常规",
+                list::rows([
+                    flag(s, "允许局域网连接", "开启后请在内核 YAML 中检查认证和来源限制", "allow-lan", false),
+                    flag(s, "IPv6", "允许解析和使用 IPv6 地址", "ipv6", false),
+                    flag(s, "统一延迟", "使用相同的延迟计算方式", "unified-delay", false),
+                    flag(s, "TCP 并发", "同时尝试目标的多个地址", "tcp-concurrent", false),
+                    list::item(
                         "进程识别",
                         "选择始终识别，可在连接页按应用筛选新连接。",
-                        chips(
+                        core_picker(
                             s,
-                            &[
-                                ("strict", "按规则"),
-                                ("always", "始终识别"),
-                                ("off", "关闭"),
-                            ],
                             "find-process-mode",
-                            false,
+                            [("strict", "按规则"), ("always", "始终识别"), ("off", "关闭")],
                         ),
-                    ))
-                    .child(setting(
+                    ),
+                    list::item(
                         "日志级别",
                         "日志文件保存在数据目录的 logs/core.log，静默时停止记录。",
-                        chips(
+                        core_picker(
                             s,
-                            &[
+                            "log-level",
+                            [
                                 ("debug", "调试"),
                                 ("info", "信息"),
                                 ("warning", "警告"),
                                 ("error", "错误"),
                                 ("silent", "静默"),
                             ],
-                            "log-level",
-                            false,
                         ),
-                    )),
-            ),
+                    ),
+                ]),
+            )),
     )
 }
 
@@ -458,6 +431,19 @@ fn join(v: &Value, key: &str) -> String {
         .filter_map(Value::as_str)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn network_switch(s: State, page: Page, title: &'static str) -> View {
+    row()
+        .child(secondary(move || s.feedback.switch_progress(page)))
+        .child(
+            list::switch(
+                title,
+                move || s.switch_on(page),
+                move || s.toggle_switch(page),
+            )
+            .disabled(move || s.feedback.switches_locked()),
+        )
 }
 
 fn tun_routes(s: State) -> View {
@@ -472,12 +458,11 @@ fn tun_routes(s: State) -> View {
         s.config()
             .is_some_and(|c| c.control["tun"]["auto-redirect"] == true)
     };
-    view()
-        .gap_2()
-        .child(setting(
+    list::rows([
+        list::item(
             "自动路由",
             "关闭时同时关闭自动重定向",
-            toggle("自动路由", route, move || {
+            list::switch("自动路由", route, move || {
                 let tun = if route() {
                     json!({"auto-route":false,"auto-redirect":false})
                 } else {
@@ -485,15 +470,16 @@ fn tun_routes(s: State) -> View {
                 };
                 s.change(Change::Set(json!({"tun":tun})))
             }),
-        ))
-        .child(setting(
+        ),
+        list::item(
             "自动重定向",
             "通过 nftables 或 iptables 重定向 TCP 流量，需要开启自动路由",
-            toggle("自动重定向", redirect, move || {
+            list::switch("自动重定向", redirect, move || {
                 s.change(Change::Set(json!({"tun":{"auto-redirect":!redirect()}})))
             })
             .disabled(move || !route() && !redirect()),
-        ))
+        ),
+    ])
 }
 
 fn tun(s: State) -> View {
@@ -502,25 +488,60 @@ fn tun(s: State) -> View {
     let device = signal(string(cfg, "device").to_owned());
     let mtu = signal(cfg["mtu"].to_string());
     let exclude = signal(join(cfg, "route-exclude-address"));
-    scrolled(stack()
-        .child(section("TUN")
-            .child(setting("虚拟网卡","通过虚拟网卡和系统路由接管流量",network_toggle(s, Page::Tun, "虚拟网卡")))
-            .child(setting("拥塞控制","跟随配置时沿用订阅或内核默认值",row().flex_wrap().children(["","cubic","reno","bbr"].map(|cc|chip(if cc.is_empty(){"跟随配置"}else{cc},
-                move||s.config().is_some_and(|c|string(&c.control["tun"],"congestion-controller")==cc),
-                move||s.change(Change::Set(json!({"tun":{"congestion-controller":(!cc.is_empty()).then_some(cc)}}))))))))
-            .child(tun_routes(s))
-            .child(nested(s,"tun","auto-detect-interface","自动检测出口","跟随默认网络接口")))
-        .child(section("接口配置")
-            .child(row().child(field("设备名","设备名",device,false).flex_1()).child(field("MTU","1500",mtu,false).flex_1()))
-            .child(field("额外排除网段","以逗号分隔的 IPv4 或 IPv6 CIDR",exclude,false))
-            .child(secondary("配置生成时会合并订阅和覆写中的排除网段。"))
-            .child(row().child(primary_button("应用设置",move||{
-                let Ok(mtu)=mtu.get_untracked().trim().parse::<u16>() else{s.error("请输入有效 MTU".into());return};
-                let nets=csv(&exclude.get_untracked());
-                if mtu<576 || nets.iter().any(|n|n.parse::<ipnet::IpNet>().is_err()){s.error("请检查 MTU 和排除网段格式".into());return}
-                s.change(Change::Set(json!({"tun":{"device":device.get_untracked(),"mtu":mtu,"route-exclude-address":nets}})))
-            }))))
-        .child(edit_control(s)))
+    scrolled(
+        stack()
+            .child(list::group(
+                "TUN",
+                list::rows([
+                    list::item(
+                        "虚拟网卡",
+                        "通过虚拟网卡和系统路由接管流量",
+                        network_switch(s, Page::Tun, "虚拟网卡"),
+                    ),
+                    list::item(
+                        "拥塞控制",
+                        "跟随配置时沿用订阅或内核默认值",
+                        list::picker(
+                            [("", "跟随配置"), ("cubic", "cubic"), ("reno", "reno"), ("bbr", "bbr")],
+                            move |cc| s.config().is_some_and(|c| string(&c.control["tun"], "congestion-controller")==cc),
+                            move |cc| {
+                                let value = (!cc.is_empty()).then_some(cc);
+                                s.change(Change::Set(json!({"tun":{"congestion-controller":value}})))
+                            },
+                            || false,
+                        ),
+                    ),
+                    tun_routes(s),
+                    nested(s, "tun", "auto-detect-interface", "自动检测出口", "跟随默认网络接口"),
+                ]),
+            ))
+            .child(list::group(
+                "接口配置",
+                list::form()
+                    .child(
+                        row()
+                            .child(field("设备名", "设备名", device, false).flex_1())
+                            .child(field("MTU", "1500", mtu, false).flex_1()),
+                    )
+                    .child(field("额外排除网段", "以逗号分隔的 IPv4 或 IPv6 CIDR", exclude, false))
+                    .child(secondary("配置生成时会合并订阅和覆写中的排除网段。"))
+                    .child(row().child(primary_button("应用设置", move || {
+                        let Ok(mtu) = mtu.get_untracked().trim().parse::<u16>() else {
+                            s.error("请输入有效 MTU".into());
+                            return;
+                        };
+                        let nets = csv(&exclude.get_untracked());
+                        if mtu < 576 || nets.iter().any(|n| n.parse::<ipnet::IpNet>().is_err()) {
+                            s.error("请检查 MTU 和排除网段格式".into());
+                            return;
+                        }
+                        s.change(Change::Set(
+                            json!({"tun":{"device":device.get_untracked(),"mtu":mtu,"route-exclude-address":nets}}),
+                        ))
+                    }))),
+            ))
+            .child(edit_control(s)),
+    )
 }
 
 fn proxy(s: State) -> View {
@@ -533,113 +554,118 @@ fn proxy(s: State) -> View {
             .is_some_and(|c| c.app["sysProxy"]["mode"] == "auto")
     };
     let locked = move || !cfg!(target_os = "macos") && s.system_proxy();
-    let mode = row().children(
-        [("manual", "手动代理"), ("auto", "PAC")].map(|(key, title)| {
-            chip(
-                title,
-                move || pac() == (key == "auto"),
-                move || s.change(Change::Settings(json!({"sysProxy":{"mode":key}}))),
-            )
-            .disabled(locked)
-        }),
+    let mode = list::picker(
+        [("manual", "手动代理"), ("auto", "PAC")],
+        move |key| pac() == (key == "auto"),
+        move |key| s.change(Change::Settings(json!({"sysProxy":{"mode":key}}))),
+        locked,
     );
-    let status = dynamic(move || {
+    let status = dynamic_view(move || {
         if s.system_proxy() {
-            setting(
+            list::item(
                 "代理开关",
                 if cfg!(target_os = "macos") {
                     "切换方式或保存配置后立即生效。"
                 } else {
                     "关闭后可更改代理方式和配置。"
                 },
-                network_toggle(s, Page::Proxy, "系统代理"),
+                network_switch(s, Page::Proxy, "系统代理"),
             )
         } else if !s.config().is_some_and(|c| c.has_profile()) {
-            setting(
+            list::item(
                 "代理开关",
                 "选择订阅后可用。",
                 button("管理订阅", move || s.goto(Page::Profiles)),
             )
         } else if s.mixed_port().is_none() {
-            setting(
+            list::item(
                 "代理开关",
                 "请在「监听端口」中将 mixed-port 设为 1 至 65535。",
                 button("设置混合端口", move || s.goto(Page::Core)),
             )
         } else {
-            setting(
+            list::item(
                 "代理开关",
                 "退出应用时自动关闭。",
-                network_toggle(s, Page::Proxy, "系统代理"),
+                network_switch(s, Page::Proxy, "系统代理"),
             )
         }
     });
     scrolled(
         stack()
             .child(
-                section("系统代理")
-                    .child(status)
-                    .child(setting("方式", "", mode))
-                    .child(when(
-                        move || s.mixed_port().is_some(),
-                        move || {
-                            secondary(move || {
-                                format!(
-                                    "代理地址   127.0.0.1:{}",
-                                    s.mixed_port().unwrap_or_default()
-                                )
-                            })
-                        },
-                    ))
-                    .child(when(
-                        || cfg!(target_os = "macos"),
-                        || secondary("macOS 的手动代理和 PAC 由随 PKG 安装的网络服务设置。"),
-                    )),
+                list::group(
+                    "代理模式",
+                    list::rows([status, list::item("方式", "", mode)]),
+                )
+                .child(when(
+                    move || s.mixed_port().is_some(),
+                    move || {
+                        list::note(move || {
+                            format!(
+                                "代理地址   127.0.0.1:{}",
+                                s.mixed_port().unwrap_or_default()
+                            )
+                        })
+                    },
+                ))
+                .child(when(
+                    || cfg!(target_os = "macos"),
+                    || list::note("macOS 的手动代理和 PAC 由随 PKG 安装的网络服务设置。"),
+                )),
             )
             .child(
                 when(pac, move || {
-                    section("PAC 自动配置")
-                        .child(secondary(
-                            "脚本支持 %mixed-port% 占位符，留空使用内置脚本。",
-                        ))
-                        .child(
-                            area(
-                                "PAC 脚本",
-                                "function FindProxyForURL(url, host) { … }",
-                                script,
+                    list::group(
+                        "PAC 自动配置",
+                        list::form()
+                            .child(secondary(
+                                "脚本支持 %mixed-port% 占位符，留空使用内置脚本。",
+                            ))
+                            .child(
+                                area(
+                                    "PAC 脚本",
+                                    "function FindProxyForURL(url, host) { … }",
+                                    script,
+                                )
+                                .h(px(146.))
+                                .flex_none(),
                             )
-                            .h(px(146.))
-                            .flex_none(),
-                        )
-                        .child(
-                            row().child(
-                                primary_button("保存 PAC 脚本", move || {
-                                    s.change(Change::Settings(
-                                        json!({"sysProxy":{"pacScript":script.get_untracked()}}),
-                                    ))
-                                })
-                                .disabled(locked),
+                            .child(
+                                row().child(
+                                    primary_button("保存 PAC 脚本", move || {
+                                        let value = script.get_untracked();
+                                        s.change(Change::Settings(
+                                            json!({"sysProxy":{"pacScript":value}}),
+                                        ))
+                                    })
+                                    .disabled(locked),
+                                ),
                             ),
-                        )
+                    )
                 })
                 .otherwise(move || {
-                    section("代理例外")
-                        .child(field(
-                            "绕过代理的地址",
-                            "用逗号分隔，留空使用默认值",
-                            bypass,
-                            false,
-                        ))
-                        .child(
-                            row().child(
-                                primary_button("保存例外", move || {
-                                    s.change(Change::Settings(
-                                        json!({"sysProxy":{"bypass":csv(&bypass.get_untracked())}}),
-                                    ))
-                                })
-                                .disabled(locked),
+                    list::group(
+                        "代理例外",
+                        list::form()
+                            .child(field(
+                                "绕过代理的地址",
+                                "用逗号分隔，留空使用默认值",
+                                bypass,
+                                false,
+                            ))
+                            .child(
+                                row().child(
+                                    primary_button("保存例外", move || {
+                                        let value = csv(&bypass.get_untracked());
+                                        s.change(Change::Settings(
+                                            json!({"sysProxy":{"bypass":value}}),
+                                        ))
+                                    })
+                                    .disabled(locked),
+                                ),
                             ),
-                        )
+                    )
                 }),
             ),
     )
@@ -652,67 +678,76 @@ fn dns(s: State) -> View {
     let record = signal("A");
     scrolled(
         stack()
-            .child(
-                section("DNS 覆写")
+            .child(list::group(
+                "DNS 覆写",
+                view()
                     .child(when(
                         move || s.dns_activity.with(|idx| !idx.is_empty()),
-                        move || secondary(move || s.dns_activity.with(|idx|format!("最近查询（60 秒内）\n{}", idx.recent()))),
+                        move || {
+                            secondary(move || {
+                                s.dns_activity
+                                    .with(|idx| format!("最近查询（60 秒内）\n{}", idx.recent()))
+                            })
+                            .pt(px(12.))
+                        },
                     ))
-                    .child(when(move||s.status.with(|v|v.as_ref().is_some_and(|st|st.dns_guarded)),||label("当前订阅提供了独立解析策略。订阅 DNS 保护已生效，内核沿用订阅的 DNS 和 hosts。").text_color(accent())))
-                    .child(flag(
-                        s,
-                        "使用内核 DNS 设置",
-                        "关闭时沿用订阅中的 DNS 和 hosts",
-                        "controlDns",
-                        true,
+                    .child(when(
+                        move || s.status.with(|v| v.as_ref().is_some_and(|st| st.dns_guarded)),
+                        || {
+                            label("当前订阅提供了独立解析策略。订阅 DNS 保护已生效，内核沿用订阅的 DNS 和 hosts。")
+                                .text_color(accent())
+                                .pt(px(12.))
+                        },
                     ))
-                    .child(nested(
-                        s,
-                        "dns",
-                        "enable",
-                        "DNS 服务",
-                        "启用 DNS 覆写时生效",
-                    ))
-                    .child(nested(s, "dns", "ipv6", "IPv6 解析", "返回 AAAA 记录"))
-                    .child(flag(
-                        s,
-                        "使用 nameserver-policy",
-                        "合并自定义解析策略",
-                        "useNameserverPolicy",
-                        true,
-                    ))
-                    .child(flag(
-                        s,
-                        "停用订阅 DNS 保护",
-                        "开启后允许覆盖订阅提供的解析策略，请确认配置相容",
-                        "disableDnsOverrideGuard",
-                        true,
-                    ))
-                    .child(field(
-                        "上游 DNS",
-                        "多个服务器使用逗号分隔",
-                        nameservers,
-                        false,
-                    ))
-                    .child(secondary("保存后替换上游列表。如需同时使用系统 DNS，请在列表中加入 system://。"))
-                    .child(row().child(primary_button("保存上游 DNS", move || {
-                        s.change(Change::Set(
-                            json!({"dns":{"nameserver":csv(&nameservers.get_untracked())}}),
-                        ))
-                    }))),
-            )
-            .child(
-                when(move||s.running(),move||network_tools(s)),
-            )
-            .child(
-                section("DNS 查询")
+                    .child(list::rows([
+                        flag(
+                            s,
+                            "使用内核 DNS 设置",
+                            "关闭时沿用订阅中的 DNS 和 hosts",
+                            "controlDns",
+                            true,
+                        ),
+                        nested(s, "dns", "enable", "DNS 服务", "启用 DNS 覆写时生效"),
+                        nested(s, "dns", "ipv6", "IPv6 解析", "返回 AAAA 记录"),
+                        flag(
+                            s,
+                            "使用 nameserver-policy",
+                            "合并自定义解析策略",
+                            "useNameserverPolicy",
+                            true,
+                        ),
+                        flag(
+                            s,
+                            "停用订阅 DNS 保护",
+                            "开启后允许覆盖订阅提供的解析策略，请确认配置相容",
+                            "disableDnsOverrideGuard",
+                            true,
+                        ),
+                    ]))
+                    .child(list::separator())
+                    .child(
+                        list::form()
+                            .child(field("上游 DNS", "多个服务器使用逗号分隔", nameservers, false))
+                            .child(secondary(
+                                "保存后替换上游列表。如需同时使用系统 DNS，请在列表中加入 system://。",
+                            ))
+                            .child(row().child(primary_button("保存上游 DNS", move || {
+                                s.change(Change::Set(
+                                    json!({"dns":{"nameserver":csv(&nameservers.get_untracked())}}),
+                                ))
+                            }))),
+                    ),
+            ))
+            .child(when(move || s.running(), move || network_tools(s)))
+            .child(list::group(
+                "DNS 查询",
+                list::form()
                     .child(
                         row()
                             .child(input_box("域名", "example.com", query, false).flex_1())
                             .children(
-                                ["A", "AAAA", "CNAME", "TXT"].map(|t| {
-                                    chip(t, move || record.get() == t, move || record.set(t))
-                                }),
+                                ["A", "AAAA", "CNAME", "TXT"]
+                                    .map(|t| chip(t, move || record.get() == t, move || record.set(t))),
                             )
                             .child(
                                 button("查询", move || {
@@ -725,7 +760,7 @@ fn dns(s: State) -> View {
                             ),
                     )
                     .child(label(move || s.dns_result.get())),
-            )
+            ))
             .child(edit_control(s)),
     )
 }
@@ -733,44 +768,46 @@ fn dns(s: State) -> View {
 fn sniffer(s: State) -> View {
     scrolled(
         stack()
-            .child(
-                section("域名嗅探")
-                    .child(flag(
+            .child(list::group(
+                "嗅探规则",
+                list::rows([
+                    flag(
                         s,
                         "覆盖订阅设置",
                         "关闭时使用订阅原有的 sniffer 配置",
                         "controlSniff",
                         true,
-                    ))
-                    .child(nested(
+                    ),
+                    nested(
                         s,
                         "sniffer",
                         "enable",
                         "启用嗅探",
                         "从已接管连接中识别目标域名",
-                    ))
-                    .child(nested(
+                    ),
+                    nested(
                         s,
                         "sniffer",
                         "parse-pure-ip",
                         "处理纯 IP 连接",
                         "尝试为纯 IP 请求补充域名",
-                    ))
-                    .child(nested(
+                    ),
+                    nested(
                         s,
                         "sniffer",
                         "force-dns-mapping",
                         "强制 DNS 映射",
                         "处理已有映射的请求",
-                    ))
-                    .child(nested(
+                    ),
+                    nested(
                         s,
                         "sniffer",
                         "override-destination",
                         "覆盖目标地址",
                         "使用识别出的域名连接目标",
-                    )),
-            )
+                    ),
+                ]),
+            ))
             .child(edit_control(s)),
     )
 }
@@ -783,10 +820,10 @@ fn login(s: State) -> View {
         value.set(launch_at_login().await);
         pending.set(false)
     });
-    setting(
+    list::item(
         "登录时启动",
         "由系统管理，macOS 可能需要在登录项中确认",
-        toggle(
+        list::switch(
             "登录时启动",
             move || value.get(),
             move || {
@@ -807,94 +844,100 @@ fn login(s: State) -> View {
 
 pub(super) fn updates(s: State) -> View {
     use crate::engine::update::{State as Update, release_tag_url, releases_url};
-    section("软件更新")
-        .child(
-            secondary("每次启动自动检查 GitHub 正式版，发现新版本将弹窗提示；仅支持跳过单个版本，下一版本发布时会自动恢复提示。")
-                .text_size(px(12.)),
-        )
-        .child(dynamic(move || {
-            let skipped = s
-                .config()
-                .and_then(|c| c.app["skippedUpdateTag"].as_str().map(str::to_owned))
-                .unwrap_or_default();
-            if skipped.is_empty() {
-                return view();
-            }
-            row()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    secondary(format!("已忽略 {skipped} 的更新弹窗（下一版本将自动提示）"))
-                        .flex_1()
-                        .min_w(px(0.)),
-                )
-                .child(button("恢复提示", move || {
-                    s.change(Change::Settings(json!({"skippedUpdateTag": ""})));
-                }))
-        }))
-        .child(dynamic(move || {
-            let state = s.app_update.get();
-            let message = match &state {
-                Update::Idle => format!("当前版本 {DISPLAY_VERSION}"),
-                Update::Checking => "正在检查 GitHub 发布页…".to_owned(),
-                Update::Current => format!("当前版本 {DISPLAY_VERSION}，暂无更新"),
-                Update::Available { tag, size, .. } => format!("{DISPLAY_VERSION} → {tag}  ·  {}", bytes(*size)),
-                Update::Manual { tag, reason, .. } => format!("发现 {tag}。{reason}"),
-                Update::Downloading(percent) => format!("正在下载更新  {percent}%"),
-                Update::Staging => "校验已通过，正在准备安装…".to_owned(),
-                Update::Ready(tag) => format!("{tag} 已就绪"),
-                Update::Installing => "正在停止内核并安装更新…".to_owned(),
-                Update::Failed(reason) => format!("更新失败。{reason}"),
-            };
-            let target_url = match &state {
-                Update::Available { tag, .. } | Update::Manual { tag, .. } | Update::Ready(tag) => {
-                    release_tag_url(tag)
+    list::group(
+        "软件更新",
+        view()
+            .child(dynamic(move || {
+                let skipped = s.config().and_then(|c| c.app["skippedUpdateTag"].as_str().map(str::to_owned)).unwrap_or_default();
+                if skipped.is_empty() {
+                    return view();
                 }
-                _ => releases_url(),
-            };
-            let color = if matches!(state, Update::Failed(_)) { danger() } else { ink() };
-            let mut actions = row().flex_wrap();
-            match state {
-                Update::Checking | Update::Downloading(_) | Update::Staging => {
-                    actions = actions.child(button("取消更新", move || s.send(Action::CancelAppUpdate)));
-                }
-                Update::Ready(tag) => {
-                    let (button_text, title, detail) = if cfg!(target_os = "macos") {
-                        ("打开安装器", format!("安装 {tag} 并退出"), "应用会关闭自己设置的系统代理、停止内核并退出。请在 macOS 安装器中完成更新，然后重新打开 Clash Club。订阅与设置会保留。")
-                    } else {
-                        ("安装并重启", format!("安装 {tag} 并重启"), "安装时会关闭系统代理并停止内核，连接将中断。订阅与设置会保留，重启后按启动设置运行内核。")
-                    };
-                    actions = actions
-                        .child(primary_button(button_text, move || s.confirm(
-                            title.clone(), detail,
-                            Action::InstallAppUpdate(tag.clone()),
-                        )).disabled(move || s.busy.get()))
-                        .child(button("丢弃更新", move || s.send(Action::CancelAppUpdate)));
-                }
-                Update::Installing => {}
-                _ => {
-                    if matches!(state, Update::Available { .. }) {
-                        actions = actions.child(primary_button("下载更新", move || s.send(Action::DownloadAppUpdate)));
+                row()
+                    .py(px(8.))
+                    .gap(px(8.))
+                    .child(secondary(format!("已忽略 {skipped} 的更新弹窗（下一版本将自动提示）")).flex_1().min_w(px(0.)))
+                    .child(button("恢复提示", move || {
+                        s.change(Change::Settings(json!({"skippedUpdateTag": ""})));
+                    }))
+            }))
+            .child(dynamic(move || {
+                let state = s.app_update.get();
+                let message = match &state {
+                    Update::Idle => format!("当前版本 {DISPLAY_VERSION}"),
+                    Update::Checking => "正在检查 GitHub 发布页…".to_owned(),
+                    Update::Current => format!("当前版本 {DISPLAY_VERSION}，暂无更新"),
+                    Update::Available { tag, size, .. } => format!("{DISPLAY_VERSION} → {tag}  ·  {}", bytes(*size)),
+                    Update::Manual { tag, reason, .. } => format!("发现 {tag}。{reason}"),
+                    Update::Downloading(percent) => format!("正在下载更新  {percent}%"),
+                    Update::Staging => "校验已通过，正在准备安装…".to_owned(),
+                    Update::Ready(tag) => format!("{tag} 已就绪"),
+                    Update::Installing => "正在停止内核并安装更新…".to_owned(),
+                    Update::Failed(reason) => format!("更新失败。{reason}"),
+                };
+                let target_url = match &state {
+                    Update::Available { tag, .. } | Update::Manual { tag, .. } | Update::Ready(tag) => release_tag_url(tag),
+                    _ => releases_url(),
+                };
+                let color = if matches!(state, Update::Failed(_)) { danger() } else { ink() };
+                let mut actions = row().flex_wrap();
+                match state {
+                    Update::Checking | Update::Downloading(_) | Update::Staging => {
+                        actions = actions.child(button("取消更新", move || s.send(Action::CancelAppUpdate)));
                     }
-                    if matches!(state, Update::Available { .. } | Update::Manual { .. }) {
-                        actions = actions.child(button("查看更新说明", move || {
-                            s.panel.set(Some(Panel::AppUpdate));
-                        }));
+                    Update::Ready(tag) => {
+                        let (button_text, title, detail) = if cfg!(target_os = "macos") {
+                            (
+                                "打开安装器",
+                                format!("安装 {tag} 并退出"),
+                                "应用会关闭自己设置的系统代理、停止内核并退出。请在 macOS 安装器中完成更新，然后重新打开 Clash Club。订阅与设置会保留。",
+                            )
+                        } else {
+                            (
+                                "安装并重启",
+                                format!("安装 {tag} 并重启"),
+                                "安装时会关闭系统代理并停止内核，连接将中断。订阅与设置会保留，重启后按启动设置运行内核。",
+                            )
+                        };
+                        actions = actions
+                            .child(
+                                primary_button(button_text, move || s.confirm(title.clone(), detail, Action::InstallAppUpdate(tag.clone())))
+                                    .disabled(move || s.busy.get()),
+                            )
+                            .child(button("丢弃更新", move || s.send(Action::CancelAppUpdate)));
                     }
-                    actions = actions.child(button("检查更新", move || s.send(Action::CheckAppUpdate)));
-                }
-            }
-            view().gap_2()
-                .child(label(message).text_color(color))
-                .child(actions.child(button("GitHub 发布页", move || {
-                    let url = target_url.clone();
-                    spawn(async move {
-                        if !open_url(url.clone()).await {
-                            s.error(format!("无法打开浏览器，请访问 {url}"));
+                    Update::Installing => {}
+                    _ => {
+                        if matches!(state, Update::Available { .. }) {
+                            actions = actions.child(primary_button("下载更新", move || s.send(Action::DownloadAppUpdate)));
                         }
-                    });
-                })))
-        }))
+                        if matches!(state, Update::Available { .. } | Update::Manual { .. }) {
+                            actions = actions.child(button("查看更新说明", move || {
+                                s.panel.set(Some(Panel::AppUpdate));
+                            }));
+                        }
+                        actions = actions.child(button("检查更新", move || s.send(Action::CheckAppUpdate)));
+                    }
+                }
+                list::entry(
+                    Badge::Blue.icon("M3 11a9 9 0 1 1 2 7M3 5v6h6M12 17V7M8 11l4-4 4 4"),
+                    row()
+                        .py(px(9.))
+                        .flex_wrap()
+                        .child(label(message).text_color(color).font_weight(FontWeight::MEDIUM).flex_1().min_w(px(200.)))
+                        .child(actions.child(button("GitHub 发布页", move || {
+                            let url = target_url.clone();
+                            spawn(async move {
+                                if !open_url(url.clone()).await {
+                                    s.error(format!("无法打开浏览器，请访问 {url}"));
+                                }
+                            });
+                        }))),
+                )
+            })),
+    )
+    .child(list::note(
+        "每次启动自动检查 GitHub 正式版，发现新版本时提示。跳过仅对当前版本生效，下一版本会恢复提示。",
+    ))
 }
 
 pub(super) fn update_modal(s: State) -> View {
@@ -1085,29 +1128,36 @@ pub(super) fn update_modal(s: State) -> View {
 }
 
 pub(super) fn appearance(s: State) -> View {
-    chips(
-        s,
-        &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
-        "appTheme",
-        true,
+    list::picker(
+        [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
+        move |id| s.config().is_some_and(|c| c.app["appTheme"] == id),
+        move |id| s.change(Change::Settings(json!({"appTheme":id}))),
+        || false,
     )
 }
 
 fn backup(s: State) -> View {
     let location = s.status.with(|v| v.as_ref().unwrap().root.clone());
-    section("数据与备份")
-        .child(secondary(location.display().to_string()))
-        .child(
+    let path = location.display().to_string();
+    let directory = list::action("打开数据目录", move || {
+        let path = location.clone();
+        spawn(async move {
+            if let Err(e) = open_path(path).await {
+                s.error(e)
+            }
+        });
+    })
+    .child(list::entry(
+        Badge::Blue.icon("M3 7V5h7l2 3h9v11H3ZM3 11h18"),
+        list::item("打开数据目录", path, list::chevron()),
+    ));
+    let local = list::entry(
+        Badge::Amber.icon("M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2"),
+        list::item(
+            "本地备份",
+            "",
             row()
                 .flex_wrap()
-                .child(button("打开数据目录", move || {
-                    let path = location.clone();
-                    spawn(async move {
-                        if let Err(e) = open_path(path).await {
-                            s.error(e)
-                        }
-                    });
-                }))
                 .child(button("导出 ZIP", move || library::backup(s)))
                 .child(button("从目录导入", move || {
                     library::pick(s, "选择旧版数据目录", true, move |p| {
@@ -1119,9 +1169,13 @@ fn backup(s: State) -> View {
                         library::import(s, p)
                     })
                 })),
-        )
-        .child(secondary("ZIP 包含订阅地址、脚本和节点密钥，请妥善保管。"))
-        .child(
+        ),
+    );
+    let cloud = list::entry(
+        Badge::Teal.icon("M7 19a5 5 0 0 1-1-10 7 7 0 0 1 13 1 4.5 4.5 0 0 1-2 9H7Z"),
+        list::item(
+            "WebDAV",
+            "",
             row()
                 .flex_wrap()
                 .child(button("WebDAV 设置", move || {
@@ -1141,58 +1195,111 @@ fn backup(s: State) -> View {
                         Action::Restore,
                     )
                 })),
-        )
+        ),
+    );
+    list::group("数据与备份", list::entries([directory, local, cloud]))
+        .child(list::note("ZIP 包含订阅地址、脚本和节点密钥，请妥善保管。"))
 }
 
-fn general_item(s: State, item: &crate::themes::SettingsItem) -> Option<View> {
-    use crate::themes::{Destination, SettingsItem::*};
-    Some(match item {
-        Appearance => setting("外观", "", appearance(s)),
-        Link(Destination::Builtin(Page::Themes)) => {
-            let link = setting(
-                "主题",
+fn link(s: State, page: Page) -> View {
+    let title = s.themes.title(page);
+    let badge = match page {
+        Page::Plugins => Badge::Amber,
+        Page::Themes => Badge::Teal,
+        Page::ThemeSettings => Badge::Violet,
+        _ => Badge::Blue,
+    };
+    let (target, content) = if page == Page::Themes {
+        let name = s.themes.current(|p| p.name.clone());
+        (
+            list::action("打开主题商店", move || s.goto(page)),
+            list::item(
+                title,
                 "切换界面布局，导入或编写 JS 主题插件",
-                button("打开主题商店", move || s.goto(Page::Themes)),
-            );
-            if s.themes.current(|p| p.builtin()) {
-                view()
-                    .gap(px(10.))
-                    .child(link)
-                    .child(themes::settings_link(s, Page::ThemeSettings))
-            } else {
-                link
-            }
+                row()
+                    .child(secondary(name).max_w(px(170.)).truncate())
+                    .child(list::chevron()),
+            ),
+        )
+    } else {
+        (
+            list::action(format!("前往{title}"), move || s.follow_card(page)),
+            list::item(title, "", list::chevron()),
+        )
+    };
+    let path = if page == Page::ThemeSettings {
+        Page::Settings.path()
+    } else {
+        s.themes.icon(page)
+    };
+    target.child(list::entry(badge.icon(path), content))
+}
+
+fn settings_group(item: &SettingsItem) -> Option<&'static str> {
+    use crate::themes::{Destination, SettingsItem::*};
+    match item {
+        Appearance | Link(Destination::Builtin(Page::Themes)) => Some("外观与主题"),
+        Link(_) | UserAgents => Some("功能与扩展"),
+        LaunchAtLogin | AutoStartCore | TraySpeed | TrafficLogger | AutoCloseConnection => {
+            Some("通用")
         }
-        LaunchAtLogin => login(s),
-        AutoStartCore => flag(
-            s,
-            "打开应用时自动启动",
-            "有订阅时自动运行，端口被占用时仍可选节点和测速",
-            "autoStartCore",
-            true,
+        Updates | Mcp | Backup | About => None,
+    }
+}
+
+fn settings_item(s: State, item: &SettingsItem) -> View {
+    use crate::themes::{Destination, SettingsItem::*};
+    match item {
+        Appearance => list::entry(
+            Badge::Blue.icon("M12 3a9 9 0 1 1 0 18 9 9 0 1 1 0-18ZM12 3v18M15 4v16M18 6v12"),
+            list::item("外观", "", appearance(s)),
         ),
-        TraySpeed => flag(
-            s,
-            "托盘显示速率",
-            "关闭窗口后仍订阅实时速率",
-            "traySpeed",
-            true,
+        Link(Destination::Builtin(Page::Themes)) if s.themes.current(|p| p.builtin()) => {
+            list::entries([link(s, Page::Themes), link(s, Page::ThemeSettings)])
+        }
+        Link(destination) => link(s, s.themes.resolve(destination).expect("validated page")),
+        UserAgents => user_agents::settings(s),
+        LaunchAtLogin => list::entry(Badge::Gray.icon("M12 2v9M7 5a9 9 0 1 0 10 0"), login(s)),
+        AutoStartCore => list::entry(
+            Badge::Blue.icon("M6 4q0-1 1-1l13 8q1 1 0 2L7 21q-1 0-1-1Z"),
+            flag(
+                s,
+                "打开应用时启动内核",
+                "有订阅时自动运行，端口被占用时仍可选节点和测速",
+                "autoStartCore",
+                true,
+            ),
         ),
-        TrafficLogger => flag(
-            s,
-            "流量记录",
-            "本地明细最多保留 31 天，每日分类汇总保留 366 天",
-            "enableTrafficLogger",
-            true,
+        TraySpeed => list::entry(
+            Badge::Teal.icon("M3 18a10 10 0 1 1 18 0H3ZM12 14l5-6M5 12h1M8 7l1 1M12 5v1"),
+            flag(
+                s,
+                "托盘显示速率",
+                "关闭窗口后仍订阅实时速率",
+                "traySpeed",
+                true,
+            ),
+        ),
+        TrafficLogger => list::entry(
+            Badge::Violet.icon(Page::Traffic.path()),
+            flag(
+                s,
+                "流量记录",
+                "本地明细最多保留 31 天，每日分类汇总保留 366 天",
+                "enableTrafficLogger",
+                true,
+            ),
         ),
         AutoCloseConnection => view()
-            .gap(px(10.))
-            .child(flag(
-                s,
-                "切换节点时关闭连接",
-                "让已有连接重新选择出口",
-                "autoCloseConnection",
-                true,
+            .child(list::entry(
+                Badge::Amber.icon(Page::Connections.path()),
+                flag(
+                    s,
+                    "切换节点时关闭连接",
+                    "让已有连接重新选择出口",
+                    "autoCloseConnection",
+                    true,
+                ),
             ))
             .child(when(
                 move || {
@@ -1200,54 +1307,54 @@ fn general_item(s: State, item: &crate::themes::SettingsItem) -> Option<View> {
                         .is_some_and(|c| c.app["autoCloseConnection"] == true)
                 },
                 move || {
-                    flag(
-                        s,
-                        "仅关闭对应代理组的连接",
-                        "关闭此项时，切换节点会断开所有连接。",
-                        "autoCloseConnectionOnlyGroup",
-                        true,
-                    )
+                    view().child(list::icon_separator()).child(list::entry(
+                        Badge::Gray.icon(Page::Rules.path()),
+                        flag(
+                            s,
+                            "仅关闭对应代理组的连接",
+                            "关闭此项时，切换节点会断开所有连接。",
+                            "autoCloseConnectionOnlyGroup",
+                            true,
+                        ),
+                    ))
                 },
             )),
-        _ => return None,
-    })
+        Updates => updates(s),
+        Mcp => mcp::settings(s),
+        Backup => backup(s),
+        About => list::group(
+            "关于",
+            list::entry(
+                Badge::Gray.icon("M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18ZM12 11v6M12 7h.1"),
+                list::item(
+                    format!("{APP_NAME}   {DISPLAY_VERSION}"),
+                    "",
+                    button("编辑应用 YAML", move || {
+                        s.send(Action::Read(Document::App))
+                    }),
+                ),
+            ),
+        ),
+    }
 }
 
 fn settings(s: State) -> View {
-    use crate::themes::{DEFAULT_SETTINGS, SettingsItem::*};
     let items = s.themes.current(|p| {
         p.settings_page
             .as_deref()
-            .unwrap_or(DEFAULT_SETTINGS)
+            .unwrap_or(crate::themes::DEFAULT_SETTINGS)
             .to_vec()
     });
-    let mut body = stack();
-    let mut general: Option<View> = None;
-    for item in items {
-        if let Some(row) = general_item(s, &item) {
-            general = Some(general.take().unwrap_or_else(|| section("通用")).child(row));
-            continue;
-        }
-        if let Some(group) = general.take() {
-            body = body.child(group);
-        }
-        body = body.child(match item {
-            Link(destination) => {
-                themes::settings_link(s, s.themes.resolve(&destination).expect("validated page"))
-            }
-            UserAgents => user_agents::settings(s),
-            Updates => updates(s),
-            Mcp => mcp::settings(s),
-            Backup => backup(s),
-            About => section("关于")
-                .child(secondary(format!("{APP_NAME}   {DISPLAY_VERSION}")))
-                .child(row().child(button("编辑应用 YAML", move || {
-                    s.send(Action::Read(Document::App))
-                }))),
-            _ => unreachable!("general setting"),
-        });
+    let mut body = stack().gap(px(22.));
+    // Only merge adjacent rows so a theme can reorder or omit individual settings.
+    for part in items.chunk_by(|a, b| settings_group(a) == settings_group(b)) {
+        let content = part.iter().map(|item| settings_item(s, item));
+        body = match settings_group(&part[0]) {
+            Some(title) => body.child(list::group(title, list::entries(content))),
+            None => body.children(content),
+        };
     }
-    scrolled(body.children(general))
+    scrolled(body)
 }
 
 pub(super) fn page(s: State, page: Page) -> View {

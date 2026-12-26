@@ -11,7 +11,7 @@ impl Selection {
         page.title().to_owned()
     }
 
-    pub(super) fn icon(self, page: Page) -> &'static str {
+    pub(in crate::ui) fn icon(self, page: Page) -> &'static str {
         let Page::Custom(index) = page else {
             return page.path();
         };
@@ -130,39 +130,34 @@ pub(super) fn nav_order(s: State) -> View {
         .child(dynamic(move || {
             let order = order.get();
             let count = order.len();
-            view()
-                .gap(px(4.))
-                .children(order.iter().enumerate().filter_map(|(i, key)| {
-                    let (path, title) = frame::top_link(s, key)?;
-                    Some(
-                        row()
-                            .gap(px(9.))
-                            .h(px(38.))
-                            .px(px(9.))
-                            .bg(inset())
-                            .rounded(px(9.))
-                            .child(secondary(format!("{:02}", i + 1)))
-                            .child(icon(path, 16., accent()))
-                            .child(label(title.clone()).flex_1().truncate())
-                            .child(
-                                icon_button(
-                                    format!("上移{title}"),
-                                    "M5 15l7-7 7 7",
-                                    ink(),
-                                    move || move_link(s, i, -1),
-                                )
-                                .disabled(move || i == 0 || pending(s)),
+            settings::list::rows(order.iter().enumerate().filter_map(|(i, key)| {
+                let (path, title) = frame::top_link(s, key)?;
+                Some(
+                    row()
+                        .gap(px(9.))
+                        .h(px(46.))
+                        .child(secondary(format!("{:02}", i + 1)))
+                        .child(icon(path, 16., accent()))
+                        .child(label(title.clone()).flex_1().truncate())
+                        .child(
+                            icon_button(
+                                format!("上移{title}"),
+                                "M5 15l7-7 7 7",
+                                ink(),
+                                move || move_link(s, i, -1),
                             )
-                            .child(
-                                icon_button(
-                                    format!("下移{title}"),
-                                    "M5 9l7 7 7-7",
-                                    ink(),
-                                    move || move_link(s, i, 1),
-                                )
-                                .disabled(move || i + 1 == count || pending(s)),
-                            ),
-                    )
-                }))
+                            .disabled(move || i == 0 || pending(s)),
+                        )
+                        .child(
+                            icon_button(
+                                format!("下移{title}"),
+                                "M5 9l7 7 7-7",
+                                ink(),
+                                move || move_link(s, i, 1),
+                            )
+                            .disabled(move || i + 1 == count || pending(s)),
+                        ),
+                )
+            }))
         }))
 }

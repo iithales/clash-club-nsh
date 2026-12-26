@@ -1,5 +1,6 @@
 use super::*;
 use nsh_core::element::ClipboardWrite;
+use settings::list::{self, Badge};
 
 #[derive(Clone, Copy)]
 enum Client {
@@ -110,15 +111,17 @@ fn access(s: State) -> View {
                 .child(Client::Cursor.button(s, "Cursor"))
                 .child(Client::VsCode.button(s, "VS Code")),
         )
-        .child(setting(
+        .child(list::separator())
+        .child(list::item(
             "允许 MCP 编辑和操作",
             "默认只读。写入前会显示操作和目标。",
-            toggle("允许 MCP 编辑和操作", writes, enable),
+            list::switch("允许 MCP 编辑和操作", writes, enable),
         ))
-        .child(setting(
+        .child(list::separator())
+        .child(list::item(
             "MCP 操作免确认",
             "仅对已获写权限的客户端生效",
-            toggle("MCP 操作免确认", auto, approve).disabled(move || !writes()),
+            list::switch("MCP 操作免确认", auto, approve).disabled(move || !writes()),
         ))
 }
 
@@ -157,20 +160,28 @@ pub(super) fn settings(s: State) -> View {
             save()
         }
     };
-    section("MCP")
-        .child(setting(
-            "本机 MCP 服务",
-            "仅监听 127.0.0.1，首次开启自动生成令牌",
-            toggle("本机 MCP 服务", enabled, toggle_service),
-        ))
-        .child(
-            row()
-                .items_end()
-                .child(field("MCP 端口", "28765", port, false).w(px(112.)))
-                .child(field("访问令牌", "留空自动生成", token, true).flex_1())
-                .child(button("保存并启用", save)),
-        )
-        .child(when(enabled, move || access(s)))
+    list::group(
+        "MCP",
+        view()
+            .child(list::entry(
+                Badge::Violet.icon(Page::Core.path()),
+                list::item(
+                    "本机 MCP 服务",
+                    "仅监听 127.0.0.1，首次开启自动生成令牌",
+                    list::switch("本机 MCP 服务", enabled, toggle_service),
+                ),
+            ))
+            .child(list::icon_separator())
+            .child(
+                row()
+                    .py(px(14.))
+                    .items_end()
+                    .child(field("MCP 端口", "28765", port, false).w(px(112.)))
+                    .child(field("访问令牌", "留空自动生成", token, true).flex_1())
+                    .child(button("保存并启用", save)),
+            )
+            .child(when(enabled, move || access(s).pb(px(8.)))),
+    )
 }
 
 #[cfg(test)]

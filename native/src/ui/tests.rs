@@ -3607,6 +3607,59 @@ fn proxy_delay_reorders_before_batch_finishes() -> Result<(), String> {
 }
 
 #[test]
+fn settings_lists_keep_theme_navigation_and_align_controls() -> Result<(), String> {
+    #[component]
+    fn SystemFixture() -> impl IntoElement {
+        let s = running_state();
+        let (_, system) = crate::themes::EXAMPLES
+            .iter()
+            .find(|(_, p)| p.id == "example.system")
+            .unwrap();
+        s.themes
+            .saved(Arc::new(crate::themes::Store::default().select(system)));
+        crate::window(s)
+    }
+    for (root, theme, sidebar) in [
+        (Root::of::<SystemFixture>(), "系统原生", true),
+        (Root::of::<ThemePagesFixture>(), "日落橘猫", false),
+    ] {
+        let mut app = fixture_on(root, nsh_core::platform::Os::MacOs, 1120., 740.);
+        app.press("label:应用设置")?;
+        app.wait_for("外观与主题")?;
+        assert!(app.shows(theme));
+        assert_eq!(
+            app.screen().layout("label:前往Tailscale 组网")?.is_some(),
+            sidebar
+        );
+        for (w, h) in [(892., 600.), (1120., 740.), (1586., 992.)] {
+            app.set_viewport(size(px(w), px(h)))?;
+            app.wait_for("label:打开主题商店")?;
+            let visible = |name: &str| -> Result<_, String> {
+                let node = app.screen().layout(name)?.unwrap();
+                assert!(!node.clipped && !node.hidden, "{theme} {w} {name} {node:?}");
+                Ok(node.bounds)
+            };
+            let nav = visible("label:应用设置")?;
+            let store = visible("label:打开主题商店")?;
+            assert_eq!(nav.origin.x + nav.size.width < store.origin.x, sidebar);
+            assert_eq!(nav.origin.y < store.origin.y, !sidebar);
+            assert!(store.size.height.0 >= 46. && store.size.width.0 <= 940.);
+            let login = visible("label:登录时启动")?;
+            let speed = visible("label:托盘显示速率")?;
+            assert_eq!(login.origin.x, speed.origin.x);
+            assert!(login.origin.y + login.size.height < speed.origin.y);
+            assert!(speed.origin.x + speed.size.width <= store.origin.x + store.size.width);
+            visible("有订阅时自动运行，端口被占用时仍可选节点和测速")?;
+        }
+        app.press_at("label:管理 User-Agent", point(px(15.), px(24.)))?;
+        app.wait_for("label:新增 User-Agent")?;
+        app.press("label:管理 User-Agent")?;
+        app.wait_for_gone("label:新增 User-Agent", Duration::from_secs(1))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn settings_page_respects_theme_order_and_link_back_stack() -> Result<(), String> {
     #[component]
     fn SettingsLinksFixture() -> impl IntoElement {

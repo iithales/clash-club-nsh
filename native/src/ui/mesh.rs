@@ -4,6 +4,7 @@ use crate::engine::{
     mesh::{Peer, Request},
     tools::Tool,
 };
+use settings::list::{self, Badge};
 use std::sync::Arc;
 
 fn action(request: Request) -> Action {
@@ -167,7 +168,7 @@ pub(super) fn status(s: State) -> View {
 }
 
 fn switch(s: State, key: &'static str, title: &'static str) -> View {
-    toggle(title, move || flag(s, key), move || {
+    list::switch(title, move || flag(s, key), move || {
         let on = !flag(s, key);
         let action = Action::Change(Change::Set(json!({"mesh":{"tailscale":{key:on}}})));
         match key {
@@ -188,32 +189,15 @@ fn link(
     value: impl Fn() -> String + 'static,
     open: impl Fn() + 'static,
 ) -> View {
-    control(title, open)
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .min_h(px(42.))
-        .hover(|v| v.bg(hover()))
-        .child(label(title).font_weight(FontWeight::MEDIUM))
-        .child(spacer())
-        .child(
-            label(value)
-                .text_color(muted())
-                .max_w(relative(0.70))
-                .truncate(),
-        )
-        .child(icon("M9 5l7 7-7 7", 15., muted()))
+    let detail = row()
+        .max_w(relative(0.70))
+        .child(label(value).text_color(muted()).truncate())
+        .child(list::chevron());
+    list::action(title, open).child(list::item(title, "", detail))
 }
 
 fn group(title: &'static str, first: View, second: View) -> View {
-    view().gap(px(7.)).child(heading(title).ml(px(16.))).child(
-        card()
-            .py(px(6.))
-            .gap(px(0.))
-            .child(first)
-            .child(view().h(px(1.)).bg(border()))
-            .child(second),
-    )
+    list::group(title, list::rows([first, second]))
 }
 
 impl Field {
@@ -295,19 +279,15 @@ impl Field {
 }
 
 pub(super) fn settings(s: State) -> View {
-    let connection = card()
-        .py(px(8.))
-        .gap(px(4.))
-        .child(
-            row()
-                .child(emblem(Page::Tailscale.path(), true))
-                .child(heading("启用 Tailscale").flex_1())
-                .child(switch(s, "enable", "启用 Tailscale")),
-        )
+    let connection = list::panel()
+        .child(list::entry(
+            Badge::Blue.icon(Page::Tailscale.path()),
+            list::item("启用 Tailscale", "", switch(s, "enable", "启用 Tailscale")),
+        ))
         .child(when(
             move || enabled(s) && s.running(),
             move || {
-                view().border_t_1().border_color(border()).child(link(
+                view().child(list::separator()).child(link(
                     "状态",
                     move || s.mesh.with(|v| v.description().to_owned()),
                     move || s.follow_card(Page::TailscaleStatus),
@@ -316,20 +296,20 @@ pub(super) fn settings(s: State) -> View {
         ))
         .child(when(
             move || enabled(s) && !s.running(),
-            move || secondary("启动内核后可查看设备和登录状态。"),
+            move || secondary("启动内核后可查看设备和登录状态。").pb(px(10.)),
         ));
-    let proxy = view().gap(px(6.)).child(card().py(px(6.)).child(Field::Proxy.row(s)))
-        .child(secondary(move || {
+    let proxy = view().gap(px(6.)).child(list::panel().child(Field::Proxy.row(s)))
+        .child(list::note(move || {
             let c = s.config().unwrap();
             match c.item(Kind::Profile, c.current()) {
                 Ok(item) => format!("仅代理控制连接和 DERP 中继。UDP 直连和端口映射由本机发起。当前订阅「{}」的选择单独保存。",string(item,"name")),
                 Err(_) => "选择订阅后可设置 Tailscale 的前置代理。".into()
             }
-        }).mx(px(16.)));
-    let option = |title, key| setting(title, "", switch(s, key, title));
+        }));
+    let option = |title, key| list::item(title, "", switch(s, key, title));
     scrolled(stack().gap(px(12.))
         .child(view().gap(px(6.)).child(connection)
-            .child(when(move || !s.tun(), || secondary("未开启虚拟网卡时，只有使用代理的应用能访问此网络。").mx(px(16.)))))
+            .child(when(move || !s.tun(), || list::note("未开启虚拟网卡时，只有使用代理的应用能访问此网络。"))))
         .child(proxy)
         .child(group("本机", Field::Hostname.row(s), option("临时设备", "ephemeral")))
         .child(group("路由", option("接受子网路由", "accept-routes"),

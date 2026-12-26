@@ -558,7 +558,22 @@ fn page_area(s: State, page: Page) -> View {
     if page != Page::Overview {
         body = Entrance::stage(1).reveal(body, 7.);
     }
-    area.child(body.child(untracked(|| page.content(s))))
+    let area = area.child(body.child(untracked(|| page.content(s))));
+    if matches!(
+        page,
+        Page::Settings
+            | Page::Proxy
+            | Page::Tun
+            | Page::Dns
+            | Page::Sniffer
+            | Page::Core
+            | Page::Tailscale
+            | Page::ThemeSettings
+    ) {
+        settings::list::page(area)
+    } else {
+        area
+    }
 }
 
 fn classic(s: State) -> View {

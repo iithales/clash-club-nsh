@@ -129,7 +129,7 @@ pub(super) fn settings(s: State) -> View {
             }
         })
     };
-    section("HTTP 与 HTTPS 诊断")
+    let controls = settings::list::form()
         .child(secondary(
             "离线检查本地文件，不启用拦截。运行模块来自本机内核 YAML 的 mitm 段。",
         ))
@@ -150,5 +150,6 @@ pub(super) fn settings(s: State) -> View {
         .child(dynamic_view(move || modules(s, offset)))
         .child(when(move || s.running(), move || certificates(s)))
         .child(when(move || s.running(), move || script_test(s)))
-        .child(capture::controls(s))
+        .child(capture::controls(s));
+    settings::list::group("HTTP 与 HTTPS 诊断", controls)
 }
