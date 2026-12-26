@@ -56,6 +56,12 @@ impl Intent {
                 | Change::WireGuard { .. },
             ) => Self::Save,
             A::Change(Change::Settings(p)) if p.get("webdavUrl").is_some() => Self::Save,
+            A::Change(Change::Settings(p))
+                if p.get("mcpPort").is_some()
+                    && matches!(s.panel.get_untracked(), Some(Panel::McpConnection)) =>
+            {
+                Self::Save
+            }
             A::Fetch(Kind::Profile, _) if s.panel.with_untracked(Option::is_none) => {
                 Self::QuickDownload
             }

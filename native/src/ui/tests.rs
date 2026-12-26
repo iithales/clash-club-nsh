@@ -3659,6 +3659,156 @@ fn settings_lists_keep_theme_navigation_and_align_controls() -> Result<(), Strin
     Ok(())
 }
 
+#[component]
+fn McpFixture() -> impl IntoElement {
+    let s = sunset_state();
+    let mut theme = s.themes.current(Clone::clone);
+    theme.settings_page = Some(vec![crate::themes::SettingsItem::Mcp]);
+    s.themes
+        .saved(Arc::new(crate::themes::Store::default().select(&theme)));
+    s.goto(Page::Settings);
+    let (client, mut actions) = crate::engine::service::Client::capture();
+    s.client.replace(Some(client));
+    let task = spawn(async move {
+        while let Some((action, ticket)) = actions.recv().await {
+            if let Action::Change(Change::Settings(patch)) = action {
+                let mut status = s.status.get_untracked().unwrap();
+                let app = &mut Arc::make_mut(&mut status.config).app;
+                crate::config::compile::merge(app, patch, false).unwrap();
+                status.revision += 1;
+                s.receive(Event::Ready(status));
+                if let Some(id) = ticket {
+                    s.receive(Event::Completed(id, Ok(())));
+                }
+            }
+        }
+    });
+    cleanup(move || task.cancel());
+    crate::window(s)
+}
+
+#[test]
+fn mcp_copy_menu_uses_saved_connection_and_keeps_the_address_public() -> Result<(), String> {
+    let mut app = fixture_on(
+        Root::of::<McpFixture>(),
+        nsh_core::platform::Os::MacOs,
+        892.,
+        600.,
+    );
+    app.wait_for("label:连接设置")?;
+    assert!(!app.shows("复制") && !app.shows("允许 MCP 编辑和操作"));
+    app.press("label:连接设置")?;
+    app.wait_for("label:保存并启用")?;
+    app.clear("label:MCP 端口")?;
+    app.type_text("label:MCP 端口", "80")?;
+    app.press("label:保存并启用")?;
+    app.wait_for("MCP 端口应为 1024 至 65535")?;
+    app.clear("label:MCP 端口")?;
+    app.type_text("label:MCP 端口", "19876")?;
+    app.press("label:保存并启用")?;
+    let url = "http://127.0.0.1:19876/mcp";
+    app.wait_for(&format!("text:{url}"))?;
+    app.wait_for_gone("label:MCP 端口", Duration::from_secs(2))?;
+    assert!(!app.shows("Codex 配置") && !app.shows("复制访问令牌"));
+    app.press("label:复制")?;
+    app.wait_for("label:复制服务地址")?;
+    for name in [
+        "复制服务地址",
+        "复制访问令牌",
+        "Codex 配置",
+        "Claude Code 配置",
+        "Cursor 配置",
+        "VS Code 配置",
+    ] {
+        let item = app.screen().layout(&format!("label:{name}"))?.unwrap();
+        assert!(!item.hidden && !item.clipped, "{name}: {item:?}");
+    }
+    assert_eq!(app.screen().clipboard(), None);
+    app.press("label:复制服务地址")?;
+    app.settle();
+    assert_eq!(app.screen().clipboard(), Some(url));
+    app.wait_for("已请求系统复制服务地址")?;
+    assert!(!app.shows("复制访问令牌"));
+    app.press("label:复制")?;
+    app.press("label:复制访问令牌")?;
+    app.wait_for("已请求系统复制，请仅交给可信客户端")?;
+    let token = app.screen().clipboard().unwrap().to_owned();
+    assert_eq!(token.len(), 64);
+    app.press("label:复制")?;
+    app.press("label:Codex 配置")?;
+    app.settle();
+    let snippet = app.screen().clipboard().unwrap();
+    assert!(snippet.contains(url) && snippet.contains(&token));
+    for (client, key, has_type) in [
+        ("Claude Code", "mcpServers", true),
+        ("Cursor", "mcpServers", false),
+        ("VS Code", "servers", true),
+    ] {
+        app.press("label:复制")?;
+        app.press(&format!("label:{client} 配置"))?;
+        app.settle();
+        let config: Value = serde_json::from_str(app.screen().clipboard().unwrap()).unwrap();
+        let server = &config[key]["clash-party"];
+        assert_eq!(server["url"], url);
+        assert_eq!(server.get("type").is_some(), has_type);
+        assert_eq!(
+            server["headers"]["Authorization"],
+            format!("Bearer {token}")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_connection_edits_preserve_permissions_only_for_the_same_token() -> Result<(), String> {
+    let mut app = fixture_on(
+        Root::of::<McpFixture>(),
+        nsh_core::platform::Os::Windows,
+        892.,
+        600.,
+    );
+    app.wait_for("label:本机 MCP 服务")?;
+    app.press("label:本机 MCP 服务")?;
+    app.wait_for("text:http://127.0.0.1:28765/mcp")?;
+    let auto = "label:MCP 操作免确认";
+    assert!(!app.screen().enabled(auto)?);
+    app.press("label:允许 MCP 编辑和操作")?;
+    app.wait_for("label:允许本机操作")?;
+    app.press("label:允许本机操作")?;
+    app.wait_for_gone("role:alertdialog", Duration::from_secs(2))?;
+    app.press(auto)?;
+    app.wait_for("label:允许免确认写入")?;
+    app.press("label:允许免确认写入")?;
+    app.wait_for_gone("role:alertdialog", Duration::from_secs(2))?;
+    app.press("label:连接设置")?;
+    app.wait_for("label:保存")?;
+    app.clear("label:MCP 端口")?;
+    app.type_text("label:MCP 端口", "20001")?;
+    app.press("label:保存")?;
+    app.wait_for("text:http://127.0.0.1:20001/mcp")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
+    assert_eq!(
+        app.screen().accessibility_state(auto)?.checked,
+        Some(nsh_core::Checked::True)
+    );
+    app.press("label:连接设置")?;
+    app.clear("label:访问令牌")?;
+    app.press("label:返回")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
+    assert!(app.screen().enabled(auto)?);
+    app.press("label:连接设置")?;
+    app.clear("label:访问令牌")?;
+    app.press("label:保存")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
+    assert!(!app.screen().enabled(auto)?);
+    app.press("label:本机 MCP 服务")?;
+    app.wait_for_gone("label:复制", Duration::from_secs(2))?;
+    app.press("label:本机 MCP 服务")?;
+    app.wait_for("text:http://127.0.0.1:20001/mcp")?;
+    assert!(!app.screen().enabled(auto)?);
+    Ok(())
+}
+
 #[test]
 fn settings_page_respects_theme_order_and_link_back_stack() -> Result<(), String> {
     #[component]

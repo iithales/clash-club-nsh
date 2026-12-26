@@ -71,6 +71,7 @@ pub(super) enum Panel {
     Provider(Provider),
     RuleTools,
     WebDav,
+    McpConnection,
     UserAgent(Option<String>),
     MeshField(u64, crate::config::mesh::Field),
     MeshProxy(u64, Arc<[crate::config::mesh::Target]>),

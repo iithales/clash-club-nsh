@@ -38,6 +38,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
         Panel::MeshField(_, field) => (field.title().into(), 510., 275.),
         Panel::MeshProxy(..) => ("前置代理".into(), 560., 590.),
         Panel::WebDav => ("WebDAV 设置".into(), 620., 540.),
+        Panel::McpConnection => ("MCP 连接设置".into(), 500., 346.),
         Panel::AppUpdate => ("软件更新".into(), 580., 480.),
         Panel::UserAgent(id) => (
             if id.is_some() {
@@ -312,7 +313,7 @@ fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
                 Action::Restore => "恢复并替换配置",
                 Action::Upload => "覆盖远程备份",
                 Action::Import(_) => "导入并替换配置",
-                Action::Change(Change::Settings(p)) if p.get("mcpAutoApprove").is_some() => {
+                Action::Change(Change::Settings(p)) if p["mcpAutoApprove"] == true => {
                     "允许免确认写入"
                 }
                 Action::Change(Change::Settings(_)) => "允许本机操作",
@@ -399,6 +400,7 @@ fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
         Panel::Provider(p) => activity::provider(s, p),
         Panel::RuleTools => activity::rule_tools(s),
         Panel::WebDav => webdav(s),
+        Panel::McpConnection => mcp::editor(s),
         Panel::WireGuard => wg(s),
     }
 }
