@@ -1209,10 +1209,10 @@ fn link(s: State, page: Page) -> View {
         Page::ThemeSettings => Badge::Violet,
         _ => Badge::Blue,
     };
-    let (target, content) = if page == Page::Themes {
+    let (action, content) = if page == Page::Themes {
         let name = s.themes.current(|p| p.name.clone());
         (
-            list::action("打开主题商店", move || s.goto(page)),
+            "打开主题商店".to_owned(),
             list::item(
                 title,
                 "切换界面布局，导入或编写 JS 主题插件",
@@ -1223,7 +1223,7 @@ fn link(s: State, page: Page) -> View {
         )
     } else {
         (
-            list::action(format!("前往{title}"), move || s.follow_card(page)),
+            format!("前往{title}"),
             list::item(title, "", list::chevron()),
         )
     };
@@ -1232,7 +1232,7 @@ fn link(s: State, page: Page) -> View {
     } else {
         s.themes.icon(page)
     };
-    target.child(list::entry(badge.icon(path), content))
+    list::action(action, move || s.follow_card(page)).child(list::entry(badge.icon(path), content))
 }
 
 fn settings_group(item: &SettingsItem) -> Option<&'static str> {

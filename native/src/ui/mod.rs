@@ -18,6 +18,8 @@ mod settings;
 mod sidebar;
 mod state;
 mod style;
+#[cfg(target_os = "macos")]
+mod swipe;
 #[cfg(test)]
 mod tests;
 mod themes;
@@ -305,7 +307,7 @@ fn page_header(s: State, page: Page) -> View {
         .flex_shrink_0()
         .h(|| px(if window().height.0 < 670. { 53. } else { 65. }))
         .gap(px(12.));
-    if let Some(previous) = s.card_path.with(|path| path.last().copied()) {
+    if let Some(previous) = s.parent_page() {
         line = line.child(icon_button(
             format!("返回{}", s.themes.title(previous)),
             "M20 12H4m7-7-7 7 7 7",
@@ -559,7 +561,7 @@ fn page_area(s: State, page: Page) -> View {
         body = Entrance::stage(1).reveal(body, 7.);
     }
     let area = area.child(body.child(untracked(|| page.content(s))));
-    if matches!(
+    let area = if matches!(
         page,
         Page::Settings
             | Page::Proxy
@@ -573,7 +575,12 @@ fn page_area(s: State, page: Page) -> View {
         settings::list::page(area)
     } else {
         area
+    };
+    #[cfg(target_os = "macos")]
+    if !custom_home && let Some(previous) = s.parent_page() {
+        return swipe::bind(area, s, page, previous);
     }
+    area
 }
 
 fn classic(s: State) -> View {

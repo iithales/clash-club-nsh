@@ -81,7 +81,7 @@ pub(super) enum Panel {
 pub(crate) struct State {
     pub client: Stored<Option<Client>>,
     pub page: Signal<Page>,
-    pub(super) card_path: Stored<Vec<Page>>,
+    card_path: Stored<Vec<Page>>,
     pub open: Signal<bool>,
     pub hidden: Signal<bool>,
     pub focus: Signal<bool>,
@@ -279,6 +279,10 @@ impl State {
         }
         self.card_path.with(Vec::clear);
         self.show_page(page);
+    }
+
+    pub(super) fn parent_page(self) -> Option<Page> {
+        self.card_path.with(|path| path.last().copied())
     }
 
     pub(super) fn follow_card(self, page: Page) {

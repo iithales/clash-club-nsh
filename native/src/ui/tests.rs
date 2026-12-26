@@ -3655,6 +3655,16 @@ fn settings_lists_keep_theme_navigation_and_align_controls() -> Result<(), Strin
         app.wait_for("label:新增 User-Agent")?;
         app.press("label:管理 User-Agent")?;
         app.wait_for_gone("label:新增 User-Agent", Duration::from_secs(1))?;
+        app.press("label:打开主题商店")?;
+        app.wait_for("已安装的主题")?;
+        app.press("label:返回应用设置")?;
+        app.wait_for("label:打开主题商店")?;
+        assert!(!app.shows("label:返回主题商店"));
+        app.set_viewport(size(px(892.), px(600.)))?;
+        app.wait_for("label:主题商店")?;
+        app.press("label:主题商店")?;
+        app.wait_for("已安装的主题")?;
+        assert!(!app.shows("label:返回应用设置"));
     }
     Ok(())
 }

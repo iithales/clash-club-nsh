@@ -27,7 +27,7 @@ const PAGES: [(Page, &str); 19] = [
     (Page::Settings, "settings 更新软件 WebDAV MCP"),
 ];
 
-fn available(s: State) -> bool {
+pub(super) fn available(s: State) -> bool {
     !s.offline.get()
         && s.status.with(Option::is_some)
         && s.panel.with(Option::is_none)
