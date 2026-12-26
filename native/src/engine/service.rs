@@ -384,6 +384,8 @@ impl Service {
         let mut last_recovery = None;
         #[cfg(target_os = "macos")]
         let mut network_refresh_at: Option<tokio::time::Instant> = None;
+        #[cfg(target_os = "macos")]
+        let mut last_network_refresh: Option<tokio::time::Instant> = None;
         let mut audit = tokio::time::interval(Duration::from_secs(1));
         audit.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut schedule = tokio::time::interval(Duration::from_secs(60));
@@ -484,17 +486,22 @@ impl Service {
                     }
                     #[cfg(target_os = "macos")]
                     if self.process.is_some() {
+                        const NETWORK_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
+                        let now = tokio::time::Instant::now();
                         if super::network::link_changed() {
+                            let earliest = last_network_refresh
+                                .map(|at| at + NETWORK_REFRESH_COOLDOWN)
+                                .unwrap_or(now);
                             network_refresh_at =
-                                Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                                Some((now + Duration::from_secs(2)).max(earliest));
                         }
-                        if network_refresh_at
-                            .is_some_and(|at| tokio::time::Instant::now() >= at)
-                        {
+                        if network_refresh_at.is_some_and(|at| now >= at) {
                             network_refresh_at = None;
+                            last_network_refresh = Some(now);
                             self.handle_network_change().await;
                         }
                     } else {
+                        let _ = super::network::link_changed();
                         network_refresh_at = None;
                     }
                     if let Some(live)=&self.live && live.routes.receiver_count()==0{

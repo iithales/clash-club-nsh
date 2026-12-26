@@ -7,10 +7,24 @@
 #import <Network/Network.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 
+static bool isVirtualInterfaceName(const char *name) {
+    if (!name || !name[0]) return true;
+    static const char *const prefixes[] = {
+        "utun", "lo", "feth", "bridge", "awdl", "llw", "anpi", "ap",
+        "ipsec", "ppp", "gif", "stf", "vmenet", "vmnet", "tap", "tun", "nan",
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        size_t len = strlen(prefixes[i]);
+        if (strncmp(name, prefixes[i], len) == 0) return true;
+    }
+    return false;
+}
+
 static NSArray<NSString *> *interfaceAddresses(NSSet<NSString *> *names) {
-    NSMutableArray<NSString *> *addrs = [NSMutableArray array];
+    NSMutableSet<NSString *> *v4 = [NSMutableSet set];
+    NSMutableSet<NSString *> *v6 = [NSMutableSet set];
     struct ifaddrs *list = NULL;
-    if (getifaddrs(&list) != 0) return addrs;
+    if (getifaddrs(&list) != 0) return @[];
     for (struct ifaddrs *cur = list; cur; cur = cur->ifa_next) {
         if (!cur->ifa_name || !cur->ifa_addr) continue;
         NSString *name = [NSString stringWithUTF8String:cur->ifa_name];
@@ -24,12 +38,19 @@ static NSArray<NSString *> *interfaceAddresses(NSSet<NSString *> *names) {
         if (inet_ntop(family, src, buf, sizeof(buf))) {
             // Skip link-local addresses to avoid noise on transient interface churn.
             if (strncmp(buf, "fe80:", 5) == 0 || strncmp(buf, "169.254.", 8) == 0) continue;
-            [addrs addObject:[NSString stringWithFormat:@"a=%@:%s", name, buf]];
+            NSString *entry = [NSString stringWithFormat:@"a=%@:%s", name, buf];
+            if (family == AF_INET) {
+                [v4 addObject:entry];
+            } else {
+                [v6 addObject:entry];
+            }
         }
     }
     freeifaddrs(list);
-    [addrs sortUsingSelector:@selector(compare:)];
-    return addrs;
+    // Prefer IPv4 addresses when present so periodic IPv6 privacy address
+    // rotations do not trigger false physical network resets.
+    NSSet<NSString *> *chosen = v4.count ? v4 : v6;
+    return [chosen.allObjects sortedArrayUsingSelector:@selector(compare:)];
 }
 
 static NSString *physicalPathSignature(nw_path_t path) {
@@ -38,24 +59,24 @@ static NSString *physicalPathSignature(nw_path_t path) {
     NSMutableSet<NSString *> *ifaces = [NSMutableSet set];
     [parts addObject:[NSString stringWithFormat:@"s=%d", (int)status]];
     nw_path_enumerate_interfaces(path, ^bool(nw_interface_t iface) {
-        if (nw_interface_get_type(iface) == nw_interface_type_loopback) return true;
+        nw_interface_type_t type = nw_interface_get_type(iface);
+        if (type != nw_interface_type_wifi &&
+            type != nw_interface_type_wired &&
+            type != nw_interface_type_cellular) {
+            return true;
+        }
         const char *name = nw_interface_get_name(iface);
-        if (!name || strncmp(name, "utun", 4) == 0) return true;
+        if (isVirtualInterfaceName(name)) return true;
         [ifaces addObject:[NSString stringWithUTF8String:name]];
-        [parts addObject:[NSString stringWithFormat:@"i=%u:%s", nw_interface_get_index(iface), name]];
         return true;
     });
+    NSArray<NSString *> *sortedIfaces = [ifaces.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *name in sortedIfaces) {
+        [parts addObject:[NSString stringWithFormat:@"i=%@", name]];
+    }
     if (ifaces.count) {
         [parts addObjectsFromArray:interfaceAddresses(ifaces)];
     }
-    nw_path_enumerate_gateways(path, ^bool(nw_endpoint_t gw) {
-        const char *desc = nw_endpoint_copy_address_string(gw);
-        if (desc) {
-            [parts addObject:[NSString stringWithFormat:@"g=%s", desc]];
-            free((void *)desc);
-        }
-        return true;
-    });
     return [parts componentsJoinedByString:@"|"];
 }
 
