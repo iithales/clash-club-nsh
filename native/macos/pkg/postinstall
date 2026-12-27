@@ -23,7 +23,13 @@ for file in /Library/PrivilegedHelperTools /Library/LaunchDaemons "$bin" "$plist
     fi
 done
 if /bin/launchctl print "system/$name" >/dev/null 2>&1; then
-    /bin/launchctl bootout "system/$name"
+    /bin/launchctl bootout "system/$name" || true
+    i=0
+    while [ "$i" -lt 25 ]; do
+        /bin/launchctl print "system/$name" >/dev/null 2>&1 || break
+        /bin/sleep 0.2
+        i=$((i + 1))
+    done
 fi
 if [ -f "$plist" ]; then
     [ "$(/usr/bin/plutil -extract Label raw "$plist")" = "$name" ] || exit 1
@@ -33,4 +39,13 @@ fi
 /bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons
 /usr/bin/install -o root -g wheel -m 0555 "$scripts/$name" "$bin"
 /usr/bin/install -o root -g wheel -m 0644 "$scripts/$name.plist" "$plist"
-/bin/launchctl bootstrap system "$plist"
+/bin/launchctl enable "system/$name" || true
+i=0
+while [ "$i" -lt 5 ]; do
+    if /bin/launchctl bootstrap system "$plist"; then
+        break
+    fi
+    i=$((i + 1))
+    [ "$i" -lt 5 ] || exit 1
+    /bin/sleep 0.3
+done

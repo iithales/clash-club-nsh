@@ -6,14 +6,14 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
 };
@@ -31,9 +31,36 @@ enum Message {
     Cancel(u64),
 }
 
+#[derive(Debug, Default)]
+struct CreditQueue {
+    counts: Mutex<HashMap<u64, u64>>,
+    notify: Notify,
+}
+
+impl CreditQueue {
+    fn add(&self, sub: u64) {
+        let mut counts = self.counts.lock().unwrap();
+        *counts.entry(sub).or_default() += 1;
+        drop(counts);
+        self.notify.notify_one();
+    }
+
+    fn take_one(&self) -> Option<(u64, u64)> {
+        let mut counts = self.counts.lock().unwrap();
+        let sub = *counts.keys().next()?;
+        let n = counts.remove(&sub)?;
+        Some((sub, n))
+    }
+
+    fn clear_sub(&self, sub: u64) {
+        self.counts.lock().unwrap().remove(&sub);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Rpc {
     out: mpsc::Sender<Message>,
+    credits: Arc<CreditQueue>,
     next: Arc<AtomicU64>,
     pub(super) methods: Arc<[String]>,
 }
@@ -61,6 +88,8 @@ impl Drop for Cancel {
 
 pub struct Subscription {
     _cancel: Cancel,
+    out: mpsc::Sender<Message>,
+    credits: Arc<CreditQueue>,
     sub: u64,
     seq: u64,
     lossy: bool,
@@ -86,10 +115,13 @@ impl Subscription {
         let Value::Array(rows) = event["data"].take() else {
             anyhow::bail!("内核事件格式错误")
         };
-        self._cancel
-            .out
-            .try_send(Message::Credit(self.sub))
-            .context("内核订阅队列已满")?;
+        // Prefer the ordered command queue so credit stays FIFO-ordered relative
+        // to subsequent Cancel frames; coalesce into CreditQueue if transiently full.
+        match self.out.try_send(Message::Credit(self.sub)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => self.credits.add(self.sub),
+            Err(mpsc::error::TrySendError::Closed(_)) => anyhow::bail!("内核订阅中断"),
+        }
         Ok(rows)
     }
 }
@@ -99,12 +131,15 @@ impl Rpc {
         io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     ) -> (Self, JoinHandle<()>) {
         let (out, rx) = mpsc::channel(128);
+        let credits = Arc::new(CreditQueue::default());
+        let dispatch_credits = Arc::clone(&credits);
         let task = tokio::spawn(async move {
-            let _ = dispatch(io, rx).await;
+            let _ = dispatch(io, rx, dispatch_credits).await;
         });
         (
             Self {
                 out,
+                credits,
                 next: Arc::new(AtomicU64::new(1)),
                 methods: Arc::default(),
             },
@@ -166,6 +201,8 @@ impl Rpc {
         let sub = result["sub"].as_u64().context("内核订阅号无效")?;
         Ok(Subscription {
             _cancel: cancel,
+            out: self.out.clone(),
+            credits: Arc::clone(&self.credits),
             sub,
             seq: 0,
             // Logs use drop_oldest. Lost entries cannot be recovered by resubscribing.
@@ -179,6 +216,7 @@ impl Rpc {
 async fn dispatch(
     io: impl AsyncRead + AsyncWrite + Unpin,
     mut incoming: mpsc::Receiver<Message>,
+    credits: Arc<CreditQueue>,
 ) -> Result<()> {
     let (mut read, mut write) = tokio::io::split(io);
     let (frames, mut rx) = mpsc::channel::<Vec<u8>>(128);
@@ -191,25 +229,53 @@ async fn dispatch(
     let router = async {
         let mut pending = HashMap::<u64, Pending>::new();
         let mut subs = HashMap::<u64, (u64, Events)>::new();
+        let mut pending_write: Option<Vec<u8>> = None;
         loop {
-            // Never cancel a partial length-prefixed read when another request arrives.
+            // Never cancel a partial length-prefixed read and never stall reads
+            // while waiting for outbound frame capacity (prevents bidirectional socket deadlock).
             let mut read_one = std::pin::pin!(read_frame(&mut read));
             let raw = loop {
+                if pending_write.is_none()
+                    && let Some((sub, n)) = credits.take_one()
+                    && subs.contains_key(&sub)
+                {
+                    let msg =
+                        json!({"jsonrpc":"2.0","method":"$/credit","params":{"sub":sub,"n":n}});
+                    pending_write = Some(serde_json::to_vec(&msg)?);
+                }
                 tokio::select! {
-                    frame=&mut read_one=>break frame?,
-                    cmd=incoming.recv()=>{
-                        let Some(cmd)=cmd else{return Ok(())};
-                        let message=match cmd {
-                            Message::Request(id,value,waiter)=>{pending.insert(id,waiter);value}
-                            Message::Cancel(id)=>{
-                                pending.remove(&id);
-                                subs.retain(|_,(request,_)|*request!=id);
-                                json!({"jsonrpc":"2.0","method":"$/cancel","params":{"id":id}})
-                            }
-                            Message::Credit(sub)=>json!({"jsonrpc":"2.0","method":"$/credit","params":{"sub":sub,"n":1}}),
-                        };
-                        frames.send(serde_json::to_vec(&message)?).await?;
+                    frame = &mut read_one => break frame?,
+                    permit = frames.reserve(), if pending_write.is_some() => {
+                        let permit = permit.map_err(|_| anyhow::anyhow!("内核写入通道已关闭"))?;
+                        permit.send(pending_write.take().unwrap());
                     }
+                    cmd = incoming.recv(), if pending_write.is_none() => {
+                        let Some(cmd) = cmd else { return Ok(()); };
+                        let message = match cmd {
+                            Message::Request(id, value, waiter) => {
+                                pending.insert(id, waiter);
+                                Some(value)
+                            }
+                            Message::Credit(sub) => subs.contains_key(&sub).then(|| {
+                                json!({"jsonrpc":"2.0","method":"$/credit","params":{"sub":sub,"n":1}})
+                            }),
+                            Message::Cancel(id) => {
+                                pending.remove(&id);
+                                subs.retain(|sub, (request, _)| {
+                                    let keep = *request != id;
+                                    if !keep {
+                                        credits.clear_sub(*sub);
+                                    }
+                                    keep
+                                });
+                                Some(json!({"jsonrpc":"2.0","method":"$/cancel","params":{"id":id}}))
+                            }
+                        };
+                        if let Some(message) = message {
+                            pending_write = Some(serde_json::to_vec(&message)?);
+                        }
+                    }
+                    _ = credits.notify.notified(), if pending_write.is_none() => {}
                 }
             };
             let mut msg: Value = serde_json::from_slice(&raw)?;
@@ -228,6 +294,7 @@ async fn dispatch(
                 && tx.try_send(msg["params"].take()).is_err()
             {
                 subs.remove(&sub);
+                credits.clear_sub(sub);
             }
         }
     };

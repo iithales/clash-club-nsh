@@ -73,69 +73,73 @@ fn edit_control(s: State) -> View {
 }
 
 fn smart_settings(s: State) -> View {
-    let groups = s.status.with(|st| {
-        st.as_ref()
-            .map(|v| v.smart_groups.clone())
-            .unwrap_or_default()
-    });
-    if groups.is_empty() {
-        return view();
-    }
-    let id = s.config().unwrap().current().to_owned();
-    let mut panel = list::form().child(secondary(
-        "倍率越大越优先。容差内保留原节点。实际出口请查看连接。",
-    ));
-    for g in groups.iter() {
-        let name = string(g, "name").to_owned();
-        let priority = signal(string(g, "policy-priority").to_owned());
-        let tolerance = signal(g["tolerance"].as_u64().unwrap_or(0).to_string());
-        let profile = id.clone();
-        let reset = profile.clone();
-        let key = name.clone();
-        let apply = move || {
-            let Ok(ms) = tolerance.get_untracked().trim().parse::<u16>() else {
-                s.error("容差应在 0 到 65535 毫秒之间".into());
-                return;
-            };
-            let value = priority.get_untracked();
-            for pair in value.split(';').map(str::trim).filter(|p| !p.is_empty()) {
-                if !pair.rsplit_once(':').is_some_and(|(pattern, n)| {
-                    !pattern.trim().is_empty()
-                        && n.trim()
-                            .parse::<f64>()
-                            .is_ok_and(|v| v.is_finite() && v > 0.)
-                }) {
-                    s.error("请使用 匹配模式:正数 格式，例如 ^East$:1.5".into());
+    view().child(dynamic(move || {
+        let groups = s.status.with(|st| {
+            st.as_ref()
+                .map(|v| v.smart_groups.clone())
+                .unwrap_or_default()
+        });
+        if groups.is_empty() {
+            return view();
+        }
+        let Some(id) = s.config().map(|c| c.current().to_owned()) else {
+            return view();
+        };
+        let mut panel = list::form().child(secondary(
+            "倍率越大越优先。容差内保留原节点。实际出口请查看连接。",
+        ));
+        for g in groups.iter() {
+            let name = string(g, "name").to_owned();
+            let priority = signal(string(g, "policy-priority").to_owned());
+            let tolerance = signal(g["tolerance"].as_u64().unwrap_or(0).to_string());
+            let profile = id.clone();
+            let reset = profile.clone();
+            let key = name.clone();
+            let apply = move || {
+                let Ok(ms) = tolerance.get_untracked().trim().parse::<u16>() else {
+                    s.error("容差应在 0 到 65535 毫秒之间".into());
                     return;
+                };
+                let value = priority.get_untracked();
+                for pair in value.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+                    if !pair.rsplit_once(':').is_some_and(|(pattern, n)| {
+                        !pattern.trim().is_empty()
+                            && n.trim()
+                                .parse::<f64>()
+                                .is_ok_and(|v| v.is_finite() && v > 0.)
+                    }) {
+                        s.error("请使用 匹配模式:正数 格式，例如 ^East$:1.5".into());
+                        return;
+                    }
                 }
-            }
-            let policy = json!({"policy-priority":value.trim(),"tolerance":ms});
-            s.change(Change::Settings(
-                json!({"smartPolicies":{(profile.clone()):{(name.clone()):policy}}}),
-            ))
-        };
-        let restore = move || {
-            s.change(Change::Settings(
-                json!({"smartPolicies":{(reset.clone()):{(key.clone()):null}}}),
-            ))
-        };
-        panel = panel
-            .child(heading(string(g, "name").to_owned()))
-            .child(
-                row()
-                    .child(
-                        field("优先权重", "正则:倍率，多个用英文分号隔开", priority, false)
-                            .flex_1(),
-                    )
-                    .child(field("容差 (ms)", "0", tolerance, false).w(px(108.))),
-            )
-            .child(
-                row()
-                    .child(primary_button("应用策略", apply))
-                    .child(button("恢复订阅值", restore)),
-            );
-    }
-    list::group("Smart 组", panel)
+                let policy = json!({"policy-priority":value.trim(),"tolerance":ms});
+                s.change(Change::Settings(
+                    json!({"smartPolicies":{(profile.clone()):{(name.clone()):policy}}}),
+                ))
+            };
+            let restore = move || {
+                s.change(Change::Settings(
+                    json!({"smartPolicies":{(reset.clone()):{(key.clone()):null}}}),
+                ))
+            };
+            panel = panel
+                .child(heading(string(g, "name").to_owned()))
+                .child(
+                    row()
+                        .child(
+                            field("优先权重", "正则:倍率，多个用英文分号隔开", priority, false)
+                                .flex_1(),
+                        )
+                        .child(field("容差 (ms)", "0", tolerance, false).w(px(108.))),
+                )
+                .child(
+                    row()
+                        .child(primary_button("应用策略", apply))
+                        .child(button("恢复订阅值", restore)),
+                );
+        }
+        list::group("Smart 组", panel)
+    }))
 }
 
 pub(super) fn check_report(s: State) -> View {
@@ -486,7 +490,12 @@ fn tun(s: State) -> View {
     let c = s.config().unwrap();
     let cfg = &c.control["tun"];
     let device = signal(string(cfg, "device").to_owned());
-    let mtu = signal(cfg["mtu"].to_string());
+    let mtu = signal(
+        cfg["mtu"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+    );
     let exclude = signal(join(cfg, "route-exclude-address"));
     scrolled(
         stack()

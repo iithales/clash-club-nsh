@@ -117,7 +117,11 @@ fn strip_disabled_rules(profile: &mut Value) {
     }
 }
 
-pub(super) fn resolve(profile: &mut Value, id: &str) -> Result<()> {
+pub(super) fn resolve(
+    profile: &mut Value,
+    id: &str,
+    renames: &std::collections::HashMap<String, String>,
+) -> Result<()> {
     strip_disabled_rules(profile);
     validate_inbound(&profile["mesh"]["tailscale"]["inbound"])?;
     let Some(ts) = profile
@@ -131,9 +135,13 @@ pub(super) fn resolve(profile: &mut Value, id: &str) -> Result<()> {
         return Ok(());
     };
     // Preserve manually configured dialers for profiles without a UI choice.
-    let Some(name) = mapping[id].as_str() else {
+    let Some(raw_name) = mapping[id].as_str() else {
         return Ok(());
     };
+    let name = renames
+        .get(raw_name)
+        .map(String::as_str)
+        .unwrap_or(raw_name);
     ts.shift_remove(DIALER);
     if !name.is_empty() && candidates(profile).any(|(n, _, _)| n == name) {
         profile["mesh"]["tailscale"][DIALER] = json!(name);

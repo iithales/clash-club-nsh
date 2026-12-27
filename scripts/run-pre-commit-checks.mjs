@@ -31,7 +31,7 @@ function spawnCommand(command, { stdio = 'inherit' } = {}) {
     })
   }
 
-  return spawnSync('sh', ['-lc', command], {
+  return spawnSync('sh', ['-c', command], {
     cwd: process.cwd(),
     stdio
   })
@@ -63,6 +63,16 @@ function getStagedFiles() {
     process.exit(result.status ?? 1)
   }
 
+  return result.stdout.toString('utf8').split('\0').filter(Boolean)
+}
+
+function getUnstagedFiles() {
+  const result = gitCommand(['diff', '--name-only', '-z'], {
+    stdio: 'pipe'
+  })
+  if (result.error || result.status !== 0) {
+    return []
+  }
   return result.stdout.toString('utf8').split('\0').filter(Boolean)
 }
 
@@ -106,6 +116,16 @@ for (const check of checks) {
   }
 
   if (result.status !== 0 && check.fixCommand) {
+    const staged = getStagedFiles()
+    const unstaged = new Set(getUnstagedFiles())
+    if (staged.some((file) => unstaged.has(file))) {
+      console.error(
+        `\n[pre-commit] ${check.name} failed with partially staged files; skipping auto-fix to preserve unstaged hunks.`
+      )
+      console.error(`[pre-commit] ${check.help}`)
+      console.error('[pre-commit] Commit aborted.')
+      process.exit(1)
+    }
     process.stdout.write(`\n[pre-commit] ${check.name} failed. Running auto-fix...\n`)
     const fixResult = spawnCommand(`nub ${check.fixCommand}`)
 
@@ -122,7 +142,7 @@ for (const check of checks) {
       process.exit(fixResult.status ?? 1)
     }
 
-    restageFiles(getStagedFiles())
+    restageFiles(staged)
     process.stdout.write(`[pre-commit] Auto-fix completed. Re-running ${check.name}.\n`)
     result = spawnCommand(`nub ${check.command}`)
 

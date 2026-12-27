@@ -38,13 +38,18 @@ fn entries(dir: &Path, files: &[&str], dirs: &[&str]) -> Result<()> {
             && name
                 .strip_prefix(".nsh-updater-old-")
                 .and_then(|n| n.split_once('-'))
-                .is_some_and(|(pid, file)| pid.parse::<u32>().is_ok() && file == EXE);
+                .is_some_and(|(pid, _)| pid.parse::<u32>().is_ok());
+        // Preserve Inno Setup uninstaller artifacts alongside the Windows app directory.
+        let uninstaller = cfg!(windows)
+            && files.contains(&EXE)
+            && matches!(name, "unins000.exe" | "unins000.dat" | "unins000.msg");
         ensure!(
             (kind.is_file()
                 && (files.contains(&name)
                     || previous
+                    || uninstaller
                     || (cfg!(target_os = "macos") && name == ".DS_Store")))
-                || (kind.is_dir() && dirs.contains(&name)),
+                || (kind.is_dir() && (dirs.contains(&name) || previous)),
             MANUAL
         );
     }
@@ -154,10 +159,30 @@ pub(super) fn current(data: &Path) -> Result<(PathBuf, Installation)> {
 #[cfg(windows)]
 pub(super) fn cleanup(data: &Path) {
     if let Ok(exe) = env::current_exe().and_then(|path| path.canonicalize())
-        && let Ok(package) = installation(&exe, data)
+        && let Some(root) = exe.parent()
+        && (root.ends_with("Clash Club") || root.ends_with("Clash Club/app"))
+        && !data.starts_with(root)
+        && let Ok(package) = Installation::directory(root, &exe)
     {
         package.remove_leftovers();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn current_team_id() -> Option<String> {
+    let exe = env::current_exe().ok()?.canonicalize().ok()?;
+    let bundle = exe.ancestors().nth(3)?;
+    let output = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dv"])
+        .arg(bundle)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stderr);
+    text.lines()
+        .find_map(|line| line.strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != "not set")
+        .map(str::to_owned)
 }
 
 #[cfg(target_os = "macos")]
@@ -179,6 +204,17 @@ impl Staged {
                     .success(),
             "macOS 未通过安装包安全检查，请从发布页核对来源和签名"
         );
+        if let Some(team) = current_team_id() {
+            let output = std::process::Command::new("/usr/sbin/pkgutil")
+                .arg("--check-signature")
+                .arg(&path)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            ensure!(
+                output.status.success() && stdout.contains(&format!("({team})")),
+                "安装包签名发布者与当前应用不一致，请从发布页手动核对"
+            );
+        }
         Ok(Self { path, metadata })
     }
 

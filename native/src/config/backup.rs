@@ -10,7 +10,7 @@ use crate::storage::{
 };
 use anyhow::{Context, Result, ensure};
 use reqwest::Client;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     io::{Cursor, Read, Write},
@@ -60,7 +60,56 @@ fn allowed(path: &str) -> bool {
         )
 }
 
+const ITEM_SECRET_KEYS: [&str; 2] = ["ageSecretKey", "authToken"];
+
+fn strip_item_secrets(index: &Value) -> Value {
+    let mut out = index.clone();
+    if let Some(items) = out.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            if let Some(obj) = item.as_object_mut() {
+                for key in ITEM_SECRET_KEYS {
+                    obj.shift_remove(key);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn preserve_item_secrets(target: &mut Value, old: &Value) {
+    let old_by_id: std::collections::HashMap<&str, &Value> = old
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["id"].as_str().map(|id| (id, item)))
+        .collect();
+    if let Some(items) = target.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items {
+            let Some(id) = item["id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(prev) = old_by_id.get(id.as_str()) else {
+                continue;
+            };
+            if let Some(obj) = item.as_object_mut() {
+                for key in ITEM_SECRET_KEYS {
+                    if !obj.contains_key(key)
+                        && let Some(val) = prev.get(key)
+                    {
+                        obj.insert(key.into(), val.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn export(ws: &Workspace, c: &Catalog) -> Result<Vec<u8>> {
+    export_root(&ws.root, c)
+}
+
+pub fn export_root(root: &Path, c: &Catalog) -> Result<Vec<u8>> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let mut total = 0;
     let mut add = |name: &str, text: String| -> Result<()> {
@@ -88,16 +137,18 @@ pub fn export(ws: &Workspace, c: &Catalog) -> Result<Vec<u8>> {
     for key in super::DEVICE_SECTIONS {
         control.as_object_mut().unwrap().shift_remove(key);
     }
+    let profiles = strip_item_secrets(&c.profiles);
+    let overrides = strip_item_secrets(&c.overrides);
     for (path, v) in INDICES
         .into_iter()
-        .zip([&app, &control, &c.profiles, &c.overrides])
+        .zip([&app, &control, &profiles, &overrides])
     {
         add(path, yaml(v)?)?;
     }
     let mut seen = HashSet::new();
     for path in documents(c)? {
         if seen.insert(path.clone())
-            && let Some(text) = ws.read(&path)?
+            && let Some(text) = crate::storage::read_in(root, &path)?
         {
             add(&path, text)?;
         }
@@ -224,6 +275,8 @@ fn restore(old: &Catalog, mut c: Catalog, mut changes: Changes) -> Result<Draft>
             c.app.as_object_mut().unwrap().shift_remove(key);
         }
     }
+    preserve_item_secrets(&mut c.profiles, &old.profiles);
+    preserve_item_secrets(&mut c.overrides, &old.overrides);
     let mut d = Draft {
         catalog: c,
         changes,
@@ -348,7 +401,7 @@ mod tests {
         let mut d = old.draft();
         let id = d.add(
             Kind::Profile,
-            json!({"name":"demo","custom":true}),
+            json!({"name":"demo","custom":true,"ageSecretKey":"AGE-SECRET-KEY-TEST","authToken":"tok-secret"}),
             "rules:\n  - MATCH,DIRECT\n".into(),
         )?;
         d.catalog.control["tun"]["enable"] = json!(true);
@@ -365,10 +418,37 @@ mod tests {
         let mut text = String::new();
         zip.by_name(CONTROL_FILE)?.read_to_string(&mut text)?;
         assert!(!text.contains("never-upload"));
+        let mut profiles_text = String::new();
+        zip.by_name("profile.yaml")?
+            .read_to_string(&mut profiles_text)?;
+        assert!(!profiles_text.contains("AGE-SECRET-KEY-TEST"));
+        assert!(!profiles_text.contains("tok-secret"));
         let restored = import_zip(&data, &old)?;
+        assert!(
+            restored
+                .catalog
+                .item(Kind::Profile, &id)?
+                .get("ageSecretKey")
+                .is_none()
+        );
+        assert!(
+            restored
+                .catalog
+                .item(Kind::Profile, &id)?
+                .get("authToken")
+                .is_none()
+        );
         assert!(restored.catalog.control.get("mesh").is_none());
         assert!(restored.catalog.control.get("mitm").is_none());
         let local = import_zip(&data, &d.catalog)?;
+        assert_eq!(
+            local.catalog.item(Kind::Profile, &id)?["ageSecretKey"],
+            "AGE-SECRET-KEY-TEST"
+        );
+        assert_eq!(
+            local.catalog.item(Kind::Profile, &id)?["authToken"],
+            "tok-secret"
+        );
         for key in super::super::DEVICE_SECTIONS {
             assert_eq!(local.catalog.control[key], d.catalog.control[key]);
         }

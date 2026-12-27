@@ -89,6 +89,9 @@ export function buildConcordWorker(arch = process.arch, test = false) {
     delete env.CONCORD_TSNET_SHA256
   } else {
     // Fall back to the pinned upstream tsnet dylib when Go is unavailable.
+    console.warn(
+      'Go compiler not found on PATH; falling back to pinned libconcord_tsnet.dylib from native-concord.json.'
+    )
     env.CONCORD_TSNET_SHA256 = manifest.targets['darwin-' + arch].librarySha256
     delete env.CONCORD_TSNET_REQUIRED
   }
@@ -149,7 +152,11 @@ export function buildConcordWorker(arch = process.arch, test = false) {
     '-l',
     'framework=IOKit',
     '-l',
+    'framework=Network',
+    '-l',
     'framework=Security',
+    '-l',
+    'framework=SystemConfiguration',
     '-l',
     'framework=ServiceManagement',
     '-l',

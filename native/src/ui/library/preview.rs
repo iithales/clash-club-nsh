@@ -278,12 +278,10 @@ pub(super) fn panel(s: State) -> View {
             list(
                 move || order.with(Vec::len),
                 move |at| {
-                    dynamic(move || {
-                        order
-                            .with(|v| v.get(at.index()).copied())
-                            .and_then(|i| p.nodes.with(|v| v.get(i).cloned()))
-                            .map_or_else(view, |n| node(s, n))
-                    })
+                    order
+                        .with_untracked(|v| v.get(at.index()).copied())
+                        .and_then(|i| p.nodes.with_untracked(|v| v.get(i).cloned()))
+                        .map_or_else(view, |n| node(s, n))
                 },
             )
             .key_at(move |i| order.with(|v| v.get(i).copied()))

@@ -91,7 +91,7 @@ impl Intent {
             A::Usage(..) => Self::Load(Page::Traffic),
             A::ViewRoutes => Self::Load(Page::Overview),
             A::Refresh => Self::Load(s.page.get_untracked()),
-            A::Delay(_) => Self::Test,
+            A::Delay(_, _) => Self::Test,
             _ => return None,
         })
     }

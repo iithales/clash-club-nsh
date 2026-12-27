@@ -333,11 +333,55 @@ fn parse_discovery_payload(doc: &Value, min_seq: u64) -> Result<Discovery> {
     })
 }
 
+const MAX_JSON_BYTES: usize = 1024 * 1024;
+const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+
+struct PublicDnsResolver;
+
+impl reqwest::dns::Resolve for PublicDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            for addr in &addrs {
+                let private = match addr.ip() {
+                    IpAddr::V4(v4) => is_private_ipv4(v4),
+                    IpAddr::V6(v6) => is_private_ipv6(v6),
+                };
+                if private {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "地址解析为私网或回环 IP",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 fn http_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicDnsResolver))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
+}
+
+async fn read_limited_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        ensure!(len <= max_bytes as u64, "响应体积超出限制");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(buf.len() + chunk.len() <= max_bytes, "响应体积超出限制");
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 async fn post_json(
@@ -355,7 +399,7 @@ async fn post_json(
 }
 
 async fn read_json(resp: reqwest::Response) -> Result<Value> {
-    let bytes = resp.bytes().await?;
+    let bytes = read_limited_body(resp, MAX_JSON_BYTES).await?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -434,86 +478,125 @@ fn random_token_b64url(len: usize) -> Result<String> {
 
 fn open_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(url).status()?;
+    {
+        let status = std::process::Command::new("open").arg(url).status()?;
+        ensure!(status.success(), "无法打开系统浏览器");
+        Ok(())
+    }
     #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .status()?;
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain([0]).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain([0]).collect();
+        // SAFETY: both pointers are valid NUL-terminated UTF-16 buffers for the call.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        ensure!(rc as isize > 32, "无法打开系统浏览器");
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
-    let status = std::process::Command::new("xdg-open").arg(url).status()?;
-    ensure!(status.success(), "无法打开系统浏览器");
-    Ok(())
+    {
+        let status = std::process::Command::new("xdg-open").arg(url).status()?;
+        ensure!(status.success(), "无法打开系统浏览器");
+        Ok(())
+    }
 }
 
 async fn wait_oauth_callback(listener: TcpListener, expected_state: String) -> Result<String> {
-    let (tx, rx) = oneshot::channel::<Result<String>>();
+    let (tx, rx) = oneshot::channel::<String>();
     let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
     let expected = Arc::new(expected_state);
     let server = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let tx = tx.clone();
-            let expected = expected.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+            tokio::select! {
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+                res = listener.accept() => {
+                    let Ok((stream, _)) = res else {
+                        break;
+                    };
+                    if tasks.len() >= 16 {
+                        continue;
+                    }
                     let tx = tx.clone();
                     let expected = expected.clone();
-                    async move {
-                        if req.uri().path() != "/callback" {
-                            return Ok::<_, hyper::Error>(
-                                Response::builder()
-                                    .status(StatusCode::NOT_FOUND)
-                                    .body(Full::new(Bytes::from_static(b"Not Found")))
-                                    .unwrap(),
-                            );
-                        }
-                        let mut code = None;
-                        let mut state = None;
-                        if let Some(q) = req.uri().query() {
-                            for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
-                                match k.as_ref() {
-                                    "code" => code = Some(v.into_owned()),
-                                    "state" => state = Some(v.into_owned()),
-                                    _ => {}
+                    tasks.spawn(async move {
+                        let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let tx = tx.clone();
+                            let expected = expected.clone();
+                            async move {
+                                if req.uri().path() != "/callback" {
+                                    return Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::NOT_FOUND)
+                                            .body(Full::new(Bytes::from_static(b"Not Found")))
+                                            .unwrap(),
+                                    );
                                 }
+                                let mut code = None;
+                                let mut state = None;
+                                if let Some(q) = req.uri().query() {
+                                    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                                        match k.as_ref() {
+                                            "code" => code = Some(v.into_owned()),
+                                            "state" => state = Some(v.into_owned()),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                let valid = match (code, state) {
+                                    (Some(c), Some(s)) if s == *expected && !c.is_empty() => Some(c),
+                                    _ => None,
+                                };
+                                let ok = valid.is_some();
+                                if let Some(c) = valid
+                                    && let Some(sender) = tx.lock().await.take()
+                                {
+                                    let _ = sender.send(c);
+                                }
+                                let html = if ok {
+                                    "<html><meta charset='utf-8'><body style='font-family:system-ui;padding:40px;text-align:center'><h2>登录成功</h2><p>可以关闭此页面并返回 Clash Club。</p></body></html>"
+                                } else {
+                                    "<html><meta charset='utf-8'><body style='font-family:system-ui;padding:40px;text-align:center'><h2>登录失败</h2><p>请返回 Clash Club 重试。</p></body></html>"
+                                };
+                                Ok(Response::builder()
+                                    .status(if ok {
+                                        StatusCode::OK
+                                    } else {
+                                        StatusCode::BAD_REQUEST
+                                    })
+                                    .header("content-type", "text/html; charset=utf-8")
+                                    .body(Full::new(Bytes::from(html)))
+                                    .unwrap())
                             }
-                        }
-                        let result = match (code, state) {
-                            (Some(c), Some(s)) if s == *expected && !c.is_empty() => Ok(c),
-                            _ => Err(anyhow::anyhow!("OAuth 回调参数校验失败")),
-                        };
-                        let ok = result.is_ok();
-                        if let Some(sender) = tx.lock().await.take() {
-                            let _ = sender.send(result);
-                        }
-                        let html = if ok {
-                            "<html><meta charset='utf-8'><body style='font-family:system-ui;padding:40px;text-align:center'><h2>登录成功</h2><p>可以关闭此页面并返回 Clash Club。</p></body></html>"
-                        } else {
-                            "<html><meta charset='utf-8'><body style='font-family:system-ui;padding:40px;text-align:center'><h2>登录失败</h2><p>请返回 Clash Club 重试。</p></body></html>"
-                        };
-                        Ok(Response::builder()
-                            .status(if ok {
-                                StatusCode::OK
-                            } else {
-                                StatusCode::BAD_REQUEST
-                            })
-                            .header("content-type", "text/html; charset=utf-8")
-                            .body(Full::new(Bytes::from(html)))
-                            .unwrap())
-                    }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
+                        });
+                        let _ = timeout(
+                            Duration::from_secs(10),
+                            http1::Builder::new()
+                                .keep_alive(false)
+                                .header_read_timeout(Duration::from_secs(5))
+                                .serve_connection(TokioIo::new(stream), svc),
+                        )
+                        .await;
+                    });
+                }
+            }
         }
     });
     let code = timeout(LOGIN_TIMEOUT, rx)
         .await
         .context("等待浏览器登录超时，请重试")?
-        .context("登录回调中断")??;
+        .context("登录回调中断")?;
     server.abort();
     Ok(code)
 }
@@ -669,7 +752,10 @@ pub async fn fetch_config(plugin: &mut ProviderPlugin, key_path: &Path) -> Resul
         plugin.endpoints = Some(disc.endpoints);
         plugin.discovery_seq = disc.seq;
     }
-    let yaml = resp.text().await.context("读取订阅配置失败")?;
+    let raw = read_limited_body(resp, MAX_CONFIG_BYTES)
+        .await
+        .context("读取订阅配置失败")?;
+    let yaml = String::from_utf8(raw).context("订阅配置不是有效的 UTF-8 文本")?;
     plugin.updated_at = now_ms();
     plugin.status = ProviderStatus::Active;
     plugin.last_error = None;

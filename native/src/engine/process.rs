@@ -132,8 +132,10 @@ impl CoreFiles {
             &disk
         };
         if cfg["profile"]["store-selected"] != false {
-            let mut saved: std::collections::BTreeMap<String, String> =
-                serde_json::from_slice(&fs::read(path)?)?;
+            let mut saved: std::collections::BTreeMap<String, String> = fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
             saved.retain(|name, node| {
                 name == "GLOBAL"
                     || crate::config::array(cfg, "proxy-groups").iter().any(|g| {

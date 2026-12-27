@@ -277,7 +277,7 @@ impl Recorder {
         let mut db = Database::open(path)?;
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         ensure!(version <= 1, "流量数据库版本过高");
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+        db.execute_batch("PRAGMA busy_timeout=2000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
             PRAGMA cache_size=-2048; PRAGMA journal_size_limit=4194304;
             CREATE TABLE IF NOT EXISTS traffic_usage(
                 resolution INTEGER NOT NULL, bucket INTEGER NOT NULL, source_ip TEXT NOT NULL,
@@ -299,7 +299,7 @@ impl Recorder {
             previous: HashMap::new(),
             pending: Default::default(),
             detail: [0; 2],
-            last_cleanup: 0,
+            last_cleanup: now,
             last_flush: now,
         })
     }

@@ -11,18 +11,22 @@
 // All state is confined to the main dispatch queue, including logout and wake.
 static xpc_connection_t proxyOwner, tunOwner;
 static SecRequirementRef appRequirement, workerRequirement;
+static NSString *peerRequirementString;
 static dispatch_source_t idle, changes;
 static BOOL stopping, cleanupPending;
+static int proxyBusyRetries;
 static io_connect_t power;
 
 static NSDictionary *error(NSString *message) { return @{@"error":message}; }
 // The signed worker also has a standalone CLI. Only a direct child of the
 // signed GUI may acquire a device. The worker itself is verified per message.
 static BOOL launchedByApp(pid_t pid, uid_t uid) {
-    struct proc_bsdinfo info;
+    struct proc_bsdinfo info, parentInfo;
     if (pid <= 1 ||
         proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
-        info.pbi_uid != uid || info.pbi_ppid <= 1) return NO;
+        info.pbi_uid != uid || info.pbi_ppid <= 1 ||
+        proc_pidinfo(info.pbi_ppid, PROC_PIDTBSDINFO, 0, &parentInfo, sizeof(parentInfo)) != sizeof(parentInfo) ||
+        parentInfo.pbi_uid != uid) return NO;
     NSDictionary *attrs = @{(__bridge NSString *)kSecGuestAttributePid:@(info.pbi_ppid)};
     SecCodeRef parent = NULL;
     if (SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)attrs, 0, &parent)) return NO;
@@ -63,16 +67,24 @@ static void releasePeer(xpc_connection_t peer) {
     if (!proxyOwner && !tunOwner) schedule(idle, 15 * NSEC_PER_SEC);
 }
 
-static NSDictionary *perform(xpc_connection_t peer, xpc_object_t message, int *fd) {
+static NSDictionary *perform(xpc_connection_t peer, xpc_object_t message, int *fd, BOOL *authorized) {
+    // Authenticate the caller before parsing up to 1 MiB of untrusted JSON as root.
+    BOOL isApp = allowed(message, peer, NO);
+    BOOL isWorker = !isApp && allowed(message, peer, YES);
+    if (!isApp && !isWorker) return error(@"网络请求身份验证失败");
+    *authorized = YES;
+
     const char *json = xpc_dictionary_get_string(message, "request");
-    if (!json || strlen(json) > 1024 * 1024) return error(@"网络请求无效");
-    NSData *bytes = [NSData dataWithBytesNoCopy:(void *)json length:strlen(json) freeWhenDone:NO];
+    if (!json) return error(@"网络请求无效");
+    size_t len = strnlen(json, 1024 * 1024 + 1);
+    if (len == 0 || len > 1024 * 1024) return error(@"网络请求无效");
+    NSData *bytes = [NSData dataWithBytesNoCopy:(void *)json length:len freeWhenDone:NO];
     NSDictionary *r = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
     if (![r isKindOfClass:NSDictionary.class] || ![r[@"op"] isKindOfClass:NSString.class])
         return error(@"网络请求格式错误");
     NSString *op = r[@"op"];
     BOOL tun = [op hasPrefix:@"tun."];
-    if (!allowed(message, peer, tun)) return error(@"网络请求身份验证失败");
+    if (tun ? !isWorker : !isApp) return error(@"网络请求身份验证失败");
     if (tun) {
         if (tunOwner && tunOwner != peer) return error(@"虚拟网卡正由另一内核使用");
         if ([op isEqual:@"tun.open"]) {
@@ -80,21 +92,37 @@ static NSDictionary *perform(xpc_connection_t peer, xpc_object_t message, int *f
             if (reply[@"ok"]) tunOwner = peer;
             return reply;
         }
-        if ([op isEqual:@"tun.activate"] && tunOwner == peer) return ClubTunActivate();
+        if ([op isEqual:@"tun.activate"] && tunOwner == peer) {
+            NSDictionary *reply = ClubTunActivate();
+            if (reply[@"error"]) tunOwner = nil;
+            return reply;
+        }
         if ([op isEqual:@"tun.close"]) {
             tunOwner = nil;
             return ClubTunClose();
         }
         return error(@"未建立虚拟网卡会话");
     }
-    if (proxyOwner && proxyOwner != peer) return error(@"代理正由另一个会话使用");
+    if (proxyOwner && proxyOwner != peer) {
+        // Allow a fresh connection from the same authenticated GUI PID to clean up
+        // after an XPC timeout race before the old peer's disconnect arrives.
+        if ([op isEqual:@"off"] && xpc_connection_get_pid(proxyOwner) == xpc_connection_get_pid(peer)) {
+            xpc_connection_t old = proxyOwner;
+            proxyOwner = nil;
+            xpc_connection_cancel(old);
+        } else {
+            return error(@"代理正由另一个会话使用");
+        }
+    }
     if (cleanupPending) {
         cleanupPending = ClubProxyRecover()[@"error"] != nil;
         if (cleanupPending) return error(@"正在恢复之前的代理设置");
     }
     NSDictionary *reply = ClubProxyApply(r);
-    if (reply[@"ok"]) proxyOwner = [op isEqual:@"off"] ? nil : peer;
-    else if (!proxyOwner) {
+    if (reply[@"ok"]) {
+        proxyOwner = [op isEqual:@"off"] ? nil : peer;
+        proxyBusyRetries = 0;
+    } else if (!proxyOwner) {
         cleanupPending = ClubProxyRecover()[@"error"] != nil;
         if (cleanupPending) schedule(changes, NSEC_PER_SEC);
     }
@@ -110,7 +138,8 @@ static void handle(xpc_connection_t peer, xpc_object_t message) {
     xpc_object_t reply = xpc_dictionary_create_reply(message);
     if (!reply) return;
     int fd = -1;
-    NSDictionary *result = perform(peer, message, &fd);
+    BOOL authorized = NO;
+    NSDictionary *result = perform(peer, message, &fd, &authorized);
     NSData *data = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
     NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     xpc_dictionary_set_string(reply, "result", text.UTF8String);
@@ -119,6 +148,10 @@ static void handle(xpc_connection_t peer, xpc_object_t message) {
         close(fd);
     }
     xpc_connection_send_message(peer, reply);
+    if (!authorized) {
+        xpc_connection_cancel(peer);
+        return;
+    }
     schedule(idle, 15 * NSEC_PER_SEC);
 }
 
@@ -140,9 +173,23 @@ static void reconcile(void) {
     if (console) CFRelease(console);
     if (cleanupPending) cleanupPending = ClubProxyRecover()[@"error"] != nil;
     if (cleanupPending) schedule(changes, NSEC_PER_SEC);
-    if (proxyOwner && (user != xpc_connection_get_euid(proxyOwner) || ClubProxyReconcile()[@"error"])) {
-        xpc_connection_cancel(proxyOwner);
-        releasePeer(proxyOwner);
+    if (proxyOwner) {
+        if (user != xpc_connection_get_euid(proxyOwner)) {
+            xpc_connection_cancel(proxyOwner);
+            releasePeer(proxyOwner);
+        } else {
+            NSDictionary *res = ClubProxyReconcile();
+            if ([res[@"busy"] boolValue] && proxyBusyRetries < 10) {
+                proxyBusyRetries++;
+                schedule(changes, 500 * NSEC_PER_MSEC);
+            } else if (res[@"error"]) {
+                proxyBusyRetries = 0;
+                xpc_connection_cancel(proxyOwner);
+                releasePeer(proxyOwner);
+            } else {
+                proxyBusyRetries = 0;
+            }
+        }
     }
     if (tunOwner && (user != xpc_connection_get_euid(tunOwner) || ClubTunReconcile()[@"error"])) {
         xpc_connection_cancel(tunOwner);
@@ -157,8 +204,12 @@ static BOOL requirement(NSString *identifier, SecRequirementRef *ref) {
 
 int main(void) {
     @autoreleasepool {
-        if (geteuid() != 0 || !requirement(@"org.clash.club", &appRequirement) ||
+        NSString *appRule = ClubRequirement(@"org.clash.club");
+        NSString *workerRule = ClubRequirement(@"org.clash.club.core");
+        if (geteuid() != 0 || !appRule || !workerRule ||
+            !requirement(@"org.clash.club", &appRequirement) ||
             !requirement(@"org.clash.club.core", &workerRequirement)) return 1;
+        peerRequirementString = [NSString stringWithFormat:@"(%@) or (%@)", appRule, workerRule];
         dispatch_queue_t q = dispatch_get_main_queue();
         idle = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
         dispatch_source_set_event_handler(idle, ^{
@@ -198,6 +249,10 @@ int main(void) {
         xpc_connection_set_event_handler(listener, ^(xpc_object_t object) {
             if (stopping || xpc_get_type(object) != XPC_TYPE_CONNECTION) return;
             xpc_connection_t peer = (xpc_connection_t)object;
+            if (xpc_connection_set_peer_code_signing_requirement(peer, peerRequirementString.UTF8String)) {
+                xpc_connection_cancel(peer);
+                return;
+            }
             xpc_connection_set_target_queue(peer, q);
             xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
                 @autoreleasepool { handle(peer, event); }

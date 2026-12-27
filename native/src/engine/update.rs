@@ -82,7 +82,7 @@ enum Outcome {
 
 async fn fetch_release_notes(client: &reqwest::Client, tag: &str) -> String {
     let url = format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}");
-    let Ok(resp) = client
+    let Ok(mut resp) = client
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(10))
@@ -94,9 +94,16 @@ async fn fetch_release_notes(client: &reqwest::Client, tag: &str) -> String {
     if !resp.status().is_success() {
         return String::new();
     }
-    let Ok(bytes) = resp.bytes().await else {
+    if resp.content_length().is_some_and(|n| n > 256 * 1024) {
         return String::new();
-    };
+    }
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if bytes.len() + chunk.len() > 256 * 1024 {
+            return String::new();
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return String::new();
     };

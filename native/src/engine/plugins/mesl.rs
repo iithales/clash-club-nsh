@@ -113,13 +113,44 @@ pub fn save_session(path: &Path, session: &MeslSession) -> Result<()> {
     Ok(())
 }
 
+const MAX_API_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug)]
+struct AuthExpiredError(String);
+
+impl std::fmt::Display for AuthExpiredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AuthExpiredError {}
+
+pub fn is_auth_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<AuthExpiredError>())
+}
+
 fn http_client(timeout_secs: u64) -> Result<Client> {
     Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(3))
         .timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10))
         .user_agent(USER_AGENT)
         .build()
         .context("无法初始化 HTTP 客户端")
+}
+
+async fn read_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        ensure!(len <= max_bytes as u64, "响应体积超出限制");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(buf.len() + chunk.len() <= max_bytes, "响应体积超出限制");
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 async fn api_request(
@@ -145,16 +176,23 @@ async fn api_request(
         .await
         .with_context(|| format!("请求 MESL 接口 {path} 失败，请检查网络连接"))?;
     let status = resp.status();
-    let bytes = resp.bytes().await.context("读取 MESL 响应失败")?;
+    let bytes = read_limited(resp, MAX_API_BYTES)
+        .await
+        .context("读取 MESL 响应失败")?;
     if !status.is_success() {
         let msg = serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|v| v["message"].as_str().map(str::to_owned))
             .filter(|m| !m.trim().is_empty());
-        if let Some(m) = msg {
-            bail!("{m}（HTTP {}）", status.as_u16());
+        let text = if let Some(m) = msg {
+            format!("{m}（HTTP {}）", status.as_u16())
+        } else {
+            format!("{path} 返回 HTTP {}", status.as_u16())
+        };
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(AuthExpiredError(text).into());
         }
-        bail!("{path} 返回 HTTP {}", status.as_u16());
+        bail!("{text}");
     }
     if path == "access/openSubscribe" && bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(json!({}));
@@ -259,12 +297,20 @@ pub async fn login_verify(
 
 pub fn ensure_flag_tags(raw: &str) -> Result<String> {
     let mut url = Url::parse(raw.trim()).context("MESL 返回的订阅地址无效")?;
+    let host = url.host_str().context("订阅地址缺少主机名")?;
+    let lower = host.to_ascii_lowercase();
     ensure!(
         url.scheme() == "https"
-            && url.host_str().is_some()
             && url.username().is_empty()
-            && url.password().is_none(),
-        "订阅地址必须是无内嵌凭据的 HTTPS 地址"
+            && url.password().is_none()
+            && lower != "localhost"
+            && !lower.ends_with(".localhost")
+            && host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .map(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                .unwrap_or(true),
+        "订阅地址必须是公网且无内嵌凭据的 HTTPS 地址"
     );
     let has_flag = url.query_pairs().any(|(k, v)| k == "flag" && v == "tags");
     if !has_flag {
@@ -319,7 +365,9 @@ async fn fetch_subscribe_once(client: &Client, auth_data: &str) -> Result<(Strin
         "下载 MESL 订阅失败，HTTP {}",
         resp.status().as_u16()
     );
-    let bytes = resp.bytes().await.context("读取 MESL 订阅内容失败")?;
+    let bytes = read_limited(resp, MAX_YAML_BYTES)
+        .await
+        .context("读取 MESL 订阅内容失败")?;
     let yaml = validate_yaml(&bytes)?;
     Ok((final_url, yaml))
 }
@@ -361,10 +409,10 @@ pub async fn ensure_logo(path: &Path) {
     if !resp.status().is_success() {
         return;
     }
-    let Ok(bytes) = resp.bytes().await else {
+    let Ok(bytes) = read_limited(resp, MAX_LOGO_BYTES).await else {
         return;
     };
-    if bytes.is_empty() || bytes.len() > MAX_LOGO_BYTES {
+    if bytes.is_empty() {
         return;
     }
     if image::load_from_memory(&bytes).is_err() {

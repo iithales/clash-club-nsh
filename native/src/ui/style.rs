@@ -934,22 +934,33 @@ pub fn icon(path: &str, size: f32, color: impl IntoReactive<AdaptiveColor>) -> S
 }
 
 pub fn logo(tray: bool) -> ImageSrc {
+    use std::sync::LazyLock;
     if tray {
         #[cfg(target_os = "linux")]
         {
-            let (width, height, pixels) = linux_tray_pixels();
-            return ImageSrc::rgba(width, height, pixels);
+            static LINUX_TRAY: LazyLock<ImageSrc> = LazyLock::new(|| {
+                let (width, height, pixels) = linux_tray_pixels();
+                ImageSrc::rgba(width, height, pixels)
+            });
+            return LINUX_TRAY.clone();
         }
         #[cfg(not(target_os = "linux"))]
-        return ImageSrc::svg_markup(include_str!("../../assets/tray.svg"));
+        {
+            static TRAY_SVG: LazyLock<ImageSrc> =
+                LazyLock::new(|| ImageSrc::svg_markup(include_str!("../../assets/tray.svg")));
+            return TRAY_SVG.clone();
+        }
     }
-    let encoded: &[u8] = include_bytes!("../../assets/tray.png");
-    let size = 72;
-    let icon = ::image::load_from_memory(encoded)
-        .expect("bundled Clash Club icon")
-        .thumbnail_exact(size, size)
-        .into_rgba8();
-    ImageSrc::rgba(size, size, icon.into_raw())
+    static APP_LOGO: LazyLock<ImageSrc> = LazyLock::new(|| {
+        let encoded: &[u8] = include_bytes!("../../assets/tray.png");
+        let size = 72;
+        let icon = ::image::load_from_memory(encoded)
+            .expect("bundled Clash Club icon")
+            .thumbnail_exact(size, size)
+            .into_rgba8();
+        ImageSrc::rgba(size, size, icon.into_raw())
+    });
+    APP_LOGO.clone()
 }
 
 #[cfg(any(target_os = "linux", test))]

@@ -404,7 +404,7 @@ impl Connection {
     }
 }
 
-#[derive(Default, Deserialize, Clone, Copy)]
+#[derive(Default, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(default)]
 pub struct Speed {
     pub up: u64,
@@ -475,9 +475,15 @@ impl Api {
     ) -> Result<Bytes> {
         let io = TokioIo::new(stream);
         let (mut tx, conn) = http1::handshake(io).await?;
-        tokio::spawn(async move {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _conn = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
-        });
+        }));
         if path == "/version" && !secret.is_empty() {
             // A different service can win the ephemeral port. Check for the
             // controller's unauthenticated response on this very connection
@@ -621,10 +627,10 @@ impl Api {
             req.headers_mut()
                 .insert("Authorization", format!("Bearer {secret}").parse()?);
         }
-        let (socket, _) = timeout(
-            Duration::from_secs(5),
-            client_async(req, self.connect().await?),
-        )
+        let (socket, _) = timeout(Duration::from_secs(5), async {
+            let conn = self.connect().await?;
+            Ok::<_, anyhow::Error>(client_async(req, conn).await?)
+        })
         .await??;
         Ok(Feed(socket))
     }

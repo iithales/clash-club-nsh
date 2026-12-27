@@ -316,15 +316,8 @@ fn google_region_and_antigravity(
     let google = find("google");
 
     let norm = |raw: &str| -> String {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "CHN" => "CN".into(),
-            "HKG" => "HK".into(),
-            "MAC" => "MO".into(),
-            "TWN" => "TW".into(),
-            "JPN" => "JP".into(),
-            "USA" => "US".into(),
-            other => other.to_owned(),
-        }
+        crate::engine::probe::parse::normalize_country_code(raw)
+            .unwrap_or_else(|| raw.trim().to_ascii_uppercase())
     };
 
     let gemini_region = gemini.map(|s| norm(&s.region)).unwrap_or_default();
@@ -637,14 +630,21 @@ fn eval_plugin_js(script: &str, ctx_input: Option<&Value>) -> Result<Value> {
                  globalThis.__clubPlugin=null;\
                  globalThis.defineNodePlugin=function(spec){globalThis.__clubPlugin=spec;return spec;};",
             )?;
-            let run_expr = if ctx_input.is_some() {
-                "(() => { const p = globalThis.__clubPlugin; if (!p || typeof p.run !== 'function') throw new Error('missing run'); return JSON.stringify(p.run(JSON.parse(input)) || {}); })()"
+            c.eval::<(), _>(script)?;
+            let plugin: rquickjs::Object = c.globals().get("__clubPlugin")?;
+            let run: rquickjs::Function = plugin.get("run")?;
+            let result: rquickjs::Value = if let Some(input) = ctx_input {
+                let parsed: rquickjs::Value = c.json_parse(input.to_string())?;
+                run.call((parsed,))?
             } else {
-                "(() => { const p = globalThis.__clubPlugin; if (!p || typeof p.run !== 'function') throw new Error('missing defineNodePlugin/run'); return JSON.stringify({ id: p.id || '', name: p.name || '', description: p.description || '', needs: Array.isArray(p.needs) ? p.needs : [] }); })()"
+                c.eval(
+                    "(() => { const p = globalThis.__clubPlugin; return { id: p.id || '', name: p.name || '', description: p.description || '', needs: Array.isArray(p.needs) ? p.needs : [] }; })()",
+                )?
             };
-            let source = format!("(function(input){{\n{script}\n;return {run_expr};\n}})");
-            let fun: rquickjs::Function = c.eval(source)?;
-            fun.call((ctx_input.map(ToString::to_string).unwrap_or_default(),))
+            let Some(encoded) = c.json_stringify(result)? else {
+                return Ok("{}".into());
+            };
+            encoded.to_string()
         })
         .map_err(|_| anyhow::anyhow!("节点插件脚本执行失败，请检查 defineNodePlugin 定义与返回值"))?;
     let value: Value = serde_json::from_str(&text).context("节点插件未返回有效的 JSON 对象")?;

@@ -430,7 +430,7 @@ impl Layout {
                 .collect::<Vec<_>>()
         });
         if !targets.is_empty() {
-            s.send(Action::Delay(targets))
+            s.test_delays(targets)
         }
     }
 }
@@ -812,7 +812,7 @@ fn node(
     }
     card.child(
         control(format!("测速 {group} · {name}"), move || {
-            s.send(Action::Delay(vec![name.clone()]));
+            s.test_delays(vec![name.clone()]);
         })
         .absolute()
         .bottom(px(if simple {

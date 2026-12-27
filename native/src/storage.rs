@@ -160,22 +160,40 @@ impl Workspace {
             .context("此数据目录已由另一个 Clash Club 实例打开")?;
         let ws = Self { root, _lock: lock };
         ws.recover()?;
+        ws.sweep_orphans();
         Ok(ws)
     }
 
-    pub fn read(&self, name: &str) -> Result<Option<String>> {
-        let path = child(&self.root, name)?;
-        if path.try_exists()? {
-            Ok(Some(read_text(&path)?))
-        } else {
-            Ok(None)
+    fn sweep_orphans(&self) {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if (name.starts_with(".stage-") || name.starts_with(".done-"))
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
+    }
+
+    pub fn read(&self, name: &str) -> Result<Option<String>> {
+        read_in(&self.root, name)
     }
 
     /// A journal is published before the first replacement. Keeping it until
     /// runtime activation succeeds also makes interrupted multi-file edits reversible.
     pub fn stage(&self, changes: &Changes) -> Result<Transaction<'_>> {
-        ensure!(!self.journal().exists(), "上次配置更新尚未回滚");
+        for text in changes.values().flatten() {
+            ensure!(text.len() as u64 <= DOCUMENT_LIMIT, "配置文件过大");
+        }
+        if self.journal().exists() {
+            self.recover().context("上次配置更新尚未回滚")?;
+        }
         let staging = tempfile::Builder::new()
             .prefix(".stage-")
             .tempdir_in(&self.root)?;
@@ -185,8 +203,10 @@ impl Workspace {
             let exists = path.try_exists()?;
             if exists {
                 let backup = staging.path().join(i.to_string());
-                fs::copy(path, &backup)?;
-                File::options().write(true).open(backup)?.sync_all()?;
+                let mut src = File::open(&path)?;
+                let mut dst = File::create(&backup)?;
+                std::io::copy(&mut src, &mut dst)?;
+                dst.sync_all()?;
             }
             index.push((name, exists));
         }
@@ -200,7 +220,6 @@ impl Workspace {
         for (name, text) in changes {
             let file = child(&self.root, name)?;
             if let Some(text) = text {
-                ensure!(text.len() as u64 <= DOCUMENT_LIMIT, "配置文件过大");
                 atomic_write(&file, text.as_bytes())?;
             } else if file.try_exists()? {
                 fs::remove_file(&file)?;
@@ -229,7 +248,10 @@ impl Workspace {
                     &read_limited(&child(&journal, &i.to_string())?, DOCUMENT_LIMIT)?,
                 )?;
             } else if path.try_exists()? {
-                fs::remove_file(path)?;
+                fs::remove_file(&path)?;
+                if let Some(parent) = path.parent() {
+                    sync_dir(parent)?;
+                }
             }
         }
         self.finish()
@@ -241,6 +263,15 @@ impl Workspace {
             .tempdir_in(&self.root)?;
         fs::rename(self.journal(), done.path().join("old"))?;
         sync_dir(&self.root)
+    }
+}
+
+pub fn read_in(root: &Path, name: &str) -> Result<Option<String>> {
+    let path = child(root, name)?;
+    if path.try_exists()? {
+        Ok(Some(read_text(&path)?))
+    } else {
+        Ok(None)
     }
 }
 

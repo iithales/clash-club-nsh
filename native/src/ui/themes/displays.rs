@@ -6,11 +6,25 @@ use crate::{
 use nsh_core::element::ImageSrc;
 
 pub(super) fn art(artwork: Artwork, preview: bool) -> ImageSrc {
-    let data: &[u8] = match (artwork, preview) {
-        (Artwork::Sunset, false) => include_bytes!("../../../assets/sunset.jpg"),
-        (Artwork::Sunset, true) => include_bytes!("../../../assets/sunset-preview.jpg"),
-    };
-    nsh_core::platform::clipboard::data_uri("image/jpeg", data).into()
+    use std::sync::LazyLock;
+    static SUNSET_FULL: LazyLock<ImageSrc> = LazyLock::new(|| {
+        nsh_core::platform::clipboard::data_uri(
+            "image/jpeg",
+            include_bytes!("../../../assets/sunset.jpg"),
+        )
+        .into()
+    });
+    static SUNSET_PREVIEW: LazyLock<ImageSrc> = LazyLock::new(|| {
+        nsh_core::platform::clipboard::data_uri(
+            "image/jpeg",
+            include_bytes!("../../../assets/sunset-preview.jpg"),
+        )
+        .into()
+    });
+    match (artwork, preview) {
+        (Artwork::Sunset, false) => SUNSET_FULL.clone(),
+        (Artwork::Sunset, true) => SUNSET_PREVIEW.clone(),
+    }
 }
 
 fn banner_height(s: State) -> Points {

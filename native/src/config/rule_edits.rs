@@ -234,8 +234,17 @@ impl Book {
             string(c.item(Kind::Profile, &profile)?, "name").to_owned()
         };
         let global = c.read(ws, &Document::GlobalRules)?;
-        let local = c.draft().subscription_rule_text(ws, &profile)?;
         let binding = binding(c, &profile);
+        let draft_for_local = c.draft();
+        let local = if binding.is_empty()
+            || draft_for_local
+                .active_overrides(&profile)
+                .is_ok_and(|active| active.contains(&binding.as_str()))
+        {
+            draft_for_local.subscription_rule_text(ws, &profile)?
+        } else {
+            String::new()
+        };
         let override_sources = c
             .items(Kind::Override)
             .iter()

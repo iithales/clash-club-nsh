@@ -76,10 +76,19 @@ impl Service {
         let map = fields.as_object_mut().ok_or(Error::Invalid)?;
         map.shift_remove("revision");
         if call.tool.name == "import_wireguard_override" {
-            let (name, _) = wg(&call.args)?;
+            let (name, wg_fields) = wg(&call.args)?;
             map.shift_remove("config");
             map.shift_remove("fields");
             map.insert("name".into(), json!(name));
+            let peers: Vec<Value> = wg_fields
+                .peers
+                .iter()
+                .map(|p| json!({"endpoint": p.endpoint, "allowedIPs": p.allowed_ips}))
+                .collect();
+            map.insert("peers".into(), Value::Array(peers));
+            if !wg_fields.dns.is_empty() {
+                map.insert("dns".into(), json!(wg_fields.dns));
+            }
         }
         if call.tool.name == "set_rule_enabled" {
             let (rules, rev) = self.runtime_rules().await?;
@@ -306,27 +315,39 @@ impl Service {
                 .map(|_| json!({"success":true}))
                 .map_err(|_| Error::Validation),
             "update_profile" => {
-                let item = item.ok_or(Error::NotFound)?;
+                let item = item.ok_or(Error::NotFound)?.clone();
                 if item["type"] != "remote" || item["pluginId"].is_string() {
                     return Err(Error::Invalid);
                 }
                 if item["useProxy"] == true && !self.mixed_available() {
                     return Err(Error::Core);
                 }
-                let mut dl =
-                    crate::config::subscription::Download::fetch(c, Kind::Profile, item.clone())
+                if !self.updating.insert(id.to_owned()) {
+                    return Err(Error::Conflict);
+                }
+                let result = async {
+                    let mut dl = crate::config::subscription::Download::fetch(
+                        &self.catalog,
+                        Kind::Profile,
+                        item,
+                    )
+                    .await
+                    .map_err(|_| Error::Network)?;
+                    let mut draft = self.catalog.draft();
+                    self.convert_profile(&mut dl.item, &mut dl.text)
                         .await
-                        .map_err(|_| Error::Network)?;
-                let mut draft = c.draft();
-                self.convert_profile(&mut dl.item, &mut dl.text)
-                    .await
-                    .map_err(|_| Error::Validation)?;
-                dl.apply(&mut draft, Kind::Profile)
-                    .map_err(|_| Error::Validation)?;
-                self.apply(draft, c.current() == id)
-                    .await
-                    .map_err(|_| Error::Validation)?;
-                done()
+                        .map_err(|_| Error::Validation)?;
+                    dl.apply(&mut draft, Kind::Profile)
+                        .map_err(|_| Error::Validation)?;
+                    let reload = self.catalog.current() == id;
+                    self.apply(draft, reload)
+                        .await
+                        .map_err(|_| Error::Validation)?;
+                    done()
+                }
+                .await;
+                self.updating.remove(id);
+                result
             }
             "set_proxy_mode" => self
                 .change(Change::Set(json!({"mode":a["mode"]})))
@@ -368,7 +389,8 @@ impl Service {
                 let key = fields
                     .import(&mut draft, &name, global, profile)
                     .map_err(|_| Error::Validation)?;
-                self.apply(draft, false)
+                let reload = global || profile == Some(c.current());
+                self.apply(draft, reload)
                     .await
                     .map_err(|_| Error::Validation)?;
                 let mut result = json!({"id":key,"name":name,"global":global});

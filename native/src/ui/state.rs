@@ -128,6 +128,7 @@ pub(crate) struct State {
     pub expanded: Signal<Option<BTreeSet<String>>>,
     pub show_hidden: Signal<bool>,
     pub testing: Signal<bool>,
+    pub(super) delay_serial: Signal<u64>,
     pub(super) testing_nodes: Signal<DelayProgress>,
     pub rules: Signal<Arc<Vec<Rule>>>,
     pub providers: Signal<Arc<Vec<Provider>>>,
@@ -185,7 +186,7 @@ impl State {
             busy: signal(false),
             quitting: signal(false),
             notice: signal(None),
-            speed: live(Speed::default()),
+            speed: signal(Speed::default()),
             summary: signal(Summary::default()),
             diagnostics: signal(vec![]),
             plugins: signal(Arc::new(crate::engine::plugins::PluginSnapshot {
@@ -213,6 +214,7 @@ impl State {
             expanded: signal(None),
             show_hidden: signal(false),
             testing: signal(false),
+            delay_serial: signal(0),
             testing_nodes: signal(DelayProgress::default()),
             rules: live(Arc::default()),
             providers: live(Arc::default()),
@@ -369,8 +371,15 @@ impl State {
     }
 
     pub(super) fn end_test(self) {
+        self.delay_serial.update(|n| *n = n.wrapping_add(1));
         self.testing_nodes.set(DelayProgress::default());
         self.testing.set(false);
+    }
+
+    pub(super) fn test_delays(self, names: Vec<String>) {
+        let serial = self.delay_serial.get_untracked().wrapping_add(1);
+        self.delay_serial.set(serial);
+        self.send(Action::Delay(serial, names));
     }
 
     pub fn send(self, action: Action) {
@@ -379,7 +388,7 @@ impl State {
         }
         if let Some(c) = self.client.get() {
             let testing = match &action {
-                Action::Delay(names) => Some(DelayProgress::new(names)),
+                Action::Delay(serial, names) => Some((*serial, DelayProgress::new(names))),
                 _ => None,
             };
             let intent = feedback::Intent::from_action(self, &action);
@@ -399,7 +408,8 @@ impl State {
             match c.dispatch(action, ticket) {
                 Err(e) => self.error(e.to_string()),
                 Ok(()) => {
-                    if let Some(nodes) = testing {
+                    if let Some((serial, nodes)) = testing {
+                        self.delay_serial.set(serial);
                         self.testing_nodes.set(nodes);
                         self.testing.set(true)
                     }
@@ -743,10 +753,29 @@ impl State {
                     self.profile_preview.set(report);
                 }
             }
-            Event::Detail(title, text) => self.panel.set(Some(Panel::Detail(title, text))),
+            Event::Detail(title, text) => {
+                if self
+                    .panel
+                    .with_untracked(|p| p.is_none() || matches!(p, Some(Panel::Detail(..))))
+                {
+                    self.panel.set(Some(Panel::Detail(title, text)));
+                }
+            }
             Event::Plugins(snapshot) => self.plugins.set(snapshot),
+            Event::ProfileIcons(icons) => {
+                self.plugins.update(|snap| {
+                    let mut next = (**snap).clone();
+                    next.profile_icons.extend(icons);
+                    *snap = Arc::new(next);
+                });
+            }
             Event::NodePluginResult(result) => {
-                self.panel.set(Some(Panel::NodePluginResult(result)));
+                if self
+                    .panel
+                    .with_untracked(|p| matches!(p, Some(Panel::NodePluginLoading { .. })))
+                {
+                    self.panel.set(Some(Panel::NodePluginResult(result)));
+                }
             }
             Event::MeslChallenge(challenge) => {
                 self.mesl_challenge.set(Some(challenge));
@@ -940,7 +969,10 @@ impl State {
                     self.preview.finish_load(error);
                 }
             }
-            Event::Delay(name, ms) => {
+            Event::Delay(serial, name, ms) => {
+                if self.delay_serial.get_untracked() != serial {
+                    return;
+                }
                 self.testing_nodes.update(|nodes| {
                     nodes.pending.remove(&name);
                 });
@@ -958,7 +990,11 @@ impl State {
                     self.delays.update(|d| d.extend(changes));
                 }
             }
-            Event::DelaysDone => self.end_test(),
+            Event::DelaysDone(serial) => {
+                if self.delay_serial.get_untracked() == serial {
+                    self.end_test();
+                }
+            }
             Event::Usage(report) => self.report.set(report),
             Event::DnsResult(text) => self.dns_result.set(text),
             Event::RefreshFailed(page, message) => {

@@ -121,16 +121,22 @@ async function resolveResource(binInfo) {
 async function downloadFile(url, target) {
   const response = await fetch(url, {
     method: 'GET',
-    headers: { 'Content-Type': 'application/octet-stream' }
+    headers: { 'Content-Type': 'application/octet-stream' },
+    signal: globalThis.AbortSignal.timeout(120_000)
   })
   if (!response.ok || !response.body) {
     throw new Error(`Download failed (${response.status}) for "${url}"`)
   }
+  const expected = Number(response.headers.get('content-length') || 0)
   const staging = fs.mkdtempSync(path.join(path.dirname(target), '.download-'))
   const file = path.join(staging, path.basename(target))
   try {
     await pipeline(response.body, fs.createWriteStream(file))
-    if (!fs.statSync(file).size) throw new Error(`Empty download for "${url}"`)
+    const actual = fs.statSync(file).size
+    if (!actual) throw new Error(`Empty download for "${url}"`)
+    if (expected > 0 && actual !== expected) {
+      throw new Error(`Truncated download for "${url}": expected ${expected} bytes, got ${actual}`)
+    }
     fs.renameSync(file, target)
   } finally {
     fs.rmSync(staging, { recursive: true, force: true })

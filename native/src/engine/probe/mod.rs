@@ -1,6 +1,6 @@
 //! Read-only dashboard probes. Only fixed public HTTPS destinations, through
 //! the running core's HTTP listener. Never retry via the OS default route.
-mod parse;
+pub(crate) mod parse;
 mod selected;
 use super::{
     api::{Api, Connections},

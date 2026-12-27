@@ -7,12 +7,28 @@ pub(super) fn compact() -> bool {
     window().width.0 < 1050.
 }
 
+fn widget_has(w: &Widget, pred: &impl Fn(&Widget) -> bool) -> bool {
+    if pred(w) {
+        return true;
+    }
+    match w {
+        Widget::Row { children, .. }
+        | Widget::Stack { children, .. }
+        | Widget::Card { children, .. }
+        | Widget::Section { children, .. } => children.iter().any(|c| widget_has(c, pred)),
+        Widget::Banner { content, .. } => widget_has(content, pred),
+        Widget::When { yes, no, .. } => widget_has(yes, pred) || widget_has(no, pred),
+        _ => false,
+    }
+}
+
 pub(in crate::ui) fn workspace(s: State) -> Option<View> {
     let shell = s.themes.current(|p| p.shell.clone())?;
     let small = computed(compact);
     let frames = Arc::new(shell);
     let nav = frames.clone();
     let side_frames = frames.clone();
+    let escape_frames = frames.clone();
     let order = computed(move || s.themes.preferences.with(|p| p.order.clone()));
     // The app keeps its own drag region, command palette, and escape
     // route back to the store even if a plugin mis-sizes its body.
@@ -43,11 +59,14 @@ pub(in crate::ui) fn workspace(s: State) -> Option<View> {
                 color
             }
         });
-    top = if has_split {
-        top.pl(px(15.))
-    } else {
-        top.pl(title_bar_padding)
-    };
+    let top_frames = frames.clone();
+    top = top.pl(move || {
+        if top_frames.at(small.get()).sidebar.is_some() {
+            px(15.)
+        } else {
+            title_bar_padding()
+        }
+    });
     if top_border {
         top = top.border_b_1().border_color(border());
     }
@@ -138,13 +157,62 @@ pub(in crate::ui) fn workspace(s: State) -> Option<View> {
                 .relative()
                 .child(body)
                 .child(
-                    view()
+                    row()
                         .absolute()
                         .top(px(0.))
                         .left(px(0.))
                         .right(px(0.))
                         .h(px(28.))
-                        .window_drag(true),
+                        .pr(px(10.))
+                        .justify_end()
+                        .items_center()
+                        .window_drag(true)
+                        .child(dynamic(move || {
+                            let frame = escape_frames.at(small.get());
+                            let has_commands = frame.sidebar.as_ref().is_some_and(|w| {
+                                widget_has(w, &|x| {
+                                    matches!(
+                                        x,
+                                        Widget::Slot {
+                                            name: Slot::Commands,
+                                            ..
+                                        }
+                                    )
+                                })
+                            });
+                            let has_themes = frame.sidebar.as_ref().is_some_and(|w| {
+                                widget_has(w, &|x| {
+                                    matches!(
+                                        x,
+                                        Widget::Slot {
+                                            name: Slot::Themes,
+                                            ..
+                                        } | Widget::Link {
+                                            page: Destination::Builtin(Page::Themes),
+                                            ..
+                                        } | Widget::Card {
+                                            to: Some(Destination::Builtin(Page::Themes)),
+                                            ..
+                                        }
+                                    )
+                                })
+                            });
+                            row()
+                                .gap(px(4.))
+                                .children((!has_commands).then(|| {
+                                    icon_button("命令面板", SEARCH_ICON, muted(), move || {
+                                        s.palette.set(true)
+                                    })
+                                }))
+                                .children((!has_themes).then(|| {
+                                    icon_button(
+                                        Page::Themes.title(),
+                                        Page::Themes.path(),
+                                        accent(),
+                                        move || s.goto(Page::Themes),
+                                    )
+                                }))
+                        })),
                 )
         } else {
             view()

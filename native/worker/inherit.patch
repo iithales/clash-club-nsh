@@ -39,7 +39,7 @@
          if let Some(live) = &mut self.live {
              live.exit.abort();
              let _ = (&mut live.exit).await;
-@@ -223,14 +234,23 @@
+@@ -223,14 +234,26 @@
              tunnel: self.env.tunnel.clone(),
              auto_detect: applied.tun.auto_detect_interface,
          });
@@ -52,7 +52,10 @@
 -        );
 -        if let Err(err) = tun.admit(starting).await {
 +        let result: Result<(), StartError> = async {
-+            let (lease, fd) = club::Lease::open(&options).await?;
++            let (lease, fd) = club::Lease::open(&options, exclusion.clone()).await?;
++            // Store the lease immediately so cancellation or admit errors release
++            // it via spawn_blocking in `tun.close()` rather than blocking Drop.
++            tun.lease = Some(lease);
 +            let starting = self.begin_tun(
 +                &options,
 +                DeviceSource::Adopt(fd),
@@ -62,7 +65,7 @@
 +            );
 +            tun.admit(starting).await?;
 +            // Wait for the stack and KeepOffDevice before activating routes.
-+            tun.lease = Some(lease.activate().await?);
++            tun.lease.as_mut().expect("lease stored above").activate().await?;
 +            Ok(())
 +        }
 +        .await;

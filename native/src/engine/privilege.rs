@@ -13,9 +13,27 @@ const CAP_SPEC: &str = "cap_net_admin,cap_net_bind_service,cap_net_raw=+ep";
 
 #[cfg(any(target_os = "linux", test))]
 fn has_required_caps(output: &str) -> bool {
-    let lower = output.to_ascii_lowercase();
-    REQUIRED_CAPS.iter().all(|cap| lower.contains(cap))
-        && (lower.contains("=ep") || lower.contains("+ep"))
+    let mut granted = std::collections::HashSet::new();
+    for line in output.lines() {
+        // getcap formats: `<path> <caps>` (modern) or `<path> = <caps>` (older).
+        let Some(rest) = line.split_once(' ').map(|(_, r)| r.trim()) else {
+            continue;
+        };
+        let rest = rest.strip_prefix('=').map(str::trim).unwrap_or(rest);
+        for clause in rest.split_whitespace() {
+            let lower = clause.to_ascii_lowercase();
+            let Some((caps, flags)) = lower.split_once('=').or_else(|| lower.split_once('+'))
+            else {
+                continue;
+            };
+            if flags.contains('e') && flags.contains('p') {
+                for cap in caps.split(',') {
+                    granted.insert(cap.to_owned());
+                }
+            }
+        }
+    }
+    REQUIRED_CAPS.iter().all(|cap| granted.contains(*cap))
 }
 
 #[cfg(target_os = "linux")]
@@ -178,6 +196,12 @@ mod tests {
         ));
         assert!(has_required_caps(
             "/opt/concord = cap_net_admin,cap_net_bind_service,cap_net_raw+ep\n"
+        ));
+        assert!(has_required_caps(
+            "/opt/concord cap_net_admin=ep cap_net_bind_service=ep cap_net_raw=ep\n"
+        ));
+        assert!(!has_required_caps(
+            "/opt/concord cap_net_admin=i cap_net_bind_service,cap_net_raw=ep\n"
         ));
         assert!(!has_required_caps("/opt/concord cap_net_admin=ep\n"));
         assert!(!has_required_caps(""));

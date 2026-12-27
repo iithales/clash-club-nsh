@@ -80,12 +80,17 @@ impl Pending {
     }
 
     async fn next(&self) -> Event {
-        self.ready.notified().await;
-        let mut logs = self.entries.lock().unwrap();
-        if logs.len() == 1 {
-            Event::Log(logs.pop_front().unwrap())
-        } else {
-            Event::LogHistory(std::mem::take(&mut *logs))
+        loop {
+            let notified = self.ready.notified();
+            {
+                let mut logs = self.entries.lock().unwrap();
+                if logs.len() == 1 {
+                    return Event::Log(logs.pop_front().unwrap());
+                } else if !logs.is_empty() {
+                    return Event::LogHistory(std::mem::take(&mut *logs));
+                }
+            }
+            notified.await;
         }
     }
 }

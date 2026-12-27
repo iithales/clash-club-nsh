@@ -147,17 +147,31 @@ impl Page {
 pub(crate) fn tray(s: State) {
     let icon = logo(true);
     let speed_text = computed(move || {
-        if s.tray_speed.get() && s.running() {
+        // Windows ignores tray title text; skip subscribing to live speed ticks there.
+        if !cfg!(target_os = "windows") && s.tray_speed.get() && s.running() {
             let v = s.speed.get();
             Some(format!(" ↓ {}  ↑ {}", rate(v.down), rate(v.up)))
         } else {
             None
         }
     });
-    effect(move || {
+    let menu_state = computed(move || {
         let running = s.running();
         let proxy = s.switch_on(Page::Proxy);
         let tun = s.switch_on(Page::Tun);
+        let core_pending = s.feedback.core_pending();
+        let switches_locked = s.feedback.switches_locked();
+        let mode = if running {
+            s.config()
+                .map(|c| string(&c.control, "mode").to_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        (running, proxy, tun, core_pending, switches_locked, mode)
+    });
+    effect(move || {
+        let (running, proxy, tun, core_pending, switches_locked, mode) = menu_state.get();
         let speed = speed_text.get().map(TrayTitleRun::new);
         let show = move || s.show();
         let mut entries = vec![
@@ -168,29 +182,25 @@ pub(crate) fn tray(s: State) {
             } else {
                 "启动内核"
             })
-            .disabled(s.feedback.core_pending())
+            .disabled(core_pending)
             .on_select(move || s.start_stop()),
         ];
         entries.push(
             MenuItem::new("系统代理")
                 .checked(proxy)
-                .disabled(s.feedback.switches_locked())
+                .disabled(switches_locked)
                 .on_select(move || s.toggle_switch(Page::Proxy)),
         );
         entries.push(
             MenuItem::new("虚拟网卡")
                 .checked(tun)
-                .disabled(s.feedback.switches_locked())
+                .disabled(switches_locked)
                 .on_select(move || {
                     s.show();
                     s.toggle_switch(Page::Tun)
                 }),
         );
         if running {
-            let mode = s
-                .config()
-                .map(|c| string(&c.control, "mode").to_owned())
-                .unwrap_or_default();
             entries.push(MenuItem::submenu(
                 "代理模式",
                 MODES.map(|(key, title)| {
@@ -606,13 +616,6 @@ fn workspace(s: State) -> View {
         .size_full()
         .child(frame)
         .child(proxies::context_menu(s))
-        .child(dynamic(move || {
-            let Some(panel) = s.panel.get() else {
-                return view();
-            };
-            forms::overlay(s, panel)
-        }))
-        .child(when(move || s.palette.get(), move || commands::palette(s)))
 }
 
 pub(crate) fn shell(s: State) -> View {
@@ -646,17 +649,28 @@ pub(crate) fn shell(s: State) -> View {
             detached.set(false);
         }
     });
-    view().size_full().child(when(
-        move || !detached.get(),
-        move || {
-            // A plugin can replace its frame without changing a single color token.
-            dynamic(move || {
-                s.themes.current(|_| ());
-                let _ = nsh_core::element::tokens();
-                untracked(|| styled_shell(s))
-            })
-        },
-    ))
+    // Keep modals and command palette mounted outside the theme-frame dynamic
+    // boundary so OS accent or theme updates never discard active form drafts.
+    view()
+        .size_full()
+        .child(when(
+            move || !detached.get(),
+            move || {
+                // A plugin can replace its frame without changing a single color token.
+                dynamic(move || {
+                    s.themes.current(|_| ());
+                    let _ = nsh_core::element::tokens();
+                    untracked(|| styled_shell(s))
+                })
+            },
+        ))
+        .child(dynamic(move || {
+            let Some(panel) = s.panel.get() else {
+                return view();
+            };
+            forms::overlay(s, panel)
+        }))
+        .child(when(move || s.palette.get(), move || commands::palette(s)))
 }
 
 fn styled_shell(s: State) -> View {

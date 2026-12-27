@@ -2519,9 +2519,9 @@ fn RouteFixture() -> impl IntoElement {
                         Ok(())
                     }
                 }
-                Action::Delay(names) if names == ["Example B"] => {
-                    s.receive(Event::Delay(names[0].clone(), 21));
-                    s.receive(Event::DelaysDone);
+                Action::Delay(serial, names) if names == ["Example B"] => {
+                    s.receive(Event::Delay(serial, names[0].clone(), 21));
+                    s.receive(Event::DelaysDone(serial));
                     Ok(())
                 }
                 _ => Err("意外的快捷操作".into()),
@@ -3565,12 +3565,22 @@ fn proxy_delay_reorders_before_batch_finishes() -> Result<(), String> {
         });
         cleanup(move || handle.cancel());
         on_key("f6", move |_| {
-            s.receive(Event::Delay("Example A".into(), 12))
+            s.receive(Event::Delay(
+                s.delay_serial.get_untracked(),
+                "Example A".into(),
+                12,
+            ))
         });
         on_key("f7", move |_| {
-            s.receive(Event::Delay("Example B".into(), 8))
+            s.receive(Event::Delay(
+                s.delay_serial.get_untracked(),
+                "Example B".into(),
+                8,
+            ))
         });
-        on_key("f8", move |_| s.receive(Event::DelaysDone));
+        on_key("f8", move |_| {
+            s.receive(Event::DelaysDone(s.delay_serial.get_untracked()))
+        });
         s.goto(Page::Proxies);
         crate::window(s)
     }

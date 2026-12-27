@@ -86,7 +86,14 @@ function signingIdentity() {
     ...list.matchAll(/([0-9A-F]{40}) "(Developer ID Application|Apple Development):/g)
   ]
   if (matches.length > 1) throw new Error('Select one identity with NSH_MACOS_SIGN_IDENTITY')
-  if (!matches.length) console.warn('Ad hoc build. Set NSH_MACOS_SIGN_IDENTITY for signed builds.')
+  if (!matches.length) {
+    if (process.env.CI) {
+      throw new Error(
+        'Missing macOS signing identity in CI; set NSH_MACOS_SIGN_IDENTITY=- explicitly for ad hoc builds.'
+      )
+    }
+    console.warn('Ad hoc build. Set NSH_MACOS_SIGN_IDENTITY for signed builds.')
+  }
   return matches[0]?.[1] ?? '-'
 }
 const identity = signingIdentity()

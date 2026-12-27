@@ -39,11 +39,12 @@ fn rewrite_rule(rule: &mut Value, before: &str, after: &str) -> bool {
         return false;
     }
     let mut parts = raw.split(',').collect::<Vec<_>>();
-    if let Some(target) = parts
-        .iter_mut()
-        .rev()
-        .find(|p| !matches!(p.trim(), "no-resolve" | "src"))
-        && target.trim() == before
+    if let Some(target) = parts.iter_mut().rev().find(|p| {
+        !matches!(
+            p.trim(),
+            "no-resolve" | "src" | "prefer-ipv6" | "force-remote-dns"
+        )
+    }) && target.trim() == before
     {
         *target = after;
         *rule = json!(parts.join(","));
@@ -158,7 +159,10 @@ impl Form {
         form.kind = ty.trim().to_owned();
         let mut options = vec![];
         while let Some((prefix, opt)) = rest.rsplit_once(',') {
-            if !matches!(opt.trim(), "no-resolve" | "src") {
+            if !matches!(
+                opt.trim(),
+                "no-resolve" | "src" | "prefer-ipv6" | "force-remote-dns"
+            ) {
                 break;
             }
             options.push(opt.trim());

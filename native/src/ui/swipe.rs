@@ -45,11 +45,7 @@ pub(super) fn bind(area: View, s: State, page: Page, previous: Page) -> View {
         // opening a dialog cannot pop the next page.
         let (tx, mut rx) = watch::channel(Swipe::Progress(0.));
         drop(run_on_main_thread(move || install(node, tx)));
-        cleanup(move || {
-            drop(run_on_main_thread(move || remove(node)));
-            offset.set(0.);
-        });
-        spawn(async move {
+        let handle = spawn(async move {
             while rx.changed().await.is_ok() {
                 let update = *rx.borrow_and_update();
                 match update {
@@ -64,6 +60,11 @@ pub(super) fn bind(area: View, s: State, page: Page, previous: Page) -> View {
                     }
                 }
             }
+        });
+        cleanup(move || {
+            handle.cancel();
+            drop(run_on_main_thread(move || remove(node)));
+            offset.set(0.);
         });
     });
     area.element_ref(&target)
@@ -107,8 +108,11 @@ fn install(node: NodeId, tx: watch::Sender<Swipe>) {
     let token = unsafe {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::ScrollWheel, &handler)
     };
-    if let Some(token) = token {
-        MONITORS.with_borrow_mut(|monitors| monitors.insert(node, token));
+    if let Some(token) = token
+        && let Some(old) = MONITORS.with_borrow_mut(|monitors| monitors.insert(node, token))
+    {
+        // SAFETY: displaced token was returned by addLocalMonitor and has not been removed.
+        unsafe { NSEvent::removeMonitor(&old) };
     }
 }
 

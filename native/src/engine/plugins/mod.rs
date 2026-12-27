@@ -384,6 +384,14 @@ impl PluginStore {
             .iter_mut()
             .find(|p| p.login_url == parsed.login_url)
         {
+            if existing.provider_pub_key.is_some() && parsed.provider_pub_key.is_none() {
+                anyhow::bail!("不能降级移除已固定公钥的机场插件签名配置");
+            }
+            if existing.provider_pub_key != parsed.provider_pub_key {
+                existing.gateway = None;
+                existing.endpoints = None;
+                existing.discovery_seq = 0;
+            }
             existing.name = parsed.name;
             existing.description = parsed.description;
             existing.site = parsed.site;

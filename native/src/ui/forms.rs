@@ -262,9 +262,11 @@ fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
                 };
                 actions = actions.child(button("导出覆写", move || {
                     let text = s.draft.get_untracked();
-                    library::save_as(s, filename, move |path| match std::fs::write(path, text) {
-                        Ok(()) => s.notify("已导出覆写"),
-                        Err(e) => s.error(format!("导出覆写失败：{e}")),
+                    library::save_as(s, filename, move |path| {
+                        match crate::storage::export_new(&path, text.as_bytes()) {
+                            Ok(()) => s.notify("已导出覆写"),
+                            Err(e) => s.error(format!("导出覆写失败：{e}")),
+                        }
                     });
                 }));
             }
