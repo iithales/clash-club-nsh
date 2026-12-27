@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, randomBytes } from 'node:crypto'
 import {
   copyFileSync,
   mkdirSync,
@@ -200,6 +200,8 @@ test(
     pins.targets['darwin-' + process.arch].librarySha256 = createHash('sha256')
       .update(readFileSync(join(sidecar, library)))
       .digest('hex')
+    const fixtureHash = createHash('sha256').update('fixture').digest('hex')
+    for (const entry of Object.values(pins.geo.files)) entry.sha256 = fixtureHash
     writeFileSync(lock, JSON.stringify(pins))
     const output = execFileSync(process.execPath, [script, 'package'], {
       cwd: dir,
@@ -308,3 +310,77 @@ test(
     )
   }
 )
+
+test('release manifest signer signs and verifies Ed25519 manifests and rejects tampering', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'club-sign-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const signer = fileURLToPath(new URL('../../scripts/sign-release.mjs', import.meta.url))
+  const seed = randomBytes(32)
+  const pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex')
+  const priv = createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, seed]),
+    format: 'der',
+    type: 'pkcs8'
+  })
+  const pubB64 = Buffer.from(
+    createPublicKey(priv).export({ format: 'jwk' }).x,
+    'base64url'
+  ).toString('base64')
+  const pubPath = join(dir, 'release-signing.pub')
+  writeFileSync(pubPath, pubB64 + '\n')
+  const assetName = 'clash-club-4.1.0-windows-x86_64.zip'
+  const assetBytes = Buffer.from('release-zip-fixture')
+  writeFileSync(join(dir, assetName), assetBytes)
+  const sha = createHash('sha256').update(assetBytes).digest('hex')
+  writeFileSync(join(dir, assetName + '.sha256'), `${sha}  ${assetName}\n`)
+
+  const commit = 'a'.repeat(40)
+  execFileSync(
+    process.execPath,
+    [
+      signer,
+      '--sign',
+      '--tag',
+      'v4.1.0',
+      '--commit',
+      commit,
+      '--pubkey',
+      pubPath,
+      '--dir',
+      dir,
+      assetName
+    ],
+    { env: { ...process.env, RELEASE_SIGNING_KEY: seed.toString('base64') } }
+  )
+  execFileSync(process.execPath, [
+    signer,
+    '--verify',
+    '--pubkey',
+    pubPath,
+    '--tag',
+    'v4.1.0',
+    '--commit',
+    commit,
+    '--dir',
+    dir
+  ])
+
+  const wrongTag = spawnSync(
+    process.execPath,
+    [signer, '--verify', '--pubkey', pubPath, '--tag', 'v4.2.0', '--dir', dir],
+    { encoding: 'utf8' }
+  )
+  assert.notEqual(wrongTag.status, 0)
+  assert.match(wrongTag.stderr, /tag mismatch/i)
+
+  const manifestPath = join(dir, 'release-manifest.json')
+  const original = readFileSync(manifestPath, 'utf8')
+  writeFileSync(manifestPath, original.replace('4.1.0', '4.1.1'))
+  const tampered = spawnSync(
+    process.execPath,
+    [signer, '--verify', '--pubkey', pubPath, '--dir', dir],
+    { encoding: 'utf8' }
+  )
+  assert.notEqual(tampered.status, 0)
+  assert.match(tampered.stderr, /signature verification failed/i)
+})

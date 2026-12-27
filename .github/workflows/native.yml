@@ -7,7 +7,10 @@ on:
       - scripts/native.mjs
       - scripts/prepare.mjs
       - scripts/native-concord.json
+      - scripts/build-concord-worker.mjs
+      - scripts/sign-release.mjs
       - scripts/install-git-hooks.mjs
+      - scripts/run-pre-commit-checks.mjs
       - package.json
       - nub.lock
       - resources/icon.png
@@ -114,15 +117,17 @@ jobs:
       contents: write
     steps:
       - *checkout
+      - *nub
       - uses: actions/download-artifact@v8
         with:
           name: clash-club-windows-x64
           path: dist/native
-      - name: Verify packages and publish NSH release
+      - name: Verify packages, sign manifest, and publish NSH release
         shell: pwsh
         working-directory: dist/native
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           $tag = $env:GITHUB_REF_NAME
           $base = "clash-club-$($tag.Substring(1))-windows-x86_64"
@@ -141,6 +146,11 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA) {
             throw 'The tag no longer points to the build commit'
           }
+          node ../../scripts/sign-release.mjs --sign --tag $tag --commit $env:GITHUB_SHA --pubkey ../../native/release-signing.pub --dir . $installer "$base.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to sign release manifest' }
+          node ../../scripts/sign-release.mjs --verify --pubkey ../../native/release-signing.pub --tag $tag --commit $env:GITHUB_SHA --dir .
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to verify signed release manifest' }
+          $assets += 'release-manifest.json', 'release-manifest.json.sig'
           $repo = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY"
 
           # Find the latest actually published stable GitHub Release (skipping failed/unpublished tags).
@@ -179,7 +189,7 @@ jobs:
           [下载 Windows x64 安装程序]($repo/releases/download/$tag/$installer)
 
           双击安装程序即可安装 Clash Club，内置 Concord。升级前请从托盘退出旧版。
-          ZIP 供应用内更新和免安装使用，两个文件均附同名 SHA-256 校验文件。
+          ZIP 供应用内更新和免安装使用，两个文件均附同名 SHA-256 校验文件及 Ed25519 签名清单（`release-manifest.json` / `.sig`）。
           macOS / Linux 等暂无预编译包的平台可拉取标签 ``$tag`` 自行编译：[安装与编译指南]($repo/blob/$env:GITHUB_SHA/native/README.md)
 
           ### $rangeTitle

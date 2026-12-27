@@ -22,10 +22,12 @@ function resolveTargetArch() {
 }
 const arch = resolveTargetArch()
 
-function concordPin() {
-  const { sources, targets } = JSON.parse(
-    fs.readFileSync(new URL('./native-concord.json', import.meta.url), 'utf8')
-  )
+function loadPins() {
+  return JSON.parse(fs.readFileSync(new URL('./native-concord.json', import.meta.url), 'utf8'))
+}
+
+function concordPin(manifest) {
+  const { sources, targets } = manifest
   const target = `${platform}-${arch}`
   const asset = targets[target]
   if (!asset) throw new Error(`Unsupported Concord target "${target}"`)
@@ -50,6 +52,34 @@ function concordPin() {
   }
 }
 
+function geoPins(manifest) {
+  const geo = manifest.geo
+  if (
+    !geo ||
+    !/^[\w.-]+\/[\w.-]+$/.test(geo.repository || '') ||
+    !/^[a-f0-9]{40}$/.test(geo.commit || '') ||
+    !geo.files
+  ) {
+    throw new Error('Invalid Geo database pin in scripts/native-concord.json')
+  }
+  const required = ['country.mmdb', 'geoip.metadb', 'geosite.dat', 'ASN.mmdb']
+  return required.map((file) => {
+    const entry = geo.files[file]
+    if (
+      !entry ||
+      !/^[\w.-]+$/.test(entry.source || '') ||
+      !/^[a-f0-9]{64}$/.test(entry.sha256 || '')
+    ) {
+      throw new Error(`Invalid Geo pin for "${file}" in scripts/native-concord.json`)
+    }
+    return {
+      file,
+      sha256: entry.sha256,
+      downloadURL: `https://raw.githubusercontent.com/${geo.repository}/${geo.commit}/${entry.source}`
+    }
+  })
+}
+
 async function verifySha256(file, expected) {
   const hash = createHash('sha256')
   for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
@@ -61,7 +91,9 @@ async function verifySha256(file, expected) {
   }
 }
 
-const pin = concordPin()
+const manifest = loadPins()
+const pin = concordPin(manifest)
+const geo = geoPins(manifest)
 
 async function resolveSidecar(binInfo) {
   const { name, targetFile, downloadURL, sha256, binarySha256, library, librarySha256 } = binInfo
@@ -107,18 +139,18 @@ async function resolveSidecar(binInfo) {
 }
 
 async function resolveResource(binInfo) {
-  const { file, downloadURL } = binInfo
+  const { file, downloadURL, sha256 } = binInfo
 
   const resDir = path.join(cwd, 'extra', 'files')
   const targetPath = path.join(resDir, file)
 
   fs.mkdirSync(resDir, { recursive: true })
-  await downloadFile(downloadURL, targetPath)
+  await downloadFile(downloadURL, targetPath, sha256)
 
   process.stdout.write(`[INFO]: ${file} finished\n`)
 }
 
-async function downloadFile(url, target) {
+async function downloadFile(url, target, expectedSha256 = null) {
   const response = await fetch(url, {
     method: 'GET',
     headers: { 'Content-Type': 'application/octet-stream' },
@@ -137,6 +169,7 @@ async function downloadFile(url, target) {
     if (expected > 0 && actual !== expected) {
       throw new Error(`Truncated download for "${url}": expected ${expected} bytes, got ${actual}`)
     }
+    if (expectedSha256) await verifySha256(file, expectedSha256)
     fs.renameSync(file, target)
   } finally {
     fs.rmSync(staging, { recursive: true, force: true })
@@ -145,35 +178,13 @@ async function downloadFile(url, target) {
   process.stdout.write(`[INFO]: download finished "${url}"\n`)
 }
 
-const resolveMmdb = () =>
-  resolveResource({
-    file: 'country.mmdb',
-    downloadURL:
-      'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country-lite.mmdb'
-  })
-const resolveMetadb = () =>
-  resolveResource({
-    file: 'geoip.metadb',
-    downloadURL: 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb'
-  })
-const resolveGeosite = () =>
-  resolveResource({
-    file: 'geosite.dat',
-    downloadURL: 'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat'
-  })
-const resolveASN = () =>
-  resolveResource({
-    file: 'ASN.mmdb',
-    downloadURL:
-      'https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb'
-  })
-
 const tasks = [
   { name: 'concord', func: () => resolveSidecar(pin), retry: 5 },
-  { name: 'mmdb', func: resolveMmdb, retry: 5 },
-  { name: 'metadb', func: resolveMetadb, retry: 5 },
-  { name: 'geosite', func: resolveGeosite, retry: 5 },
-  { name: 'asn', func: resolveASN, retry: 5 }
+  ...geo.map((entry) => ({
+    name: entry.file,
+    func: () => resolveResource(entry),
+    retry: 5
+  }))
 ]
 
 if (process.argv.includes('--concord-only')) tasks.length = 1

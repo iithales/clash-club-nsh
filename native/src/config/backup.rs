@@ -127,6 +127,7 @@ pub fn export_root(root: &Path, c: &Catalog) -> Result<Vec<u8>> {
     let mut app = c.app.clone();
     for key in [
         "webdavPassword",
+        "webdavPassphrase",
         "mcpToken",
         "gistToken",
         "gistAgeSecretKey",
@@ -266,6 +267,7 @@ fn restore(old: &Catalog, mut c: Catalog, mut changes: Changes) -> Result<Draft>
         "webdavDir",
         "webdavUsername",
         "webdavPassword",
+        "webdavPassphrase",
         "gistToken",
         "gistAgeSecretKey",
     ] {
@@ -309,8 +311,65 @@ fn webdav(c: &Catalog) -> Result<(Client, url::Url)> {
     Ok((client, url))
 }
 
+const AGE_HEADER: &[u8] = b"age-encryption.org/v1\n";
+
+fn encrypt_webdav(data: Vec<u8>, passphrase: &str) -> Result<Vec<u8>> {
+    if passphrase.is_empty() {
+        return Ok(data);
+    }
+    let encryptor = age::Encryptor::with_user_passphrase(age::secrecy::SecretString::from(
+        passphrase.to_owned(),
+    ));
+    let mut encrypted = Vec::with_capacity(data.len() + 256);
+    let mut writer = encryptor
+        .wrap_output(&mut encrypted)
+        .map_err(|_| anyhow::anyhow!("无法初始化 WebDAV age 加密"))?;
+    writer
+        .write_all(&data)
+        .map_err(|_| anyhow::anyhow!("WebDAV 备份加密写入失败"))?;
+    writer
+        .finish()
+        .map_err(|_| anyhow::anyhow!("WebDAV 备份加密完成失败"))?;
+    Ok(encrypted)
+}
+
+fn decrypt_webdav(data: Vec<u8>, passphrase: &str) -> Result<Vec<u8>> {
+    if !data.starts_with(AGE_HEADER) {
+        return Ok(data);
+    }
+    ensure!(
+        !passphrase.is_empty(),
+        "该 WebDAV 备份已使用 age 加密，请先填写备份加密口令"
+    );
+    let identity =
+        age::scrypt::Identity::new(age::secrecy::SecretString::from(passphrase.to_owned()));
+    let decryptor = age::Decryptor::new_buffered(data.as_slice())
+        .map_err(|_| anyhow::anyhow!("age 备份格式无效"))?;
+    let mut reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|_| anyhow::anyhow!("WebDAV 备份解密失败，请核对备份加密口令"))?
+        .take(ARCHIVE_LIMIT + 1);
+    let mut plain = Vec::new();
+    reader
+        .read_to_end(&mut plain)
+        .map_err(|_| anyhow::anyhow!("读取解密后的 WebDAV 备份失败"))?;
+    ensure!(
+        plain.len() as u64 <= ARCHIVE_LIMIT,
+        "解密后的备份超过 128 MiB"
+    );
+    Ok(plain)
+}
+
 pub async fn upload(c: &Catalog, data: Vec<u8>) -> Result<()> {
     let (client, url) = webdav(c)?;
+    let passphrase = string(&c.app, "webdavPassphrase").to_owned();
+    let payload = if passphrase.is_empty() {
+        data
+    } else {
+        tokio::task::spawn_blocking(move || encrypt_webdav(data, &passphrase))
+            .await
+            .context("备份加密任务异常")??
+    };
     let auth = |req: reqwest::RequestBuilder| {
         req.basic_auth(
             string(&c.app, "webdavUsername"),
@@ -325,7 +384,7 @@ pub async fn upload(c: &Catalog, data: Vec<u8>) -> Result<()> {
         mkdir.status().is_success() || mkdir.status().as_u16() == 405,
         "WebDAV 目录不可用"
     );
-    let response = auth(client.put(url.join("native.zip")?).body(data))
+    let response = auth(client.put(url.join("native.zip")?).body(payload))
         .send()
         .await
         .map_err(|e| e.without_url())?;
@@ -348,7 +407,15 @@ pub async fn download(c: &Catalog) -> Result<Vec<u8>> {
         .send()
         .await
         .map_err(|e| e.without_url())?;
-    read_body(response, ARCHIVE_LIMIT).await
+    let raw = read_body(response, ARCHIVE_LIMIT).await?;
+    let passphrase = string(&c.app, "webdavPassphrase").to_owned();
+    if raw.starts_with(AGE_HEADER) {
+        tokio::task::spawn_blocking(move || decrypt_webdav(raw, &passphrase))
+            .await
+            .context("备份解密任务异常")?
+    } else {
+        Ok(raw)
+    }
 }
 
 #[cfg(test)]
@@ -473,6 +540,13 @@ mod tests {
         assert_eq!(restored.compile(&ws)?["rules"][0], "MATCH,DIRECT");
         assert!(import_zip(&data[..12], &old).is_err());
         assert!(!allowed("profiles/../../work/config.yaml"));
+
+        let encrypted = encrypt_webdav(data.clone(), "correct-horse-battery")?;
+        assert!(encrypted.starts_with(AGE_HEADER));
+        assert!(decrypt_webdav(encrypted.clone(), "").is_err());
+        assert!(decrypt_webdav(encrypted.clone(), "wrong-passphrase").is_err());
+        assert_eq!(decrypt_webdav(encrypted, "correct-horse-battery")?, data);
+        assert_eq!(decrypt_webdav(data.clone(), "")?, data);
         Ok(())
     }
 }

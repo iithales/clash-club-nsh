@@ -132,12 +132,20 @@ async function sidecars(dir, arch) {
     copy(join(root, 'extra', 'sidecar', name), join(sidecar, name))
   }
 }
-function resources(dir) {
+async function resources(dir) {
+  const { geo } = JSON.parse(
+    readFileSync(new URL('./native-concord.json', import.meta.url), 'utf8')
+  )
   const files = join(dir, 'files')
   mkdirSync(files, { recursive: true })
   for (const name of ['country.mmdb', 'geoip.metadb', 'geosite.dat', 'ASN.mmdb']) {
     const src = join(root, 'extra', 'files', name)
-    copy(src, join(files, name))
+    const dest = join(files, name)
+    copy(src, dest)
+    const expected = geo?.files?.[name]?.sha256
+    if (!expected || (await fileSha256(dest)) !== expected) {
+      throw new Error('SHA-256 mismatch for ' + name + '. Run nub run prepare:native')
+    }
   }
   copy(join(root, 'LICENSE'), join(dir, 'LICENSE'))
   copy(join(native, 'assets', 'services', 'LICENSE.md'), join(dir, 'service-icons-LICENSE.md'))
@@ -340,7 +348,7 @@ async function pack() {
         copy(library, join(res, 'sidecar', 'libconcord_tsnet.dylib'))
       }
     }
-    resources(res)
+    await resources(res)
     const { exe, manifest } = buildNative()
     const ext = mac ? '.pkg' : win ? '.zip' : '.tar.gz'
     const archive = `clash-club-${manifest.version}-${os}-${cpu}${ext}`

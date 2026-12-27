@@ -1032,12 +1032,14 @@ fn webdav(s: State) -> View {
     let dir = field_value("webdavDir");
     let user = field_value("webdavUsername");
     let password = field_value("webdavPassword");
+    let passphrase = field_value("webdavPassphrase");
     content(s,"WebDAV 设置",submit(s,"保存",move||s.change(Change::Settings(json!({
-        "webdavUrl":url.get_untracked(),"webdavDir":dir.get_untracked(),"webdavUsername":user.get_untracked(),"webdavPassword":password.get_untracked()
+        "webdavUrl":url.get_untracked(),"webdavDir":dir.get_untracked(),"webdavUsername":user.get_untracked(),"webdavPassword":password.get_untracked(),"webdavPassphrase":passphrase.get_untracked()
     })))),scrolled(stack().child(card()
         .child(field("服务器","https://…",url,false)).child(field("备份目录","clash-party",dir,false))
         .child(field("用户名","用户名",user,false)).child(field("密码","应用专用密码",password,true))
-        .child(secondary("连接信息保存在本机私有配置目录。上传的 ZIP 包含订阅地址和节点配置，请使用受信任的 WebDAV 服务。")))))
+        .child(field("备份加密口令（可选）","留空则不加密，填写后上传时使用 age 加密",passphrase,true))
+        .child(secondary("连接信息和加密口令仅保存在本机私有配置目录，不会写入备份文件。填写加密口令后，上传到 WebDAV 的备份会先经 age 加密。")))))
 }
 
 fn revealable_url_field(s: State, value: Signal<String>, auto_focus: bool) -> View {
