@@ -8,7 +8,7 @@ use base64::{
 };
 use http_body_util::Full;
 use hyper::{Request, Response, StatusCode, body::Bytes, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use ring::{
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
@@ -584,6 +584,7 @@ async fn wait_oauth_callback(listener: TcpListener, expected_state: String) -> R
                             Duration::from_secs(10),
                             http1::Builder::new()
                                 .keep_alive(false)
+                                .timer(TokioTimer::new())
                                 .header_read_timeout(Duration::from_secs(5))
                                 .serve_connection(TokioIo::new(stream), svc),
                         )

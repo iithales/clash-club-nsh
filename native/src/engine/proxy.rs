@@ -2,10 +2,9 @@
 //! to its own listener. A different proxy is left alone, even on shutdown.
 use crate::config::{Catalog, array, string};
 use anyhow::{Context, Result, ensure};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
+#[cfg(all(target_os = "macos", not(test)))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle, time::timeout};
 
@@ -21,6 +20,7 @@ pub struct Lease {
     setting: Setting,
     #[cfg(any(not(target_os = "macos"), test))]
     previous: Setting,
+    #[cfg(all(target_os = "macos", not(test)))]
     applied: AtomicBool,
     server: Option<JoinHandle<()>>,
 }
@@ -142,6 +142,7 @@ impl Lease {
                 setting: Setting::Pac(url),
                 #[cfg(any(not(target_os = "macos"), test))]
                 previous,
+                #[cfg(all(target_os = "macos", not(test)))]
                 applied: AtomicBool::new(false),
                 server: Some(server),
             }
@@ -150,6 +151,7 @@ impl Lease {
                 setting: Setting::Manual(port),
                 #[cfg(any(not(target_os = "macos"), test))]
                 previous,
+                #[cfg(all(target_os = "macos", not(test)))]
                 applied: AtomicBool::new(false),
                 server: None,
             }
@@ -185,6 +187,7 @@ impl Lease {
             let bypass: &[&str] = if bypass.is_empty() { &default } else { &bypass };
             let mut timing = super::timing::Timing::start();
             platform::set(&self.setting, bypass).await?;
+            #[cfg(all(target_os = "macos", not(test)))]
             self.applied.store(true, Ordering::Release);
             timing.mark("proxy.apply");
             #[cfg(target_os = "macos")]
@@ -464,7 +467,6 @@ mod tests {
             let mut lease = Lease {
                 previous: Setting::Manual(8000),
                 setting: Setting::Manual(8000),
-                applied: AtomicBool::new(true),
                 server: None,
             };
             lease.rollback().await?;

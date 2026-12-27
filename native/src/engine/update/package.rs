@@ -162,7 +162,7 @@ pub(super) fn cleanup(data: &Path) {
         && let Some(root) = exe.parent()
         && (root.ends_with("Clash Club") || root.ends_with("Clash Club/app"))
         && !data.starts_with(root)
-        && let Ok(package) = Installation::directory(root, &exe)
+        && let Some(package) = Installation::directory(root, &exe)
     {
         package.remove_leftovers();
     }
