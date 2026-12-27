@@ -4218,3 +4218,44 @@ fn rule_edits_preserve_yaml_and_validate_from_overrides_and_rules() -> Result<()
     assert_eq!(rules["append"][0], "MATCH,DIRECT");
     Ok(())
 }
+
+#[test]
+fn runtime_config_viewer_shows_text_and_yaml_buttons_stay_on_core_page() -> Result<(), String> {
+    #[component]
+    fn RuntimeViewerFixture() -> impl IntoElement {
+        let s = running_state();
+        s.goto(Page::Core);
+        on_key("f6", move |_| {
+            s.receive(Event::Editor(crate::engine::events::Editor {
+                document: Document::Runtime,
+                text: "tun:\n  congestion-controller: cubic\n".into(),
+                revision: 1,
+            }));
+        });
+        on_key("f7", move |_| s.goto(Page::Tun));
+        on_key("f8", move |_| s.goto(Page::Dns));
+        on_key("f9", move |_| s.goto(Page::Sniffer));
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<RuntimeViewerFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("label:编辑内核 YAML")?;
+    app.press_key("f6")?;
+    app.wait_for("label:详细内容")?;
+    assert_eq!(
+        app.screen().input_field_text("label:详细内容")?,
+        Some("tun:\n  congestion-controller: cubic\n")
+    );
+    app.press("label:返回")?;
+    app.wait_for_gone("label:详细内容", Duration::from_secs(1))?;
+    for key in ["f7", "f8", "f9"] {
+        app.press_key(key)?;
+        app.wait_for_gone("label:编辑内核 YAML", Duration::from_secs(1))?;
+    }
+    Ok(())
+}

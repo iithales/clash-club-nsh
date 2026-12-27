@@ -548,8 +548,7 @@ fn tun(s: State) -> View {
                             json!({"tun":{"device":device.get_untracked(),"mtu":mtu,"route-exclude-address":nets}}),
                         ))
                     }))),
-            ))
-            .child(edit_control(s)),
+            )),
     )
 }
 
@@ -769,56 +768,51 @@ fn dns(s: State) -> View {
                             ),
                     )
                     .child(label(move || s.dns_result.get())),
-            ))
-            .child(edit_control(s)),
+            )),
     )
 }
 
 fn sniffer(s: State) -> View {
-    scrolled(
-        stack()
-            .child(list::group(
-                "嗅探规则",
-                list::rows([
-                    flag(
-                        s,
-                        "覆盖订阅设置",
-                        "关闭时使用订阅原有的 sniffer 配置",
-                        "controlSniff",
-                        true,
-                    ),
-                    nested(
-                        s,
-                        "sniffer",
-                        "enable",
-                        "启用嗅探",
-                        "从已接管连接中识别目标域名",
-                    ),
-                    nested(
-                        s,
-                        "sniffer",
-                        "parse-pure-ip",
-                        "处理纯 IP 连接",
-                        "尝试为纯 IP 请求补充域名",
-                    ),
-                    nested(
-                        s,
-                        "sniffer",
-                        "force-dns-mapping",
-                        "强制 DNS 映射",
-                        "处理已有映射的请求",
-                    ),
-                    nested(
-                        s,
-                        "sniffer",
-                        "override-destination",
-                        "覆盖目标地址",
-                        "使用识别出的域名连接目标",
-                    ),
-                ]),
-            ))
-            .child(edit_control(s)),
-    )
+    scrolled(stack().child(list::group(
+        "嗅探规则",
+        list::rows([
+            flag(
+                s,
+                "覆盖订阅设置",
+                "关闭时使用订阅原有的 sniffer 配置",
+                "controlSniff",
+                true,
+            ),
+            nested(
+                s,
+                "sniffer",
+                "enable",
+                "启用嗅探",
+                "从已接管连接中识别目标域名",
+            ),
+            nested(
+                s,
+                "sniffer",
+                "parse-pure-ip",
+                "处理纯 IP 连接",
+                "尝试为纯 IP 请求补充域名",
+            ),
+            nested(
+                s,
+                "sniffer",
+                "force-dns-mapping",
+                "强制 DNS 映射",
+                "处理已有映射的请求",
+            ),
+            nested(
+                s,
+                "sniffer",
+                "override-destination",
+                "覆盖目标地址",
+                "使用识别出的域名连接目标",
+            ),
+        ]),
+    )))
 }
 
 fn login(s: State) -> View {

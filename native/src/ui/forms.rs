@@ -233,7 +233,7 @@ fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
                 Document::Runtime => "运行配置",
             };
             if editor.document == Document::Runtime {
-                return detail(s, title.into(), editor.text, view());
+                return detail(s, title.into(), s.draft.get_untracked(), view());
             }
             let hint = match &editor.document {
                 Document::Control => {
@@ -424,20 +424,31 @@ fn detail(s: State, title: String, body: String, action: View) -> View {
                 }
             });
         })),
-        view().flex_1().gap_2().child(secondary("只读")).child(
-            view().flex_1().bg(surface()).p_3().rounded(px(12.)).child(
-                nsh_base::input()
-                    .multiline(true)
-                    .label("详细内容")
-                    .readonly(true)
-                    .value(move || value.get())
+        view()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_2()
+            .child(secondary("只读"))
+            .child(
+                view()
                     .flex_1()
-                    .w_full()
-                    .text_size(px(13.))
-                    .text_color(ink())
-                    .font_family("monospace"),
+                    .min_h(px(0.))
+                    .bg(surface())
+                    .p_3()
+                    .rounded(px(12.))
+                    .child(
+                        nsh_base::input()
+                            .multiline(true)
+                            .label("详细内容")
+                            .readonly(true)
+                            .value(move || value.get())
+                            .flex_1()
+                            .w_full()
+                            .text_size(px(13.))
+                            .text_color(ink())
+                            .font_family("monospace"),
+                    ),
             ),
-        ),
     )
 }
 
