@@ -44,13 +44,33 @@ use transitions::{Entrance, Indicator};
 
 pub(crate) const TITLE_BAR_HEIGHT: f32 = 58.;
 
+fn has_hidden_title_bar() -> bool {
+    matches!(
+        os(),
+        nsh_core::platform::Os::MacOs | nsh_core::platform::Os::Linux
+    )
+}
+
 fn title_bar_padding() -> Points {
-    if os() == nsh_core::platform::Os::MacOs {
-        // NSH includes 8 pt beyond the green button and updates the inset in full screen.
+    if has_hidden_title_bar() {
+        // NSH reports the inset occupied by leading system window controls and resets it in full screen.
         let inset = nsh_core::element::desktop::title_bar().left.0;
-        return px((inset + 10.).max(18.));
+        if inset > 0. {
+            return px((inset + 10.).max(18.));
+        }
     }
     px(18.)
+}
+
+fn title_bar_right_padding(base: f32) -> Points {
+    if has_hidden_title_bar() {
+        // Reserve space for trailing system window controls (such as GTK buttons on Linux).
+        let inset = nsh_core::element::desktop::title_bar().right.0;
+        if inset > 0. {
+            return px((inset + 10.).max(base));
+        }
+    }
+    px(base)
 }
 
 impl Page {
@@ -348,9 +368,16 @@ fn page_header(s: State, page: Page) -> View {
 fn titlebar(s: State) -> View {
     row()
         .window_drag(true)
-        .h(px(56.))
+        .h(|| {
+            px(if has_hidden_title_bar() {
+                TITLE_BAR_HEIGHT
+            } else {
+                56.
+            })
+        })
         .flex_shrink_0()
-        .px(gutter)
+        .pl(gutter)
+        .pr(|| title_bar_right_padding(gutter().0))
         .gap(px(10.))
         .bg(surface())
         .border_b_1()

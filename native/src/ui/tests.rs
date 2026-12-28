@@ -4432,3 +4432,256 @@ fn runtime_config_viewer_shows_text_and_yaml_buttons_stay_on_core_page() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn linux_title_bar_reserves_system_window_controls_on_either_side() -> Result<(), String> {
+    use nsh_core::{Edges, EventKind, EventPayload, ROOT_ID, desktop::WindowEvent};
+
+    // 1. Themed Sunset frame on Linux: right-side (default GNOME/KDE) and left-side controls.
+    let mut themed = fixture_on(
+        Root::of::<ThemePagesFixture>(),
+        nsh_core::platform::Os::Linux,
+        892.,
+        600.,
+    );
+    themed.wait_for("label:窗口置顶")?;
+    let themed_win = themed
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.parent == ROOT_ID)
+        .unwrap()
+        .id;
+
+    // Right-side GTK buttons (e.g. 96 pt wide) push the trailing pin button left.
+    themed.engine().control().dispatch_event(
+        themed_win,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::TitleBar(Edges {
+            top: px(TITLE_BAR_HEIGHT),
+            right: px(96.),
+            ..Default::default()
+        }))),
+    );
+    themed.settle();
+    let pin = themed.screen().layout("label:窗口置顶")?.unwrap();
+    assert!(!pin.hidden && !pin.clipped, "{pin:?}");
+    let pin_right = pin.bounds.origin.x.0 + pin.bounds.size.width.0;
+    assert!(
+        (892. - pin_right - 106.).abs() <= 1.,
+        "expected 106 pt trailing inset on Linux, got {} ({pin:?})",
+        892. - pin_right
+    );
+    let brand = themed.screen().layout("Clash Club")?.unwrap();
+    let logo_x = brand.bounds.origin.x.0 - 35.;
+    assert!((logo_x - 18.).abs() <= 1., "base left margin: {brand:?}");
+
+    // Left-side GTK buttons shift the leading brand right and restore base trailing margin.
+    themed.engine().control().dispatch_event(
+        themed_win,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::TitleBar(Edges {
+            top: px(TITLE_BAR_HEIGHT),
+            left: px(92.),
+            ..Default::default()
+        }))),
+    );
+    themed.settle();
+    let brand = themed.screen().layout("Clash Club")?.unwrap();
+    let logo_x = brand.bounds.origin.x.0 - 35.;
+    assert!((logo_x - 102.).abs() <= 1., "left inset: {brand:?}");
+    let pin = themed.screen().layout("label:窗口置顶")?.unwrap();
+    let pin_right = pin.bounds.origin.x.0 + pin.bounds.size.width.0;
+    assert!(
+        (892. - pin_right - 15.).abs() <= 1.,
+        "restored base right margin: {} ({pin:?})",
+        892. - pin_right
+    );
+
+    // Fullscreen resets both insets to zero.
+    themed.engine().control().dispatch_event(
+        themed_win,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::TitleBar(Edges::default()))),
+    );
+    themed.settle();
+    let brand = themed.screen().layout("Clash Club")?.unwrap();
+    assert!((brand.bounds.origin.x.0 - 35. - 18.).abs() <= 1.);
+
+    // 2. Classic shell on Linux also reserves trailing controls in `titlebar` and matches height.
+    let mut classic = fixture_on(
+        Root::of::<RunningFixture>(),
+        nsh_core::platform::Os::Linux,
+        1120.,
+        600.,
+    );
+    classic.wait_for("label:窗口置顶")?;
+    let classic_win = classic
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.parent == ROOT_ID)
+        .unwrap()
+        .id;
+    classic.engine().control().dispatch_event(
+        classic_win,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::TitleBar(Edges {
+            top: px(TITLE_BAR_HEIGHT),
+            right: px(104.),
+            ..Default::default()
+        }))),
+    );
+    classic.settle();
+    let pin = classic.screen().layout("label:窗口置顶")?.unwrap();
+    assert!(!pin.hidden && !pin.clipped, "{pin:?}");
+    let pin_right = pin.bounds.origin.x.0 + pin.bounds.size.width.0;
+    assert!(
+        (1120. - pin_right - 114.).abs() <= 1.,
+        "expected 114 pt trailing inset in classic titlebar, got {} ({pin:?})",
+        1120. - pin_right
+    );
+    let pin_center_y = pin.bounds.origin.y.0 + pin.bounds.size.height.0 / 2.;
+    assert!(
+        (pin_center_y - TITLE_BAR_HEIGHT / 2.).abs() <= 1.,
+        "classic titlebar height should match TITLE_BAR_HEIGHT: {pin:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn custom_node_plugin_result_renders_both_exit_summary_and_custom_badges() -> Result<(), String> {
+    use crate::engine::{
+        plugins::{Badge, BadgeTone, NodeExitInfo, NodePluginResult},
+        probe::{Network, Risk},
+    };
+
+    #[component]
+    fn PluginResultFixture() -> impl IntoElement {
+        let s = running_state();
+        s.panel.set(Some(Panel::NodePluginLoading {
+            plugin_id: "custom.reputation".into(),
+            plugin_name: "AbuseIPDB 信誉查询".into(),
+            proxy: "Example A".into(),
+        }));
+        s.receive(Event::NodePluginResult(Arc::new(NodePluginResult {
+            plugin_id: "custom.reputation".into(),
+            plugin_name: "AbuseIPDB 信誉查询".into(),
+            proxy: "Example A".into(),
+            title: "AbuseIPDB 信誉报告".into(),
+            badges: vec![
+                Badge {
+                    label: "滥用置信度 5%".into(),
+                    tone: BadgeTone::Good,
+                },
+                Badge {
+                    label: "住宅 ISP".into(),
+                    tone: BadgeTone::Neutral,
+                },
+            ],
+            rows: vec![
+                ("举报次数".into(), "0 次".into()),
+                ("使用类型".into(), "Fixed Line ISP".into()),
+            ],
+            exit: Some(NodeExitInfo {
+                ip: "198.51.100.42".into(),
+                secondary_ipv6: None,
+                country: Some("JP".into()),
+                region: Some("Tokyo".into()),
+                city: Some("Tokyo".into()),
+                network: Some(Network::Residential),
+                risk: Some(Risk::IpPure(8)),
+                operator: Some("Example Telecom".into()),
+                vpn: Some(false),
+                proxy: Some(false),
+                tor: Some(false),
+                abuse: Some(false),
+                listed: Some(false),
+                delay_ms: 42,
+                chains: "Example A".into(),
+            }),
+            services: Vec::new(),
+        })));
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<PluginResultFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("AbuseIPDB 信誉报告 · Example A")?;
+    app.wait_for("出口 IP   🇯🇵 日本 · 东京 · 住宅网络 · 198.51.100.42")?;
+    app.wait_for("8% 极度纯净")?;
+    app.wait_for("滥用置信度 5%")?;
+    app.wait_for("住宅 ISP")?;
+    app.wait_for("Fixed Line ISP")?;
+    Ok(())
+}
+
+#[test]
+fn proxies_context_menu_triggers_single_node_purity_check() -> Result<(), String> {
+    use std::sync::Mutex;
+
+    type PurityCalls = Vec<(Vec<String>, bool)>;
+    static CAPTURED: Mutex<PurityCalls> = Mutex::new(Vec::new());
+    CAPTURED.lock().unwrap().clear();
+
+    #[component]
+    fn ContextMenuPurityFixture() -> impl IntoElement {
+        let s = running_state();
+        s.page.set(Page::Proxies);
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        let handle = spawn(async move {
+            while let Some((action, _ticket)) = actions.recv().await {
+                if let Action::Purity { names, force } = action {
+                    CAPTURED.lock().unwrap().push((names, force));
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<ContextMenuPurityFixture>(),
+        nsh_core::platform::Os::Linux,
+        1120.,
+        740.,
+    );
+    app.wait_for("label:选择 Test group · Example A")?;
+    app.right_click("label:选择 Test group · Example A")?;
+    app.wait_for("label:检测纯净度 · Example A")?;
+    app.press("label:检测纯净度 · Example A")?;
+    app.settle();
+    let calls = std::mem::take(&mut *CAPTURED.lock().unwrap());
+    assert_eq!(calls, vec![(vec!["Example A".to_owned()], true)]);
+    Ok(())
+}
+
+#[test]
+fn plugins_page_copies_reputation_template_to_clipboard() -> Result<(), String> {
+    #[component]
+    fn PluginsPageFixture() -> impl IntoElement {
+        let s = running_state();
+        s.goto(Page::Plugins);
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<PluginsPageFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("label:复制信誉插件模板")?;
+    app.press("label:复制信誉插件模板")?;
+    app.wait_for("已请求复制第三方信誉插件模板")?;
+    assert_eq!(
+        app.screen().clipboard(),
+        Some(crate::engine::plugins::node::REPUTATION_TEMPLATE)
+    );
+    Ok(())
+}

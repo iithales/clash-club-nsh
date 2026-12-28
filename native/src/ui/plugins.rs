@@ -557,33 +557,23 @@ pub(super) fn result_panel(s: State, result: Arc<NodePluginResult>) -> View {
     })
     .disabled(move || s.busy.get());
 
+    let mut section = view().flex_1().min_h(px(0.)).gap(px(10.));
+    if let Some(exit) = &result.exit {
+        section = section.child(themes::node_exit_summary(exit));
+    }
+    if !result.badges.is_empty() {
+        let mut badges_row = row().gap(px(6.)).flex_wrap();
+        for b in &result.badges {
+            badges_row = badges_row.child(badge_view(b.label.clone(), b.tone));
+        }
+        section = section.child(badges_row);
+    }
     let body = if !result.services.is_empty() {
-        let mut section = view().flex_1().min_h(px(0.)).gap(px(10.));
-        if let Some(exit) = &result.exit {
-            section = section.child(themes::node_exit_summary(exit));
-        }
-        if !result.badges.is_empty() {
-            let mut badges_row = row().gap(px(6.)).flex_wrap();
-            for b in &result.badges {
-                badges_row = badges_row.child(badge_view(b.label.clone(), b.tone));
-            }
-            section = section.child(badges_row);
-        }
         section.child(themes::node_service_table(
             &result.services,
             result.exit.as_ref().map(|e| e.ip.as_str()),
         ))
     } else {
-        let mut section = view().flex_1().min_h(px(0.)).gap(px(10.));
-        if let Some(exit) = &result.exit {
-            section = section.child(themes::node_exit_summary(exit));
-        } else if !result.badges.is_empty() {
-            let mut badges_row = row().gap(px(6.)).flex_wrap();
-            for b in &result.badges {
-                badges_row = badges_row.child(badge_view(b.label.clone(), b.tone));
-            }
-            section = section.child(badges_row);
-        }
         let mut rows_view = view().gap(px(6.));
         for (k, v) in &result.rows {
             rows_view = rows_view.child(

@@ -505,7 +505,7 @@ pub(super) fn rail_view(s: State) -> View {
     let brand = row()
         .window_drag(true)
         .h(|| {
-            px(if os() == nsh_core::platform::Os::MacOs {
+            px(if has_hidden_title_bar() {
                 TITLE_BAR_HEIGHT
             } else if compact() {
                 48.

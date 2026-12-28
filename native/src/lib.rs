@@ -85,7 +85,7 @@ fn bind_view(state: ui::State) {
 fn window(state: ui::State) -> impl IntoElement {
     let mut attrs = WindowAttributes::default();
     attrs.min_size = Some(Some(size(px(892.), px(600.))));
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         let mut bar = TitleBarOptions::default();
         bar.style = TitleBarStyle::Hidden;
         bar.height = Some(px(ui::TITLE_BAR_HEIGHT));

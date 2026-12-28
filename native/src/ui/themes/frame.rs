@@ -50,7 +50,7 @@ pub(in crate::ui) fn workspace(s: State) -> Option<View> {
         .window_drag(true)
         .h(px(TITLE_BAR_HEIGHT))
         .flex_shrink_0()
-        .pr(px(15.))
+        .pr(|| title_bar_right_padding(15.))
         .bg(move || {
             let color = surface();
             if let Some(alpha) = top_bg_alpha {
@@ -163,7 +163,7 @@ pub(in crate::ui) fn workspace(s: State) -> Option<View> {
                         .left(px(0.))
                         .right(px(0.))
                         .h(px(28.))
-                        .pr(px(10.))
+                        .pr(|| title_bar_right_padding(10.))
                         .justify_end()
                         .items_center()
                         .window_drag(true)

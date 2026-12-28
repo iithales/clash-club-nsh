@@ -104,14 +104,11 @@ fn installation(exe: &Path, data: &Path) -> Result<Installation> {
     } else {
         entries(
             root,
-            &[
-                EXE,
-                if cfg!(windows) {
-                    "icon.ico"
-                } else {
-                    "icon.png"
-                },
-            ],
+            if cfg!(windows) {
+                &[EXE, "icon.ico"]
+            } else {
+                &[EXE, "icon-linux.png", "icon.png"]
+            },
             &["resources"],
         )?;
         root.join("resources")
@@ -323,6 +320,14 @@ mod tests {
             fs::write(bin.join("club-network"), b"helper")?;
             contents.join("Resources/sidecar")
         } else {
+            fs::write(
+                bin.join(if cfg!(windows) {
+                    "icon.ico"
+                } else {
+                    "icon-linux.png"
+                }),
+                b"icon",
+            )?;
             bin.join("resources/sidecar")
         };
         for name in [TSNET, "LICENSE", "THIRD_PARTY_NOTICES.md"] {
