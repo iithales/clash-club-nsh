@@ -360,34 +360,27 @@ jobs:
 
           $notes = @"
           - [下载 Windows x64 安装程序]($repo/releases/download/$tag/$installer)（[免安装 / 应用内更新 ZIP]($repo/releases/download/$tag/$winZip)）
-          - [下载 Linux x64 压缩包]($repo/releases/download/$tag/$linuxArchive)（解压运行，支持应用内自动更新）
-          - [下载 Arch / Manjaro x64 安装包]($repo/releases/download/$tag/$archPkg)（含桌面菜单与 TUN 权限）
+          - [下载 Linux x64 压缩包]($repo/releases/download/$tag/$linuxArchive)（解压到用户目录，支持应用内自动更新与 TUN）
+          - [下载 Arch / Manjaro x64 安装包]($repo/releases/download/$tag/$archPkg)（``sudo pacman -U $archPkg``，含桌面菜单与 TUN 权限）
 
           双击安装程序或解压即可运行 Clash Club，内置 Concord。升级前请从托盘退出旧版。
           所有发布包均附同名 SHA-256 校验文件及统一的 Ed25519 签名清单（``release-manifest.json`` / ``.sig``）。
-          macOS 等暂无 CI 预编译包的平台可拉取标签 ``$tag`` 自行编译：[安装与编译指南]($repo/blob/$env:GITHUB_SHA/native/README.md)
+          - Linux 完整安装步骤（含桌面快捷方式、运行依赖、应用内更新说明与两种方案对比）：[Linux x64 安装指南]($repo/blob/$env:GITHUB_SHA/native/README.md#linux-x64-安装)
+          - macOS 等暂无 CI 预编译包的平台可拉取标签 ``$tag`` 自行编译：[安装与编译指南]($repo/blob/$env:GITHUB_SHA/native/README.md)
 
-          ### Linux 安装与运行
+          ### Linux 快速命令
 
-          **Arch / Manjaro（推荐，含桌面快捷方式与 TUN 权限；升级请下载新版重新执行）：**
+          **Arch / Manjaro（``pacman`` 安装 / 升级）：**
 
           ``````bash
           sudo pacman -U $archPkg
           ``````
 
-          **通用 Linux（解压到用户可写目录运行，支持应用内自动更新）：**
+          **通用 Linux（支持应用内自动更新，完整桌面入口脚本见上方 [Linux x64 安装指南]($repo/blob/$env:GITHUB_SHA/native/README.md#linux-x64-安装)）：**
 
           ``````bash
-          # 安装运行依赖（Debian / Ubuntu）
-          sudo apt install libgtk-4-1 libglib2.0-0t64 libcap2-bin
-          # 安装运行依赖（Arch / Manjaro）
-          sudo pacman -S --needed gtk4 glib2 libcap
-
-          tar -xzf $linuxArchive
-          cd "Clash Club"
-          ./clash-club
-          # 如需免密开启 TUN（可选）
-          sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "./resources/sidecar/concord"
+          mkdir -p "`$HOME/.local/opt" && tar -xzf $linuxArchive -C "`$HOME/.local/opt"
+          "`$HOME/.local/opt/Clash Club/clash-club"
           ``````
 
           ### $rangeTitle

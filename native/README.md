@@ -8,6 +8,70 @@
 
 在 Windows「设置 → 应用 → 已安装的应用」中卸载 Clash Club。卸载保留 `%APPDATA%\clash-club` 中的设置和订阅。安装程序将卸载器放在程序目录外，以便内置更新器只替换其中的 `app` 目录。ZIP 用于应用内更新和免安装运行，正常安装不需要下载 ZIP。
 
+## Linux x64 安装
+
+Release 同时提供通用压缩包（`-linux-x86_64.tar.gz`）和 Arch / Manjaro 原生安装包（`-1-x86_64.pkg.tar.zst`）。两种方式的功能差异如下：
+
+| 功能                                   | `.tar.gz` 解压到用户目录（功能最全）            | `.pkg.tar.zst`（`pacman -U`）           |
+| -------------------------------------- | ----------------------------------------------- | --------------------------------------- |
+| 应用内自动更新（Ed25519 验签原地替换） | ✅ 支持（需保留 `Clash Club` 目录名）           | ❌ 仅检测新版本，需下载新版 `pacman -U` |
+| TUN 虚拟网卡                           | ✅ 支持（点开 TUN 自动弹 `pkexec` 授 `setcap`） | ✅ 安装/升级自动 `setcap`               |
+| 桌面菜单图标 / 托盘 / 开机自启         | ✅ 创建一次用户级 `.desktop` 即可               | ✅ 自动写入系统菜单                     |
+| 纳入 `pacman` 统一管理与卸载           | ❌（删除目录即可卸载）                          | ✅ 原生支持                             |
+
+### 方式一：用户目录安装 `.tar.gz`（推荐，同时支持应用内自动更新与 TUN）
+
+下载 `clash-club-<版本>-linux-x86_64.tar.gz` 后，在压缩包所在目录执行一次：
+
+```bash
+# 1. 安装运行依赖（按发行版二选一）
+# Arch / Manjaro:
+sudo pacman -S --needed gtk4 glib2 libcap
+# Debian / Ubuntu:
+# sudo apt install libgtk-4-1 libglib2.0-0t64 libcap2-bin
+
+# 2. 解压到用户可写目录（保留 "Clash Club" 目录名，满足应用内更新校验）
+mkdir -p "$HOME/.local/opt" "$HOME/.local/share/applications" "$HOME/.local/bin"
+tar -xzf clash-club-*-linux-x86_64.tar.gz -C "$HOME/.local/opt"
+ln -sf "$HOME/.local/opt/Clash Club/clash-club" "$HOME/.local/bin/clash-club"
+
+# 3. 创建桌面菜单入口（图标与路径固定，后续应用内更新不受影响）
+cat > "$HOME/.local/share/applications/org.clash.club.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Clash Club
+Comment=Clash Club native proxy client
+Exec="$HOME/.local/opt/Clash Club/clash-club"
+Icon=$HOME/.local/opt/Clash Club/icon-linux.png
+Terminal=false
+Categories=Network;
+StartupNotify=true
+StartupWMClass=org.clash.club
+EOF
+```
+
+装完后从系统应用菜单或 `clash-club` 命令启动即可。开启 TUN 时应用会通过 `pkexec` 自动为内置 `concord` 授予网络权限；若环境没有图形化提权弹窗，也可手动执行：
+
+```bash
+sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "$HOME/.local/opt/Clash Club/resources/sidecar/concord"
+```
+
+### 方式二：Arch / Manjaro 安装 `.pkg.tar.zst`（纳入 `pacman` 管理）
+
+直接下载 Release 中的 `.pkg.tar.zst` 安装或升级（升级前先从托盘退出应用）：
+
+```bash
+sudo pacman -U clash-club-*-1-x86_64.pkg.tar.zst
+```
+
+卸载命令（保留 `~/.config/clash-club` 中的配置与订阅）：
+
+```bash
+sudo pacman -R clash-club
+```
+
+如需在本地 Arch / Manjaro 机器从源码自行打包 `.pkg.tar.zst`，可执行 `nub run prepare:native && nub run build:arch`。
+
 ## 从 Clash Party NSH 迁移
 
 首次改用 Clash Club 时，从发布页手动安装 Windows 安装程序或 macOS PKG，Linux 解压新包。旧版应用和数据需要手动迁移。
