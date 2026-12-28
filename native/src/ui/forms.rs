@@ -54,7 +54,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
         ),
         Panel::Add(Kind::Profile, _) => ("添加订阅".into(), 684., 650.),
         Panel::Add(Kind::Override, _) => ("添加覆写".into(), 684., 650.),
-        Panel::Source(..) => ("订阅设置".into(), 760., 690.),
+        Panel::Source(..) => ("订阅设置".into(), 760., 740.),
         Panel::RuleOverrides(..) => ("规则覆写".into(), 1120., 800.),
         Panel::Edit(_) => ("编辑配置".into(), 1120., 900.),
         Panel::WireGuard => ("添加 WireGuard".into(), 890., 750.),
@@ -466,6 +466,8 @@ fn source(s: State, kind: Kind, id: String) -> View {
     let auth = field_value("authToken");
     let agent = field_value("userAgent");
     let agent_preset = field_value("userAgentPreset");
+    let multi_uas = signal(user_agents::string_list(item, "multiUserAgents"));
+    let proto_priority = signal(user_agents::string_list(item, "protocolPriority"));
     let identity = field_value("ageSecretKey");
     let via = signal(item["useProxy"] == true);
     let update = signal(item["autoUpdate"] == true);
@@ -479,14 +481,14 @@ fn source(s: State, kind: Kind, id: String) -> View {
             .to_string(),
     );
     let save_id = id.clone();
-    let save = move || {
+    let build_patch = std::rc::Rc::new(move || -> Option<Value> {
         let Ok(mins) = minutes.get_untracked().parse::<u32>() else {
             s.error("请填写更新间隔".into());
-            return;
+            return None;
         };
         if mins > 35791 || mins == 0 && update.get_untracked() {
             s.error("自动更新间隔应为 1 至 35791 分钟".into());
-            return;
+            return None;
         }
         let Some(secs) = timeout
             .get_untracked()
@@ -495,23 +497,57 @@ fn source(s: State, kind: Kind, id: String) -> View {
             .filter(|s| (1..=300).contains(s))
         else {
             s.error("超时应为 1 至 300 秒".into());
-            return;
+            return None;
         };
-        let patch = json!({"url":address.get_untracked().trim(),"authToken":auth.get_untracked(),"ageSecretKey":identity.get_untracked(),
-            "userAgent":agent.get_untracked().trim(),"userAgentPreset":agent_preset.get_untracked(),
-            "interval":mins,"updateTimeout":secs,"autoUpdate":update.get_untracked(),
-            "useProxy":via.get_untracked(),"allowFixedInterval":fixed.get_untracked()});
+        let mut patch = json!({
+            "url": address.get_untracked().trim(),
+            "authToken": auth.get_untracked(),
+            "ageSecretKey": identity.get_untracked(),
+            "userAgent": agent.get_untracked().trim(),
+            "userAgentPreset": agent_preset.get_untracked(),
+            "interval": mins,
+            "updateTimeout": secs,
+            "autoUpdate": update.get_untracked(),
+            "useProxy": via.get_untracked(),
+            "allowFixedInterval": fixed.get_untracked()
+        });
+        if kind == Kind::Profile {
+            patch["multiUserAgents"] = json!(multi_uas.get_untracked());
+            patch["protocolPriority"] = json!(proto_priority.get_untracked());
+        }
+        Some(patch)
+    });
+    let build_save = build_patch.clone();
+    let save_id_only = save_id.clone();
+    let save = move || {
+        let Some(patch) = build_save() else { return };
         s.change(Change::Source(
             kind,
-            save_id.clone(),
+            save_id_only.clone(),
             status.revision,
             patch,
         ))
     };
+    let build_refresh = build_patch;
+    let save_id_refresh = save_id;
+    let save_and_refresh = move || {
+        let Some(patch) = build_refresh() else { return };
+        s.change(Change::Source(
+            kind,
+            save_id_refresh.clone(),
+            status.revision,
+            patch,
+        ));
+        s.send(Action::RefreshItem(kind, save_id_refresh.clone()));
+    };
     content(
         s,
         "订阅设置",
-        submit(s, "保存", save),
+        row()
+            .child(
+                button("保存并更新", save_and_refresh).disabled(move || s.saving() || s.busy.get()),
+            )
+            .child(submit(s, "保存", save)),
         scrolled(
             stack()
                 .child(
@@ -556,8 +592,25 @@ fn source(s: State, kind: Kind, id: String) -> View {
                             move || kind == Kind::Profile,
                             move || field("age 私钥", "可选，多个密钥用逗号分隔", identity, true),
                         ))
-                        .child(secondary("保存后保留现有内容，下次更新时使用新设置。")),
+                        .child(secondary(
+                            "保存后保留现有内容，下次更新或点击「保存并更新」时生效。",
+                        )),
                 )
+                .child(when(
+                    move || kind == Kind::Profile,
+                    move || {
+                        section("多 UA 与协议优先")
+                            .child(user_agents::multi_ua_field(
+                                s,
+                                multi_uas,
+                                !multi_uas.with_untracked(Vec::is_empty),
+                            ))
+                            .child(user_agents::protocol_priority_field(
+                                proto_priority,
+                                !proto_priority.with_untracked(Vec::is_empty),
+                            ))
+                    },
+                ))
                 .child(
                     section("更新")
                         .child(
@@ -642,6 +695,8 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
     let auth = blank();
     let agent = blank();
     let agent_preset = blank();
+    let multi_uas = signal(Vec::<String>::new());
+    let proto_priority = signal(Vec::<String>::new());
     let identity = blank();
     let advanced = signal(false);
     let mesl_email = signal(s.plugins.get_untracked().mesl_email.clone());
@@ -690,6 +745,12 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
             }
             if !agent_preset.with_untracked(String::is_empty) {
                 item["userAgentPreset"] = json!(agent_preset.get_untracked());
+            }
+            if profile && !multi_uas.with_untracked(Vec::is_empty) {
+                item["multiUserAgents"] = json!(multi_uas.get_untracked());
+            }
+            if profile && !proto_priority.with_untracked(Vec::is_empty) {
+                item["protocolPriority"] = json!(proto_priority.get_untracked());
             }
             if !auth.get_untracked().is_empty() {
                 item["authToken"] = json!(auth.get_untracked())
@@ -878,12 +939,23 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
                                     .child(when(
                                         move || profile,
                                         move || {
-                                            field(
-                                                "age 私钥",
-                                                "可选，多个密钥用逗号分隔",
-                                                identity,
-                                                true,
-                                            )
+                                            view()
+                                                .gap_3()
+                                                .child(user_agents::multi_ua_field(
+                                                    s,
+                                                    multi_uas,
+                                                    false,
+                                                ))
+                                                .child(user_agents::protocol_priority_field(
+                                                    proto_priority,
+                                                    false,
+                                                ))
+                                                .child(field(
+                                                    "age 私钥",
+                                                    "可选，多个密钥用逗号分隔",
+                                                    identity,
+                                                    true,
+                                                ))
                                         },
                                     ))
                                     .child(

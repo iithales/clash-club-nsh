@@ -1,6 +1,12 @@
 use super::*;
-use crate::engine::events::ProfileNode;
-use std::{collections::HashMap, sync::Arc};
+use crate::{
+    config::{subscription_merge, user_agent},
+    engine::events::ProfileNode,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy)]
 pub(in crate::ui) struct Preview {
@@ -164,6 +170,11 @@ fn node(s: State, n: ProfileNode) -> View {
 
 pub(super) fn panel(s: State) -> View {
     let p = s.preview;
+    let strategy_open = signal(false);
+    let draft_multi = signal(Vec::<String>::new());
+    let draft_priority = signal(Vec::<String>::new());
+    let synced_key = signal((String::new(), Option::<u64>::None));
+
     let selection = computed(move || {
         let c = s.config()?;
         let q = s.filter.get().trim().to_lowercase();
@@ -185,13 +196,14 @@ pub(super) fn panel(s: State) -> View {
             string(selected, "id").to_owned(),
             string(selected, "name").to_owned(),
             s.status.with(|st| st.as_ref().map(|st| st.revision)),
+            updatable(selected),
         ))
     });
     effect(move || {
         if !s.visible() || s.page.get() != Page::Profiles {
             return;
         }
-        if let Some((id, _, revision)) = selection.get() {
+        if let Some((id, _, revision, is_remote)) = selection.get() {
             let cached = p.loaded.get_untracked()
                 && p.loaded_id.get_untracked() == id
                 && p.revision.get_untracked() == revision;
@@ -201,11 +213,24 @@ pub(super) fn panel(s: State) -> View {
             if p.revision.get_untracked() != revision {
                 p.revision.set(revision);
             }
+            if !is_remote && strategy_open.get_untracked() {
+                strategy_open.set(false);
+            }
+            if synced_key.get_untracked() != (id.clone(), revision) {
+                synced_key.set((id.clone(), revision));
+                if let Some(c) = s.config()
+                    && let Ok(item) = c.item(Kind::Profile, &id)
+                {
+                    draft_multi.set(user_agents::string_list(item, "multiUserAgents"));
+                    draft_priority.set(user_agents::string_list(item, "protocolPriority"));
+                }
+            }
             if !cached {
                 p.request_for(s, id, vec![]);
             }
         } else {
             p.reset();
+            strategy_open.set(false);
         }
     });
     let order = computed(move || {
@@ -227,6 +252,35 @@ pub(super) fn panel(s: State) -> View {
             indices
         })
     });
+    let protocol_summary = computed(move || {
+        p.nodes.with(|nodes| {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for n in nodes.iter() {
+                let key = subscription_merge::canonical_protocol(&n.kind);
+                if !key.is_empty() {
+                    *counts.entry(key).or_default() += 1;
+                }
+            }
+            let mut items: Vec<_> = counts.into_iter().collect();
+            items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            items
+        })
+    });
+    let save_strategy = move |refresh: bool| {
+        let Some((id, _, Some(revision), true)) = selection.get_untracked() else {
+            return;
+        };
+        let patch = json!({
+            "multiUserAgents": draft_multi.get_untracked(),
+            "protocolPriority": draft_priority.get_untracked(),
+        });
+        s.change(Change::Source(Kind::Profile, id.clone(), revision, patch));
+        if refresh {
+            s.send(Action::RefreshItem(Kind::Profile, id));
+        }
+        strategy_open.set(false);
+    };
+
     card()
         .flex_1()
         .min_w(px(0.))
@@ -238,7 +292,7 @@ pub(super) fn panel(s: State) -> View {
                     heading(move || {
                         selection
                             .get()
-                            .map_or_else(|| "订阅节点".into(), |(_, name, _)| name)
+                            .map_or_else(|| "订阅节点".into(), |(_, name, ..)| name)
                     })
                     .truncate()
                     .flex_1()
@@ -247,6 +301,16 @@ pub(super) fn panel(s: State) -> View {
                 .child(secondary(move || {
                     format!("{} 个节点", p.nodes.with(|v| v.len()))
                 }))
+                .child(when(
+                    move || selection.get().is_some_and(|(_, _, _, remote)| remote),
+                    move || {
+                        disclosure(
+                            "协议与多 UA",
+                            move || strategy_open.get(),
+                            move || strategy_open.update(|v| *v = !*v),
+                        )
+                    },
+                ))
                 .child(
                     button("全部测速", move || {
                         p.request(
@@ -258,6 +322,116 @@ pub(super) fn panel(s: State) -> View {
                     .disabled(move || p.nodes.with(|v| v.is_empty())),
                 ),
         )
+        .child(dynamic(move || {
+            let counts = protocol_summary.get();
+            let active_info = selection.get().and_then(|(id, _, _, _)| {
+                let c = s.config()?;
+                let item = c.item(Kind::Profile, &id).ok()?;
+                let multi: Vec<String> = array(item, "multiUserAgents")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|raw| user_agent::label(&c.app, raw))
+                    .collect();
+                let prio: Vec<String> = array(item, "protocolPriority")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(subscription_merge::protocol_label)
+                    .collect();
+                Some((multi, prio))
+            });
+            let (multi, prio) = active_info.unwrap_or_default();
+            if counts.is_empty() && multi.is_empty() && prio.is_empty() {
+                return view();
+            }
+            let mut strip = row().flex_wrap().gap(px(6.));
+            for (proto, count) in counts.into_iter().take(6) {
+                strip = strip.child(
+                    row()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(inset())
+                        .child(
+                            secondary(format!(
+                                "{} {}",
+                                subscription_merge::protocol_label(&proto),
+                                count
+                            ))
+                            .text_size(px(11.)),
+                        ),
+                );
+            }
+            if !multi.is_empty() {
+                strip = strip.child(
+                    row()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(tint())
+                        .child(
+                            secondary(format!("多 UA：{}", multi.join(" + ")))
+                                .text_color(accent())
+                                .text_size(px(11.)),
+                        ),
+                );
+            }
+            if !prio.is_empty() {
+                let text = prio.iter().take(4).cloned().collect::<Vec<_>>().join(" > ");
+                let suffix = if prio.len() > 4 { "…" } else { "" };
+                strip = strip.child(
+                    row()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(tint())
+                        .child(
+                            secondary(format!("优先：{text}{suffix}"))
+                                .text_color(accent())
+                                .text_size(px(11.)),
+                        ),
+                );
+            }
+            strip
+        }))
+        .child(when(
+            move || strategy_open.get(),
+            move || {
+                view()
+                    .p(px(10.))
+                    .gap(px(8.))
+                    .rounded(px(10.))
+                    .bg(inset())
+                    .border_1()
+                    .border_color(border())
+                    .child(
+                        scroll().fade_edges().max_h(px(330.)).child(
+                            view()
+                                .gap(px(10.))
+                                .child(user_agents::multi_ua_field(s, draft_multi, true))
+                                .child(view().h(px(1.)).w_full().bg(border()))
+                                .child(user_agents::protocol_priority_field(draft_priority, true)),
+                        ),
+                    )
+                    .child(
+                        row()
+                            .justify_end()
+                            .gap(px(8.))
+                            .pt(px(8.))
+                            .border_t_1()
+                            .border_color(border())
+                            .child(
+                                button("仅保存", move || save_strategy(false))
+                                    .disabled(move || s.busy.get()),
+                            )
+                            .child(
+                                primary_button("保存并重新拉取", move || {
+                                    save_strategy(true)
+                                })
+                                .disabled(move || s.busy.get()),
+                            ),
+                    )
+            },
+        ))
         .child(when(
             move || p.partial.get(),
             || secondary("仅展示静态节点和可直接解析的内联节点，未加载外部或复杂改名节点集。"),

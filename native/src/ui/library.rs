@@ -110,8 +110,30 @@ fn metadata(item: &Value, kind: Kind) -> String {
     } else if !array(item, "override").is_empty() {
         parts.push(format!("{} 项覆写", array(item, "override").len()));
     }
-    if let Some(note) = item["linkImport"].as_str() {
+    if let Some(note) = item["mergeSummary"].as_str().filter(|s| !s.is_empty()) {
         parts.push(note.to_owned());
+    } else if let Some(note) = item["linkImport"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(note.to_owned());
+    }
+    if kind == Kind::Profile {
+        let multi = array(item, "multiUserAgents");
+        if !multi.is_empty() && item["mergeSummary"].as_str().unwrap_or_default().is_empty() {
+            parts.push(format!("多 UA · {} 个", multi.len()));
+        }
+        let prio = array(item, "protocolPriority");
+        if !prio.is_empty() {
+            let text = prio
+                .iter()
+                .filter_map(Value::as_str)
+                .take(3)
+                .map(crate::config::subscription_merge::protocol_label)
+                .collect::<Vec<_>>()
+                .join(" > ");
+            if !text.is_empty() {
+                let suffix = if prio.len() > 3 { "…" } else { "" };
+                parts.push(format!("协议优先：{text}{suffix}"));
+            }
+        }
     }
     if kind != Kind::Profile {
         let dates = profile_dates(item);

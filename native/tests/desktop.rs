@@ -128,6 +128,7 @@ fn retry_remote_import(app: &mut Headless) -> Result<(), String> {
         for (status, body, expected_agent) in [
             ("503 Service Unavailable", "", None),
             ("200 OK", encoded.as_str(), None),
+            ("200 OK", encoded.as_str(), Some("mihomo.party/v")),
             ("200 OK", profile, Some("Mihomo")),
             ("200 OK", profile, Some("Second-Agent")),
         ] {
@@ -143,10 +144,10 @@ fn retry_remote_import(app: &mut Headless) -> Result<(), String> {
                 }
             }
             let agent = agent.unwrap();
-            if let Some(expected) = expected_agent {
-                assert_eq!(agent, expected);
-            } else {
-                assert!(agent.starts_with("mihomo.party/v"));
+            match expected_agent {
+                Some("mihomo.party/v") => assert!(agent.starts_with("mihomo.party/v")),
+                Some(expected) => assert_eq!(agent, expected),
+                None => assert!(agent.starts_with("FlClash/v0.9.7")),
             }
             write!(
                 stream,
@@ -207,7 +208,7 @@ fn user_agent_presets(app: &mut Headless) -> Result<(), String> {
     app.press("label:保存")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
     app.wait_for("Second-Agent")?;
-    app.press("label:自动（Clash Party）")?;
+    app.press("label:自动（FlClash v0.9.7）")?;
     Ok(())
 }
 

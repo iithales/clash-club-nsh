@@ -2,14 +2,44 @@ use super::{Catalog, array, string, valid_name};
 use anyhow::{Context, Result, ensure};
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
-pub(crate) const DEFAULT: &str = concat!(
+pub(crate) const FLCLASH_VERSION: &str = "0.9.7";
+
+pub(crate) const CLASH_PARTY: &str = concat!(
     "mihomo.party/v",
     env!("CLASH_CLUB_VERSION"),
     " (clash.meta)"
 );
-pub(crate) const BUILT_INS: [(&str, &str); 2] =
-    [("clash-party", "Clash Party"), ("flclash", "FlClash")];
+
+pub(crate) const MIHOMO: &str = "Mihomo";
+pub(crate) const V2RAYN: &str = "v2rayN/7.13.8";
+pub(crate) const SHADOWROCKET: &str = "Shadowrocket/2400";
+
+pub(crate) const BUILT_INS: [(&str, &str); 5] = [
+    ("flclash", "FlClash"),
+    ("clash-party", "Clash Party"),
+    ("mihomo", "Mihomo"),
+    ("v2rayn", "v2rayN"),
+    ("shadowrocket", "Shadowrocket"),
+];
+
+pub(crate) fn flclash() -> String {
+    // Matches FlClash (pubspec.yaml 0.9.7 + lib/common/package.dart):
+    // '${constant.appName}/v$version clash-verge Platform/${Platform.operatingSystem}'
+    format!(
+        "FlClash/v{FLCLASH_VERSION} clash-verge Platform/{}",
+        std::env::consts::OS
+    )
+}
+
+pub(crate) fn default_agent() -> String {
+    flclash()
+}
+
+pub(crate) fn fallback_agents() -> [String; 2] {
+    [CLASH_PARTY.to_owned(), MIHOMO.to_owned()]
+}
 
 pub(crate) fn saved(app: &Value) -> &[Value] {
     array(app, "userAgentPresets")
@@ -19,17 +49,38 @@ pub(crate) fn preset<'a>(app: &'a Value, id: &str) -> Option<&'a Value> {
     saved(app).iter().find(|entry| string(entry, "id") == id)
 }
 
-fn value(app: &Value, id: &str) -> Option<String> {
+pub(crate) fn value(app: &Value, id: &str) -> Option<String> {
     match id {
-        "clash-party" => Some(DEFAULT.into()),
-        // FlClash 0.9.6 uses its app version, clash-verge, and the OS name.
-        "flclash" => Some(format!(
-            "FlClash/v0.9.6 clash-verge Platform/{}",
-            std::env::consts::OS
-        )),
+        "flclash" => Some(flclash()),
+        "clash-party" => Some(CLASH_PARTY.into()),
+        "mihomo" => Some(MIHOMO.into()),
+        "v2rayn" => Some(V2RAYN.into()),
+        "shadowrocket" => Some(SHADOWROCKET.into()),
         "" => None,
         _ => preset(app, id).and_then(|entry| nonempty(entry, "value")),
     }
+}
+
+pub(crate) fn resolve(app: &Value, id_or_raw: &str) -> Option<String> {
+    let trimmed = id_or_raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    value(app, trimmed).or_else(|| Some(trimmed.to_owned()))
+}
+
+pub(crate) fn label(app: &Value, id_or_raw: &str) -> String {
+    let trimmed = id_or_raw.trim();
+    if let Some((_, name)) = BUILT_INS.into_iter().find(|(key, _)| *key == trimmed) {
+        return name.into();
+    }
+    if let Some(entry) = preset(app, trimmed) {
+        let name = string(entry, "name");
+        if !name.is_empty() {
+            return name.into();
+        }
+    }
+    trimmed.into()
 }
 
 fn nonempty(entry: &Value, key: &str) -> Option<String> {
@@ -53,6 +104,25 @@ pub(crate) fn effective(catalog: &Catalog, item: &Value) -> Option<String> {
             "auto" => None,
             id => value(app, id).or_else(|| nonempty(app, "userAgent")),
         })
+}
+
+/// Resolve the configured multi-UA list for a profile item into `(label, ua_value)` pairs.
+/// Returns empty when multi-UA concurrent fetching is disabled on this item.
+pub(crate) fn multi_agents(catalog: &Catalog, item: &Value) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in array(item, "multiUserAgents") {
+        let Some(raw) = entry.as_str() else {
+            continue;
+        };
+        let Some(ua) = resolve(&catalog.app, raw) else {
+            continue;
+        };
+        if seen.insert(ua.clone()) {
+            out.push((label(&catalog.app, raw), ua));
+        }
+    }
+    out
 }
 
 pub(crate) fn save(app: &mut Value, id: Option<&str>, name: &str, value: &str) -> Result<()> {
@@ -104,9 +174,31 @@ mod tests {
             effective(&c, &json!({"userAgentPreset":id})).as_deref(),
             Some("Second-Agent")
         );
-        assert!(
-            effective(&c, &json!({"userAgentPreset":"flclash"}))
-                .is_some_and(|ua| ua.starts_with("FlClash/"))
+        assert_eq!(
+            default_agent(),
+            format!(
+                "FlClash/v0.9.7 clash-verge Platform/{}",
+                std::env::consts::OS
+            )
+        );
+        assert_eq!(
+            effective(&c, &json!({"userAgentPreset":"flclash"})),
+            Some(flclash())
+        );
+        assert_eq!(
+            effective(&c, &json!({"userAgentPreset":"mihomo"})).as_deref(),
+            Some("Mihomo")
+        );
+        assert_eq!(
+            multi_agents(
+                &c,
+                &json!({"multiUserAgents":["flclash","clash-party","flclash",id]})
+            ),
+            vec![
+                ("FlClash".into(), flclash()),
+                ("Clash Party".into(), CLASH_PARTY.into()),
+                ("Updated".into(), "Second-Agent".into()),
+            ]
         );
         assert!(save(&mut c.app, None, "Invalid", "Line\nBreak").is_err());
         assert_eq!(saved(&c.app).len(), 1);

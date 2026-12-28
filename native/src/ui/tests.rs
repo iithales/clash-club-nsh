@@ -4876,3 +4876,107 @@ fn dns_page_discloses_kernel_params_and_resets_recommended_dns() -> Result<(), S
     assert!(*RESET_CALLED.lock().unwrap());
     Ok(())
 }
+
+#[test]
+fn subscription_page_configures_multi_ua_and_protocol_priority() -> Result<(), String> {
+    use std::sync::Mutex;
+
+    static SAVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    SAVED.lock().unwrap().clear();
+
+    #[component]
+    fn MultiUaFixture() -> impl IntoElement {
+        let s = running_state();
+        let mut draft = s.config().unwrap().draft();
+        let remote_id = draft
+            .add(
+                Kind::Profile,
+                json!({
+                    "name": "MultiProto",
+                    "type": "remote",
+                    "url": "https://sub.example/feed"
+                }),
+                "proxies:\n  - {name: HK, type: anytls, server: hk.example, port: 443, password: p}\nrules: ['MATCH,DIRECT']\n"
+                    .into(),
+            )
+            .unwrap();
+        draft.catalog.profiles["current"] = json!(remote_id);
+        s.status
+            .update(|v| v.as_mut().unwrap().config = Arc::new(draft.catalog));
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        s.goto(Page::Profiles);
+        let handle = spawn(async move {
+            while let Some((action, ticket)) = actions.recv().await {
+                match action {
+                    Action::ProfileNodes(serial, _, _) => {
+                        s.receive(Event::ProfileNodes(
+                            serial,
+                            vec![
+                                crate::engine::events::ProfileNode {
+                                    name: "香港 01 [AnyTLS]".into(),
+                                    kind: "anytls".into(),
+                                    udp: true,
+                                },
+                                crate::engine::events::ProfileNode {
+                                    name: "日本 01 [Trojan]".into(),
+                                    kind: "trojan".into(),
+                                    udp: true,
+                                },
+                            ],
+                            false,
+                        ));
+                    }
+                    Action::Change(Change::Source(Kind::Profile, id, _, patch)) => {
+                        SAVED.lock().unwrap().push(format!(
+                            "source:{id}:{}:{}",
+                            patch["multiUserAgents"], patch["protocolPriority"]
+                        ));
+                        if let Some(t) = ticket {
+                            s.receive(Event::Completed(t, Ok(())));
+                        }
+                    }
+                    Action::RefreshItem(Kind::Profile, id) => {
+                        SAVED.lock().unwrap().push(format!("refresh:{id}"));
+                        if let Some(t) = ticket {
+                            s.receive(Event::Completed(t, Ok(())));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<MultiUaFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("AnyTLS 1")?;
+    app.wait_for("Trojan 1")?;
+    app.press("label:协议与多 UA")?;
+    app.wait_for("label:常用多协议组合")?;
+    app.press("label:常用多协议组合")?;
+    app.press("label:推荐顺序")?;
+    app.wait_for("1. AnyTLS")?;
+    app.press("label:保存并重新拉取")?;
+    app.settle();
+
+    let events = std::mem::take(&mut *SAVED.lock().unwrap());
+    assert_eq!(
+        events.len(),
+        2,
+        "expected source save + refresh: {events:?}"
+    );
+    assert!(events[0].contains("[\"flclash\",\"clash-party\",\"v2rayn\"]"));
+    assert!(
+        events[0]
+            .contains("[\"anytls\",\"hysteria2\",\"tuic\",\"vless\",\"trojan\",\"ss\",\"vmess\"]")
+    );
+    assert!(events[1].starts_with("refresh:"));
+    Ok(())
+}

@@ -10,6 +10,7 @@ mod removal;
 pub mod rule_edits;
 pub(crate) use removal::Removal;
 pub mod subscription;
+pub(crate) mod subscription_merge;
 pub(crate) mod user_agent;
 pub mod wireguard;
 

@@ -1,23 +1,31 @@
-use super::{Catalog, Document, Draft, Kind, string, user_agent};
+use super::{Catalog, Document, Draft, Kind, array, string, subscription_merge, user_agent};
 use crate::storage::DOCUMENT_LIMIT;
 use anyhow::{Context, Result, ensure};
 use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+    Engine, alphabet,
+    engine::{
+        DecodePaddingMode,
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+    },
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::join_all};
 use reqwest::{
     Client, RequestBuilder, Response,
     header::{AUTHORIZATION, HeaderMap, USER_AGENT},
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{io::Read, time::Duration};
 use url::Url;
+
+const LENIENT_B64_CFG: GeneralPurposeConfig = GeneralPurposeConfig::new()
+    .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+    .with_decode_allow_trailing_bits(true);
+const LENIENT_STANDARD: GeneralPurpose = GeneralPurpose::new(&alphabet::STANDARD, LENIENT_B64_CFG);
+const LENIENT_URL_SAFE: GeneralPurpose = GeneralPurpose::new(&alphabet::URL_SAFE, LENIENT_B64_CFG);
 
 /// Retain the encrypted document in the catalogue. Only the compiled
 /// runtime configuration should contain decrypted values.
 pub fn profile(text: &str, item: &Value) -> Result<Value> {
-    use std::io::Read;
     let input = text.trim_start_matches('\u{feff}').trim_start();
     if !input.starts_with("-----BEGIN AGE ENCRYPTED FILE-----") {
         return super::parse(input);
@@ -56,6 +64,40 @@ pub fn parse_url(s: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Some subscription servers send a gzip or zlib body without setting
+/// Content-Encoding. Match FlClash's `decompressUnlabeled` bounded to `limit`.
+fn decompress_unlabeled(bytes: Vec<u8>, limit: u64) -> Result<Vec<u8>> {
+    let decoded = match bytes.as_slice() {
+        [0x1f, 0x8b, ..] => {
+            let mut out = Vec::new();
+            let res = flate2::read::GzDecoder::new(bytes.as_slice())
+                .take(limit + 1)
+                .read_to_end(&mut out);
+            match res {
+                Ok(_) => Some(out),
+                Err(_) => None,
+            }
+        }
+        [0x78, flags, ..] if ((0x78u16 << 8) | (*flags as u16)).is_multiple_of(31) => {
+            let mut out = Vec::new();
+            let res = flate2::read::ZlibDecoder::new(bytes.as_slice())
+                .take(limit + 1)
+                .read_to_end(&mut out);
+            match res {
+                Ok(_) => Some(out),
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+    if let Some(out) = decoded {
+        ensure!(out.len() as u64 <= limit, "解压后的订阅文件过大");
+        Ok(out)
+    } else {
+        Ok(bytes)
+    }
+}
+
 pub async fn read_body(response: Response, limit: u64) -> Result<Vec<u8>> {
     ensure!(
         response.status().is_success(),
@@ -72,25 +114,67 @@ pub async fn read_body(response: Response, limit: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub struct Download {
-    pub item: Value,
+pub struct UaResponse {
+    pub label: String,
     pub text: String,
 }
 
-async fn fetch_text(request: RequestBuilder) -> Result<(HeaderMap, String)> {
-    let response = request
-        .send()
-        .await
-        .map_err(|e| e.without_url())
-        .context("订阅下载失败")?;
+pub struct Download {
+    pub item: Value,
+    pub text: String,
+    pub multi_responses: Vec<UaResponse>,
+    pub failed_agents: Vec<String>,
+}
+
+enum FetchError {
+    UaRejected(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+impl FetchError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::UaRejected(e) | Self::Fatal(e) => e,
+        }
+    }
+}
+
+async fn fetch_text_detailed(
+    request: RequestBuilder,
+) -> std::result::Result<(HeaderMap, String), FetchError> {
+    let response = request.send().await.map_err(|e| {
+        FetchError::Fatal(anyhow::Error::new(e.without_url()).context("订阅下载失败"))
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let err = anyhow::anyhow!("服务器返回 HTTP {}", status.as_u16());
+        return Err(if matches!(status.as_u16(), 400 | 403 | 406 | 415 | 422) {
+            FetchError::UaRejected(err)
+        } else {
+            FetchError::Fatal(err)
+        });
+    }
     let headers = response.headers().clone();
-    let text = String::from_utf8(read_body(response, DOCUMENT_LIMIT).await?)
-        .context("订阅不是 UTF-8 文本")?;
+    let raw = read_body(response, DOCUMENT_LIMIT)
+        .await
+        .map_err(FetchError::Fatal)?;
+    let body = decompress_unlabeled(raw, DOCUMENT_LIMIT).map_err(FetchError::Fatal)?;
+    let text = String::from_utf8(body)
+        .context("订阅不是 UTF-8 文本")
+        .map_err(FetchError::Fatal)?;
     Ok((headers, text))
+}
+
+async fn fetch_text(request: RequestBuilder) -> Result<(HeaderMap, String)> {
+    fetch_text_detailed(request)
+        .await
+        .map_err(FetchError::into_error)
 }
 
 /// Recognize only lists of standalone links. An embedded URL in YAML, a
 /// provider's error page or a redirect must never replace a valid profile.
+/// Note: Valid share links (e.g. `anytls://...#剩余流量: 100GB`) may carry `: `
+/// or trailing `:` inside their fragment/query after `scheme://`.
 pub(crate) fn link_text(text: &str) -> Option<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     let text = text.trim_start_matches('\u{feff}');
@@ -101,10 +185,17 @@ pub(crate) fn link_text(text: &str) -> Option<std::borrow::Cow<'_, str>> {
             return None;
         }
         let compact = text.split_ascii_whitespace().collect::<String>();
-        let raw = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+        if compact.is_empty() {
+            return None;
+        }
+        let raw = [&LENIENT_STANDARD, &LENIENT_URL_SAFE]
             .iter()
             .find_map(|codec| codec.decode(&compact).ok())?;
-        Cow::Owned(String::from_utf8(raw).ok()?)
+        let decoded = String::from_utf8(raw).ok()?;
+        if !decoded.contains("://") {
+            return None;
+        }
+        Cow::Owned(decoded)
     };
     let mut found = 0;
     let mut standalone = false;
@@ -113,38 +204,78 @@ pub(crate) fn link_text(text: &str) -> Option<std::borrow::Cow<'_, str>> {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
-        if line.starts_with(['<', '{', '[']) || line.contains(": ") || line.ends_with(':') {
+        if line.starts_with(['<', '{', '[']) {
             return None;
         }
-        let Some((scheme, body)) = line.split_once("://") else {
-            continue;
-        };
-        if !scheme
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-        {
-            return None;
-        }
-        let scheme = scheme.to_ascii_lowercase();
-        if matches!(scheme.as_str(), "http" | "https") {
-            // Subscription webpages and source URLs are not HTTP proxies.
-            standalone |= body.contains('#') || body.contains('@');
-            let authority = body.split(['/', '?', '#']).next()?;
-            if !authority
-                .rsplit_once(':')
-                .is_some_and(|(_, port)| port.parse::<u16>().is_ok_and(|n| n != 0))
-                || body
-                    .strip_prefix(authority)
-                    .is_some_and(|tail| tail.starts_with('/') && tail != "/")
+        if let Some((scheme, body)) = line.split_once("://") {
+            if !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
             {
-                return None;
+                let scheme = scheme.to_ascii_lowercase();
+                if matches!(scheme.as_str(), "http" | "https") {
+                    // Subscription webpages and source URLs are not HTTP proxies.
+                    standalone |= body.contains('#') || body.contains('@');
+                    let authority = body.split(['/', '?', '#']).next()?;
+                    if !authority
+                        .rsplit_once(':')
+                        .is_some_and(|(_, port)| port.parse::<u16>().is_ok_and(|n| n != 0))
+                        || body
+                            .strip_prefix(authority)
+                            .is_some_and(|tail| tail.starts_with('/') && tail != "/")
+                    {
+                        return None;
+                    }
+                } else {
+                    standalone = true;
+                }
+                found += 1;
+                continue;
             }
-        } else {
-            standalone = true;
+            // Contains `://` but does not start with a valid scheme (e.g. `url: https://...`).
+            return None;
         }
-        found += 1;
+        if line.contains(": ") || line.ends_with(':') {
+            return None;
+        }
     }
     (standalone || found > 1).then_some(lines)
+}
+
+/// Classify a fetched profile payload's quality for auto-UA fallback:
+/// - 4: Full Clash YAML profile (with proxy-groups or rules, or age-encrypted)
+/// - 3: Valid Clash YAML (e.g. proxies-only YAML)
+/// - 2: Valid share-link list or convertible sing-box JSON / bare proxy array
+/// - 1: Unusable / non-Clash payload (e.g. HTML error page or empty/unknown JSON)
+fn profile_response_tier(text: &str, item: &Value) -> u8 {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() {
+        return 1;
+    }
+    if trimmed.starts_with("-----BEGIN AGE ENCRYPTED FILE-----") {
+        // Keep age-encrypted payloads intact so missing-key diagnostics stay accurate.
+        return 4;
+    }
+    if link_text(text).is_some() {
+        return 2;
+    }
+    if let Ok(val) = profile(text, item)
+        && super::validate_profile(&val).is_ok()
+    {
+        let has_structure = !array(&val, "proxy-groups").is_empty()
+            || !array(&val, "rules").is_empty()
+            || val
+                .get("proxy-providers")
+                .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()));
+        return if has_structure { 4 } else { 3 };
+    }
+    if subscription_merge::is_singbox_json(text)
+        || subscription_merge::bare_proxy_list_to_profile(text).is_some()
+    {
+        return 2;
+    }
+    1
 }
 
 fn header(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -154,6 +285,22 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+fn merge_headers(primary: &HeaderMap, fallback: &HeaderMap) -> HeaderMap {
+    let mut out = primary.clone();
+    for name in [
+        "subscription-userinfo",
+        "profile-web-page-url",
+        "profile-update-interval",
+    ] {
+        if !out.contains_key(name)
+            && let Some(val) = fallback.get(name)
+        {
+            out.insert(name, val.clone());
+        }
+    }
+    out
 }
 
 fn read_metadata(item: &mut Value, headers: &HeaderMap) {
@@ -220,42 +367,130 @@ impl Download {
                 .context("请先启用混合端口")?;
             builder = builder.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?);
         }
-        let custom_agent = user_agent::effective(c, &item);
         let client = builder.build()?;
-        let request = |agent| {
+        let build_request = |agent: &str| {
             let mut request = client.get(url.clone()).header(USER_AGENT, agent);
             if let Some(token) = item["authToken"].as_str().filter(|s| !s.is_empty()) {
                 request = request.header(AUTHORIZATION, token);
             }
             request
         };
-        let started = tokio::time::Instant::now();
-        let (mut headers, mut text) = fetch_text(request(
-            custom_agent.as_deref().unwrap_or(user_agent::DEFAULT),
-        ))
-        .await?;
-        // Some providers serve node links for the Party UA and full profiles for Mihomo.
-        if kind == Kind::Profile
-            && custom_agent.is_none()
-            && !text.contains("://")
-            && link_text(&text).is_some()
-        {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if !remaining.is_zero()
-                && let Ok((new_headers, candidate)) =
-                    fetch_text(request("Mihomo").timeout(remaining)).await
-                && profile(&candidate, &item).is_ok_and(|v| super::validate_profile(&v).is_ok())
-            {
-                headers = new_headers;
-                text = candidate;
+
+        // Multi-UA concurrent fetch mode for remote profiles.
+        let multi_targets = if kind == Kind::Profile {
+            user_agent::multi_agents(c, &item)
+        } else {
+            Vec::new()
+        };
+        if !multi_targets.is_empty() {
+            let futures = multi_targets.into_iter().map(|(label, ua)| {
+                let req = build_request(&ua);
+                async move { (label, fetch_text(req).await) }
+            });
+            let results = join_all(futures).await;
+            let mut merged_headers = HeaderMap::new();
+            let mut multi_responses = Vec::new();
+            let mut failed_agents = Vec::new();
+            let mut first_err = None;
+            for (label, res) in results {
+                match res {
+                    Ok((headers, text)) => {
+                        merged_headers = merge_headers(&merged_headers, &headers);
+                        multi_responses.push(UaResponse { label, text });
+                    }
+                    Err(err) => {
+                        failed_agents.push(label);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             }
+            if multi_responses.is_empty() {
+                return Err(first_err.unwrap_or_else(|| anyhow::anyhow!("订阅下载失败")));
+            }
+            read_metadata(&mut item, &merged_headers);
+            if string(&item, "name").trim().is_empty() {
+                item["name"] = json!(url.host_str().unwrap_or("订阅"));
+            }
+            item["type"] = json!("remote");
+            let text = multi_responses[0].text.clone();
+            return Ok(Self {
+                item,
+                text,
+                multi_responses,
+                failed_agents,
+            });
         }
+
+        // Single-UA mode (default: FlClash v0.9.7 with smart fallback chain in auto mode).
+        let custom_agent = user_agent::effective(c, &item);
+        let default_ua = user_agent::default_agent();
+        let primary_ua = custom_agent.as_deref().unwrap_or(&default_ua);
+        let started = tokio::time::Instant::now();
+
+        let (headers, text) = if kind == Kind::Profile && custom_agent.is_none() {
+            let mut best: Option<(u8, HeaderMap, String)> = None;
+            let mut first_err: Option<anyhow::Error> = None;
+
+            match fetch_text_detailed(build_request(primary_ua)).await {
+                Ok((h, t)) => {
+                    let tier = profile_response_tier(&t, &item);
+                    best = Some((tier, h, t));
+                }
+                Err(FetchError::UaRejected(err)) => first_err = Some(err),
+                Err(FetchError::Fatal(err)) => return Err(err),
+            }
+
+            // In auto mode, if FlClash did not return a full Clash YAML profile (tier < 4),
+            // fall back through Clash Party (clash.meta) and Mihomo within the timeout budget.
+            if best.as_ref().is_none_or(|(tier, _, _)| *tier < 4) {
+                for fallback in user_agent::fallback_agents() {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let Ok((cand_headers, cand_text)) =
+                        fetch_text(build_request(&fallback).timeout(remaining)).await
+                    else {
+                        continue;
+                    };
+                    let cand_tier = profile_response_tier(&cand_text, &item);
+                    match &best {
+                        Some((best_tier, best_headers, _)) if cand_tier > *best_tier => {
+                            let merged_h = merge_headers(&cand_headers, best_headers);
+                            best = Some((cand_tier, merged_h, cand_text));
+                        }
+                        None => {
+                            best = Some((cand_tier, cand_headers, cand_text));
+                        }
+                        _ => {}
+                    }
+                    if best.as_ref().is_some_and(|(tier, _, _)| *tier >= 4) {
+                        break;
+                    }
+                }
+            }
+
+            match best {
+                Some((_, h, t)) => (h, t),
+                None => return Err(first_err.unwrap_or_else(|| anyhow::anyhow!("订阅下载失败"))),
+            }
+        } else {
+            fetch_text(build_request(primary_ua)).await?
+        };
+
         read_metadata(&mut item, &headers);
         if string(&item, "name").trim().is_empty() {
             item["name"] = json!(url.host_str().unwrap_or("订阅"))
         }
         item["type"] = json!("remote");
-        Ok(Self { item, text })
+        Ok(Self {
+            item,
+            text,
+            multi_responses: Vec::new(),
+            failed_agents: Vec::new(),
+        })
     }
 
     pub fn apply(self, draft: &mut Draft, kind: Kind) -> Result<String> {
@@ -276,8 +511,10 @@ impl Download {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
     #[test]
-    fn link_detection_keeps_profiles_and_error_pages_out() {
+    fn link_detection_keeps_profiles_and_error_pages_out_and_accepts_anytls_fragments() {
         let raw = "trojan://test@127.0.0.1:443#A\ninvalid\nsocks5://127.0.0.1:1234";
         for encoded in [
             raw.to_string(),
@@ -285,6 +522,11 @@ mod tests {
             URL_SAFE_NO_PAD.encode(raw),
         ] {
             assert_eq!(link_text(&encoded).as_deref(), Some(raw));
+        }
+        // AnyTLS links with `: ` and trailing `:` inside #fragment must be accepted!
+        let anytls_raw = "anytls://pw@hk.example:443?sni=hk.example#剩余流量: 100 GB\nanytls://pw@jp.example:8443#日本:";
+        for encoded in [anytls_raw.to_string(), STANDARD.encode(anytls_raw)] {
+            assert_eq!(link_text(&encoded).as_deref(), Some(anytls_raw));
         }
         for bad in [
             "proxies: []\nurl: https://example.invalid",
@@ -297,6 +539,22 @@ mod tests {
         ] {
             assert!(link_text(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn unlabeled_gzip_decompresses_cleanly() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let payload = b"proxies: []\nrules: ['MATCH,DIRECT']\n";
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload)?;
+        let gz = enc.finish()?;
+        assert_eq!(decompress_unlabeled(gz, DOCUMENT_LIMIT)?, payload);
+        assert_eq!(
+            decompress_unlabeled(payload.to_vec(), DOCUMENT_LIMIT)?,
+            payload
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -314,13 +572,15 @@ mod tests {
         let first = links.clone();
         let task = tokio::spawn(async move {
             for (ua, body, quota) in [
-                ("mihomo.party", first.as_str(), 123),
-                ("Mihomo", "<html>error</html>", 9),
+                ("FlClash/v0.9.7", first.as_str(), 123),
+                ("mihomo.party", "<html>error</html>", 9),
+                ("Mihomo", "<html>error</html>", 8),
             ] {
                 let (mut socket, _) = server.accept().await?;
                 let mut buf = [0; 2048];
                 let n = socket.read(&mut buf).await?;
-                assert!(String::from_utf8_lossy(&buf[..n]).contains(ua));
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains(ua), "expected {ua} in {req}");
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nSubscription-Userinfo: total={quota}\r\nConnection: close\r\n\r\n{body}").as_bytes()).await?;
             }
             Ok::<_, std::io::Error>(())
@@ -328,6 +588,85 @@ mod tests {
         let d = Download::fetch(&c, Kind::Profile, json!({"url":url})).await?;
         assert_eq!(d.text, links);
         assert_eq!(d.item["extra"]["total"], 123);
+        task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_fallback_rescues_non_clash_primary_with_clash_party_profile() -> Result<()> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let dir = tempfile::tempdir()?;
+        let ws = crate::storage::Workspace::open(dir.path().into())?;
+        let c = Catalog::load(&ws)?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/sub", server.local_addr()?);
+        let task = tokio::spawn(async move {
+            for (ua, body) in [
+                ("FlClash/v0.9.7", "<html>unsupported</html>"),
+                (
+                    "mihomo.party",
+                    "proxies:\n  - {name: HK, type: anytls, server: hk.example, port: 443, password: p}\nrules: ['MATCH,DIRECT']\n",
+                ),
+            ] {
+                let (mut socket, _) = server.accept().await?;
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).await?;
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains(ua), "expected {ua} in {req}");
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}").as_bytes(),
+                    )
+                    .await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let d = Download::fetch(&c, Kind::Profile, json!({"url":url})).await?;
+        assert!(d.text.contains("type: anytls"));
+        task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_ua_fetches_concurrently_and_tolerates_partial_failure() -> Result<()> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let dir = tempfile::tempdir()?;
+        let ws = crate::storage::Workspace::open(dir.path().into())?;
+        let c = Catalog::load(&ws)?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/multi", server.local_addr()?);
+        let task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut socket, _) = server.accept().await?;
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).await?;
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("FlClash/v0.9.7") {
+                    "HTTP/1.1 200 OK\r\nSubscription-Userinfo: total=500\r\nConnection: close\r\n\r\nproxies:\n  - {name: HK, type: anytls, server: hk.example, port: 8443, password: p}\nrules: ['MATCH,DIRECT']\n"
+                } else if req.contains("mihomo.party") {
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nproxies:\n  - {name: HK, type: trojan, server: hk.example, port: 443, password: p}\nrules: ['MATCH,DIRECT']\n"
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\nerr"
+                };
+                socket.write_all(resp.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let d = Download::fetch(
+            &c,
+            Kind::Profile,
+            json!({"url":url,"multiUserAgents":["flclash","clash-party","v2rayn"]}),
+        )
+        .await?;
+        assert_eq!(d.multi_responses.len(), 2);
+        assert_eq!(d.failed_agents, vec!["v2rayN".to_owned()]);
+        assert_eq!(d.item["extra"]["total"], 500);
         task.await??;
         Ok(())
     }
@@ -362,6 +701,7 @@ mod tests {
         assert_eq!(schedule(&item), Some(5_401_000));
         assert!(parse_url("file:///tmp/test").is_err());
     }
+
     #[tokio::test]
     async fn remote_import_and_redacted_failures() -> Result<()> {
         use tokio::{
@@ -378,7 +718,7 @@ mod tests {
             let mut buf = [0; 2048];
             client.readable().await.unwrap();
             let len = client.read(&mut buf).await.unwrap();
-            assert!(String::from_utf8_lossy(&buf[..len]).contains("mihomo.party"));
+            assert!(String::from_utf8_lossy(&buf[..len]).contains("FlClash/v0.9.7"));
             client.write_all(b"HTTP/1.1 200 OK\r\nProfile-Update-Interval: 6\r\nConnection: close\r\n\r\nproxies: []\nrules: ['MATCH,DIRECT']\n").await.unwrap();
         });
         let item = json!({"url":url,"name":"local test"});

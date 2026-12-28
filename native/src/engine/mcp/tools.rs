@@ -373,7 +373,7 @@ impl Service {
                     .await
                     .map_err(|_| Error::Network)?;
                     let mut draft = self.catalog.draft();
-                    self.convert_profile(&mut dl.item, &mut dl.text)
+                    self.finalize_download(&mut dl)
                         .await
                         .map_err(|_| Error::Validation)?;
                     dl.apply(&mut draft, Kind::Profile)

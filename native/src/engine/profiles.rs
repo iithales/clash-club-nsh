@@ -2,7 +2,12 @@
 //! the runtime compiler, which also applies scripts, Smart policies and DNS guards.
 use super::{events::Event, process::Inspector, service::Service};
 use crate::{
-    config::{self, Document, Kind, array, string, subscription, yaml},
+    config::{
+        self, Document, Kind, array, string,
+        subscription::{self, Download},
+        subscription_merge::{self, MergeSource},
+        yaml,
+    },
     storage::{DOCUMENT_LIMIT, export_new},
 };
 use anyhow::{Context, Result, ensure};
@@ -50,7 +55,7 @@ impl Skipped {
 impl Inspector {
     async fn convert(&self, lines: &str) -> Result<(String, String)> {
         let mut source = String::new();
-        let mut pending = Vec::new();
+        let mut pending: Vec<(usize, String)> = Vec::new();
         let mut skipped = Skipped::default();
         let mut decoded = 0usize;
         for (n, line) in lines.lines().enumerate() {
@@ -62,7 +67,8 @@ impl Inspector {
                 skipped.push(n + 1);
                 continue;
             }
-            pending.push((n + 1, line));
+            let normalized = subscription_merge::normalize_share_link_line(line).into_owned();
+            pending.push((n + 1, normalized));
             if pending.len() == 256 {
                 decoded += self.decode(&pending, &mut source, &mut skipped).await?;
                 pending.clear();
@@ -128,11 +134,11 @@ impl Inspector {
 
     async fn decode(
         &self,
-        pending: &[(usize, &str)],
+        pending: &[(usize, String)],
         source: &mut String,
         skipped: &mut Skipped,
     ) -> Result<usize> {
-        let lines: Vec<_> = pending.iter().map(|(_, line)| *line).collect();
+        let lines: Vec<&str> = pending.iter().map(|(_, line)| line.as_str()).collect();
         let decoded = self
             .rpc
             .call("convert.decodeLinks", json!({"lines":lines}))
@@ -320,14 +326,158 @@ impl Inspector {
 }
 
 impl Service {
-    pub(super) async fn convert_profile(&self, item: &mut Value, text: &mut String) -> Result<()> {
+    fn looks_like_html(text: &str) -> bool {
+        let head = text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .get(..64)
+            .unwrap_or_else(|| text.trim_start())
+            .to_ascii_lowercase();
+        head.starts_with("<!doctype") || head.starts_with("<html") || head.starts_with("<head")
+    }
+
+    async fn normalize_profile_value(
+        &self,
+        item: &Value,
+        text: &str,
+    ) -> Result<(Value, bool, Option<String>)> {
         check_size(text)?;
         if let Some(lines) = subscription::link_text(text) {
-            let (yaml, note) = self.inspector().await?.convert(&lines).await?;
-            *text = yaml;
+            let (converted, note) = self.inspector().await?.convert(&lines).await?;
+            let value = config::parse(&converted)?;
+            return Ok((value, false, Some(note)));
+        }
+        if let Some((value, note)) = subscription_merge::convert_singbox_json(text)? {
+            let has_structure = !array(&value, "proxy-groups").is_empty();
+            return Ok((value, has_structure, Some(note)));
+        }
+        if let Some((value, note)) = subscription_merge::bare_proxy_list_to_profile(text) {
+            return Ok((value, false, Some(note)));
+        }
+        if Self::looks_like_html(text) {
+            anyhow::bail!("服务器返回了网页内容而非 Clash 配置，请检查订阅链接或切换 User-Agent");
+        }
+        let value = subscription::profile(text, item)?;
+        config::validate_profile(&value)?;
+        let has_structure =
+            !array(&value, "proxy-groups").is_empty() || !array(&value, "rules").is_empty();
+        Ok((value, has_structure, None))
+    }
+
+    pub(super) async fn convert_profile(&self, item: &mut Value, text: &mut String) -> Result<()> {
+        check_size(text)?;
+        let is_age = text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with("-----BEGIN AGE ENCRYPTED FILE-----");
+
+        let mut parsed_for_priority: Option<Value> = None;
+        if let Some(lines) = subscription::link_text(text) {
+            let (converted, note) = self.inspector().await?.convert(&lines).await?;
+            *text = converted;
             item["linkImport"] = json!(note);
+        } else if let Some((value, note)) = subscription_merge::convert_singbox_json(text)? {
+            let out = yaml(&value)?;
+            check_size(&out)?;
+            *text = out;
+            item["linkImport"] = json!(note);
+            parsed_for_priority = Some(value);
+        } else if let Some((value, note)) = subscription_merge::bare_proxy_list_to_profile(text) {
+            let out = yaml(&value)?;
+            check_size(&out)?;
+            *text = out;
+            item["linkImport"] = json!(note);
+            parsed_for_priority = Some(value);
+        } else {
+            if Self::looks_like_html(text) {
+                anyhow::bail!(
+                    "服务器返回了网页内容而非 Clash 配置，请检查订阅链接或切换 User-Agent"
+                );
+            }
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("linkImport");
+            }
+        }
+
+        let priority = subscription_merge::protocol_priority(item);
+        if !priority.is_empty() && !is_age {
+            let value = match parsed_for_priority {
+                Some(v) => v,
+                None => subscription::profile(text, item)?,
+            };
+            config::validate_profile(&value)?;
+            let has_structure =
+                !array(&value, "proxy-groups").is_empty() || !array(&value, "rules").is_empty();
+            let outcome = subscription_merge::merge_profiles(
+                vec![MergeSource {
+                    label: "订阅".into(),
+                    config: value,
+                    has_structure,
+                }],
+                &priority,
+                &[],
+            )?;
+            if outcome.deduplicated > 0 {
+                let out = yaml(&outcome.config)?;
+                check_size(&out)?;
+                *text = out;
+                item["mergeSummary"] = json!(outcome.summary);
+            } else if let Some(fields) = item.as_object_mut() {
+                fields.remove("mergeSummary");
+            }
         } else if let Some(fields) = item.as_object_mut() {
+            fields.remove("mergeSummary");
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finalize_download(&self, download: &mut Download) -> Result<()> {
+        if download.multi_responses.is_empty() {
+            return self
+                .convert_profile(&mut download.item, &mut download.text)
+                .await;
+        }
+        let responses = std::mem::take(&mut download.multi_responses);
+        let mut failed = std::mem::take(&mut download.failed_agents);
+        let mut sources = Vec::with_capacity(responses.len());
+        let mut first_err = None;
+        for resp in responses {
+            match self
+                .normalize_profile_value(&download.item, &resp.text)
+                .await
+            {
+                Ok((config, has_structure, _)) => {
+                    sources.push(MergeSource {
+                        label: resp.label,
+                        config,
+                        has_structure,
+                    });
+                }
+                Err(err) => {
+                    failed.push(resp.label);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if sources.is_empty() {
+            return Err(first_err.unwrap_or_else(|| {
+                anyhow::anyhow!("所有 User-Agent 均未返回可用的 Clash 订阅配置")
+            }));
+        }
+        let priority = subscription_merge::protocol_priority(&download.item);
+        let outcome = subscription_merge::merge_profiles(sources, &priority, &failed)?;
+        let merged_yaml = yaml(&outcome.config)?;
+        check_size(&merged_yaml)?;
+        download.text = merged_yaml;
+        if let Some(fields) = download.item.as_object_mut() {
             fields.remove("linkImport");
+            if outcome.summary.is_empty() {
+                fields.remove("mergeSummary");
+            } else {
+                fields.insert("mergeSummary".into(), json!(outcome.summary));
+            }
         }
         Ok(())
     }
@@ -344,6 +494,15 @@ impl Service {
                 let note = if let Some(lines) = subscription::link_text(&text) {
                     let (yaml, note) = inspector.convert(&lines).await?;
                     text = yaml;
+                    Some(note)
+                } else if let Some((value, note)) = subscription_merge::convert_singbox_json(&text)?
+                {
+                    text = yaml(&value)?;
+                    Some(note)
+                } else if let Some((value, note)) =
+                    subscription_merge::bare_proxy_list_to_profile(&text)
+                {
+                    text = yaml(&value)?;
                     Some(note)
                 } else {
                     None

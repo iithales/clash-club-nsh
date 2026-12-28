@@ -1725,8 +1725,7 @@ impl Service {
             }
         };
         if job.kind == Kind::Profile {
-            self.convert_profile(&mut download.item, &mut download.text)
-                .await?;
+            self.finalize_download(&mut download).await?;
         }
         let updated = download.apply(&mut d, job.kind)?;
         let active = match job.kind {
@@ -2576,7 +2575,18 @@ impl Service {
                     item["type"] == "remote" && !item["pluginId"].is_string(),
                     "请使用远程订阅"
                 );
-                subscription::parse_url(string(&settings, "url"))?;
+                if settings.get("url").is_some() {
+                    subscription::parse_url(string(&settings, "url"))?;
+                }
+                for key in ["multiUserAgents", "protocolPriority"] {
+                    if let Some(val) = settings.get(key) {
+                        ensure!(
+                            val.as_array()
+                                .is_some_and(|list| list.iter().all(Value::is_string)),
+                            "{key} 格式有误"
+                        );
+                    }
+                }
                 for k in [
                     "url",
                     "updateTimeout",
@@ -2587,6 +2597,8 @@ impl Service {
                     "autoUpdate",
                     "userAgent",
                     "userAgentPreset",
+                    "multiUserAgents",
+                    "protocolPriority",
                     "useProxy",
                 ] {
                     if let Some(value) = settings.get(k) {
