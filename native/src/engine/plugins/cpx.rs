@@ -476,40 +476,35 @@ fn random_token_b64url(len: usize) -> Result<String> {
     Ok(B64URL.encode(buf))
 }
 
-fn open_browser(url: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let status = std::process::Command::new("open").arg(url).status()?;
-        ensure!(status.success(), "无法打开系统浏览器");
-        Ok(())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let op: Vec<u16> = OsStr::new("open").encode_wide().chain([0]).collect();
-        let target: Vec<u16> = OsStr::new(url).encode_wide().chain([0]).collect();
-        // SAFETY: both pointers are valid NUL-terminated UTF-16 buffers for the call.
-        let rc = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
+async fn open_browser(url: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let status = std::process::Command::new("open").arg(&url).status()?;
+            ensure!(status.success(), "无法打开系统浏览器");
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::OsStr;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            crate::engine::privilege::shell_execute_sync(
+                "open",
+                OsStr::new(&url),
+                None,
                 SW_SHOWNORMAL,
             )
-        };
-        ensure!(rc as isize > 32, "无法打开系统浏览器");
-        Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let status = std::process::Command::new("xdg-open").arg(url).status()?;
-        ensure!(status.success(), "无法打开系统浏览器");
-        Ok(())
-    }
+            .map_err(|code| anyhow::anyhow!("无法打开系统浏览器（错误码 {code}）"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("xdg-open").arg(&url).status()?;
+            ensure!(status.success(), "无法打开系统浏览器");
+            Ok(())
+        }
+    })
+    .await
+    .context("打开系统浏览器任务中断")?
 }
 
 async fn wait_oauth_callback(listener: TcpListener, expected_state: String) -> Result<String> {
@@ -644,7 +639,7 @@ pub async fn login_and_fetch(plugin: &mut ProviderPlugin, key_path: &Path) -> Re
     let challenge = B64URL.encode(digest(&SHA256, verifier.as_bytes()).as_ref());
     let state = random_token_b64url(24)?;
 
-    let mut auth_url = Url::parse(&plugin.login_url)?;
+    let mut auth_url = check_public_https(&plugin.login_url, true).context("loginUrl 无效")?;
     auth_url
         .query_pairs_mut()
         .append_pair("response_type", "code")
@@ -654,7 +649,7 @@ pub async fn login_and_fetch(plugin: &mut ProviderPlugin, key_path: &Path) -> Re
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state)
         .append_pair("scope", "subscribe");
-    open_browser(auth_url.as_str())?;
+    open_browser(auth_url.to_string()).await?;
 
     let code = wait_oauth_callback(listener, state).await?;
     let enroll_url = format!("{}{}", disc.gateway, disc.endpoints.enroll);

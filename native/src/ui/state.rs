@@ -80,6 +80,7 @@ pub(super) enum Panel {
     CustomServiceEditor(Option<String>),
     FilterGroupEditor(Option<String>),
     AppUpdate,
+    UwpLoopback,
     Provider(Provider),
     RuleTools,
     WebDav,
@@ -113,6 +114,7 @@ pub(crate) struct State {
     pub(super) connection_owner: activity::owners::Selection,
     pub status: Signal<Option<Status>>,
     pub app_update: Signal<UpdateState>,
+    pub uwp_loopback: Signal<Option<Arc<crate::engine::uwp::UwpSnapshot>>>,
     prompted_update: Signal<Option<String>>,
     pub approval: Signal<Option<(u64, String)>>,
     pub offline: Signal<bool>,
@@ -200,6 +202,7 @@ impl State {
             connection_owner: activity::owners::Selection::new(),
             status: live(None),
             app_update: signal(UpdateState::Idle),
+            uwp_loopback: live(None),
             prompted_update: signal(None),
             approval: signal(None),
             offline: signal(false),
@@ -336,6 +339,12 @@ impl State {
         self.focus.set(true);
         self.open.set(true);
     }
+    pub fn open_uwp_loopback(self) {
+        self.uwp_loopback.set(None);
+        self.panel.set(Some(Panel::UwpLoopback));
+        self.send(Action::Uwp(crate::engine::uwp::UwpAction::Load));
+    }
+
     pub fn goto(self, page: Page) {
         if self.page.get_untracked() == page {
             return;
@@ -682,6 +691,9 @@ impl State {
                     }
                 }
                 self.app_update.set(state);
+            }
+            Event::UwpLoopback(snapshot) => {
+                self.uwp_loopback.set(Some(snapshot));
             }
             Event::OpenWindow => self.open.set(true),
             Event::RestartApp => self.exit(!cfg!(target_os = "macos")),

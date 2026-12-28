@@ -21,6 +21,8 @@ pub struct Lease {
     resume: bool,
     #[cfg(any(not(target_os = "macos"), test))]
     previous: Setting,
+    #[cfg(any(not(target_os = "macos"), test))]
+    previous_bypass: Vec<String>,
     #[cfg(all(target_os = "macos", not(test)))]
     applied: AtomicBool,
     server: Option<JoinHandle<()>>,
@@ -34,10 +36,110 @@ impl Drop for Lease {
     }
 }
 
+const DEFAULT_PAC_SCRIPT: &str = r#"function FindProxyForURL(url, host) {
+  if (
+    isPlainHostName(host) ||
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    shExpMatch(host, "*.local") ||
+    shExpMatch(host, "*.localhost") ||
+    shExpMatch(host, "127.*") ||
+    shExpMatch(host, "10.*") ||
+    shExpMatch(host, "192.168.*") ||
+    shExpMatch(host, "169.254.*") ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    return "DIRECT";
+  }
+  return "PROXY 127.0.0.1:%mixed-port%; SOCKS5 127.0.0.1:%mixed-port%; DIRECT";
+}"#;
+
+#[cfg(any(windows, test))]
+const WINDOWS_DEFAULT_BYPASS: &[&str] = &[
+    "localhost",
+    "127.*",
+    "10.*",
+    "172.16.*",
+    "172.17.*",
+    "172.18.*",
+    "172.19.*",
+    "172.20.*",
+    "172.21.*",
+    "172.22.*",
+    "172.23.*",
+    "172.24.*",
+    "172.25.*",
+    "172.26.*",
+    "172.27.*",
+    "172.28.*",
+    "172.29.*",
+    "172.30.*",
+    "172.31.*",
+    "192.168.*",
+    "*.local",
+    "<local>",
+];
+
+/// Converts cross-platform proxy bypass entries (including IPv4 CIDR ranges
+/// like `192.168.0.0/16` or accidental URL prefixes/trailing slashes) into a
+/// semicolon-separated WinINet `ProxyOverride` string.
+#[cfg(any(windows, test))]
+fn windows_bypass_string(bypass: &[&str]) -> String {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |entry: String| {
+        if !entry.is_empty() && seen.insert(entry.to_ascii_lowercase()) {
+            out.push(entry);
+        }
+    };
+    for raw in bypass {
+        let mut entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((_, rest)) = entry.split_once("://") {
+            entry = rest;
+        }
+        entry = entry.trim_end_matches('/');
+        if entry.is_empty() {
+            continue;
+        }
+        if let Ok(net) = entry.parse::<ipnet::Ipv4Net>() {
+            let net = net.trunc();
+            let [a, b, c, _] = net.network().octets();
+            match net.prefix_len() {
+                32 => push(net.network().to_string()),
+                24 => push(format!("{a}.{b}.{c}.*")),
+                16 => push(format!("{a}.{b}.*")),
+                8 => push(format!("{a}.*")),
+                p if (9..=15).contains(&p) => {
+                    let count = 1u16 << (16 - p);
+                    if count <= 32 {
+                        for offset in 0..count {
+                            push(format!("{a}.{}.*", u16::from(b) + offset));
+                        }
+                    } else {
+                        push(entry.to_owned());
+                    }
+                }
+                _ => push(entry.to_owned()),
+            }
+            continue;
+        }
+        // Strip path suffix on hostname entries so WinINet never rejects them with ERROR_INVALID_PARAMETER.
+        if let Some((host, _)) = entry.split_once('/') {
+            entry = host.trim();
+        }
+        push(entry.to_owned());
+    }
+    out.join(";")
+}
+
 fn pac_script(c: &Catalog, port: u16) -> String {
     let raw = string(&c.app["sysProxy"], "pacScript");
     let raw = if raw.is_empty() {
-        r#"function FindProxyForURL(url, host) {return "PROXY 127.0.0.1:%mixed-port%; SOCKS5 127.0.0.1:%mixed-port%; DIRECT";}"#
+        DEFAULT_PAC_SCRIPT
     } else {
         raw
     };
@@ -117,17 +219,52 @@ fn can_replace(current: &Setting, interactive: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn parse_loopback_pac_addr(url: &str) -> Option<std::net::SocketAddr> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.path() != "/pac"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let port = parsed.port().filter(|p| *p != 0)?;
+    Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+async fn is_dead_loopback_pac(url: &str) -> bool {
+    let Some(addr) = parse_loopback_pac_addr(url) else {
+        return false;
+    };
+    matches!(
+        timeout(Duration::from_millis(150), tokio::net::TcpStream::connect(addr)).await,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
 async fn checked_current(c: &Catalog, interactive: bool) -> Result<Setting> {
     let current = platform::current().await?;
-    // Desktop settings can survive logout. Only resume an exact manual
-    // loopback match. On macOS the network service must own the settings.
-    if !cfg!(target_os = "macos")
-        && !interactive
-        && c.app["sysProxy"]["mode"] == "manual"
-        && current == Setting::Manual(mixed_port(c)?)
-    {
-        return Ok(current);
+    // Desktop settings can survive logout or an unclean shutdown. Resume an
+    // exact manual loopback match, or clear a dead loopback PAC server left
+    // behind on an ephemeral port. On macOS the network service owns settings.
+    #[cfg(not(target_os = "macos"))]
+    if !interactive {
+        if c.app["sysProxy"]["mode"] == "manual" && current == Setting::Manual(mixed_port(c)?) {
+            return Ok(current);
+        }
+        if let Setting::Pac(ref url) = current
+            && is_dead_loopback_pac(url).await
+        {
+            let _ = platform::set(&Setting::Off, &[]).await;
+            return Ok(Setting::Off);
+        }
     }
+    let _ = c;
     can_replace(&current, interactive)?;
     Ok(current)
 }
@@ -151,6 +288,12 @@ impl Lease {
     pub(super) async fn prepare(c: &Catalog, interactive: bool) -> Result<Self> {
         let port = mixed_port(c)?;
         let previous = checked_current(c, interactive).await?;
+        #[cfg(any(not(target_os = "macos"), test))]
+        let previous_bypass = if matches!(previous, Setting::Manual(_)) {
+            platform::current_bypass().await
+        } else {
+            Vec::new()
+        };
         let (setting, server) = if c.app["sysProxy"]["mode"] == "auto" {
             let (url, server) = serve_pac(pac_script(c, port)).await?;
             (Setting::Pac(url), Some(server))
@@ -162,6 +305,8 @@ impl Lease {
             setting,
             #[cfg(any(not(target_os = "macos"), test))]
             previous,
+            #[cfg(any(not(target_os = "macos"), test))]
+            previous_bypass,
             #[cfg(all(target_os = "macos", not(test)))]
             applied: AtomicBool::new(false),
             server,
@@ -175,7 +320,10 @@ impl Lease {
             .collect::<Vec<_>>();
         async move {
             let bypass: Vec<_> = bypass.iter().map(String::as_str).collect();
-            let default = [
+            #[cfg(windows)]
+            let default: &[&str] = WINDOWS_DEFAULT_BYPASS;
+            #[cfg(not(windows))]
+            let default: &[&str] = &[
                 "localhost",
                 "127.0.0.1",
                 "192.168.0.0/16",
@@ -193,7 +341,7 @@ impl Lease {
             ) {
                 platform::set(&Setting::Off, &[]).await?;
             }
-            let bypass: &[&str] = if bypass.is_empty() { &default } else { &bypass };
+            let bypass: &[&str] = if bypass.is_empty() { default } else { &bypass };
             let mut timing = super::timing::Timing::start();
             // Preserve the existing bypass list when resuming a verified listener.
             if !self.resume {
@@ -243,7 +391,8 @@ impl Lease {
         self.release().await?;
         #[cfg(any(not(target_os = "macos"), test))]
         if self.previous != Setting::Off && platform::current().await? == Setting::Off {
-            platform::set(&self.previous, &[]).await?;
+            let bypass: Vec<&str> = self.previous_bypass.iter().map(String::as_str).collect();
+            platform::set(&self.previous, &bypass).await?;
         }
         Ok(())
     }
@@ -303,6 +452,11 @@ mod platform {
             return Ok(current);
         }
         Ok(parse(&crate::engine::network::current().await?))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn current_bypass() -> Vec<String> {
+        Vec::new()
     }
 
     #[cfg(test)]
@@ -392,6 +546,17 @@ mod platform {
             _ => Ok(Setting::Other),
         }
     }
+    pub(super) async fn current_bypass() -> Vec<String> {
+        let Ok(raw) = g(&["get", ROOT, "ignore-hosts"]).await else {
+            return Vec::new();
+        };
+        let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+        trimmed
+            .split(',')
+            .map(|part| part.trim().trim_matches('\'').trim_matches('"').to_owned())
+            .filter(|part| !part.is_empty())
+            .collect()
+    }
     pub(super) async fn set(to: &Setting, bypass: &[&str]) -> Result<()> {
         let mode = match to {
             Setting::Manual(p) => {
@@ -418,13 +583,32 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::{ffi::OsStr, iter::once, mem::size_of, os::windows::ffi::OsStrExt};
     use windows_registry::CURRENT_USER;
-    use windows_sys::Win32::Networking::WinInet::{
-        INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW,
+    use windows_sys::Win32::{
+        Foundation::GetLastError,
+        Networking::WinInet::{
+            INTERNET_OPTION_PER_CONNECTION_OPTION, INTERNET_OPTION_REFRESH,
+            INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_PER_CONN_AUTOCONFIG_URL,
+            INTERNET_PER_CONN_FLAGS, INTERNET_PER_CONN_OPTION_LISTW, INTERNET_PER_CONN_OPTIONW,
+            INTERNET_PER_CONN_OPTIONW_0, INTERNET_PER_CONN_PROXY_BYPASS,
+            INTERNET_PER_CONN_PROXY_SERVER, InternetSetOptionW, PROXY_TYPE_AUTO_PROXY_URL,
+            PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
+        },
+        UI::WindowsAndMessaging::{
+            HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+        },
     };
     const KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(once(0)).collect()
+    }
+
     pub(super) async fn current() -> Result<Setting> {
-        let key = CURRENT_USER.open(KEY)?;
+        let Ok(key) = CURRENT_USER.open(KEY) else {
+            return Ok(Setting::Off);
+        };
         let url = key.get_string("AutoConfigURL").unwrap_or_default();
         let manual = key.get_u32("ProxyEnable").unwrap_or_default() != 0;
         if !url.is_empty() {
@@ -438,27 +622,120 @@ mod platform {
             return Ok(Setting::Off);
         }
         Ok(key
-            .get_string("ProxyServer")?
+            .get_string("ProxyServer")
+            .unwrap_or_default()
             .strip_prefix("127.0.0.1:")
             .and_then(|s| s.parse().ok())
             .map_or(Setting::Other, Setting::Manual))
     }
-    pub(super) async fn set(to: &Setting, bypass: &[&str]) -> Result<()> {
-        let key = CURRENT_USER.create(KEY)?;
+
+    pub(super) async fn current_bypass() -> Vec<String> {
+        let Ok(key) = CURRENT_USER.open(KEY) else {
+            return Vec::new();
+        };
+        key.get_string("ProxyOverride")
+            .unwrap_or_default()
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn apply_per_connection(to: &Setting, bypass: &str) -> Result<()> {
+        let mut empty = wide_nul("");
+        let mut server = Vec::new();
+        let mut override_list = Vec::new();
+        let mut pac_url = Vec::new();
+        let mut options = Vec::with_capacity(4);
         match to {
             Setting::Manual(port) => {
-                key.set_string("ProxyServer", format!("127.0.0.1:{port}"))?;
-                key.set_string("ProxyOverride", bypass.join(";"))?;
-                key.set_u32("ProxyEnable", 1)?;
+                server = wide_nul(&format!("127.0.0.1:{port}"));
+                override_list = wide_nul(bypass);
+                options.push(INTERNET_PER_CONN_OPTIONW {
+                    dwOption: INTERNET_PER_CONN_FLAGS,
+                    Value: INTERNET_PER_CONN_OPTIONW_0 {
+                        dwValue: PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY,
+                    },
+                });
+                options.push(INTERNET_PER_CONN_OPTIONW {
+                    dwOption: INTERNET_PER_CONN_PROXY_SERVER,
+                    Value: INTERNET_PER_CONN_OPTIONW_0 {
+                        pszValue: server.as_mut_ptr(),
+                    },
+                });
+                options.push(INTERNET_PER_CONN_OPTIONW {
+                    dwOption: INTERNET_PER_CONN_PROXY_BYPASS,
+                    Value: INTERNET_PER_CONN_OPTIONW_0 {
+                        pszValue: override_list.as_mut_ptr(),
+                    },
+                });
+                options.push(INTERNET_PER_CONN_OPTIONW {
+                    dwOption: INTERNET_PER_CONN_AUTOCONFIG_URL,
+                    Value: INTERNET_PER_CONN_OPTIONW_0 {
+                        pszValue: empty.as_mut_ptr(),
+                    },
+                });
             }
-            Setting::Pac(url) => key.set_string("AutoConfigURL", url)?,
+            Setting::Pac(url) => {
+                pac_url = wide_nul(url);
+                options.push(INTERNET_PER_CONN_OPTIONW {
+                    dwOption: INTERNET_PER_CONN_FLAGS,
+                    Value: INTERNET_PER_CONN_OPTIONW_0 {
+                        dwValue: PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL,
+                    },
+                });
+                options.push(INTERNET_PER_CONN_OPTIONW {
+                    dwOption: INTERNET_PER_CONN_AUTOCONFIG_URL,
+                    Value: INTERNET_PER_CONN_OPTIONW_0 {
+                        pszValue: pac_url.as_mut_ptr(),
+                    },
+                });
+            }
             Setting::Off => {
-                key.set_u32("ProxyEnable", 0)?;
-                if key.get_string("AutoConfigURL").is_ok() {
-                    key.remove_value("AutoConfigURL")?;
-                }
+                options.push(INTERNET_PER_CONN_OPTIONW {
+                    dwOption: INTERNET_PER_CONN_FLAGS,
+                    Value: INTERNET_PER_CONN_OPTIONW_0 {
+                        dwValue: PROXY_TYPE_DIRECT,
+                    },
+                });
+                options.push(INTERNET_PER_CONN_OPTIONW {
+                    dwOption: INTERNET_PER_CONN_AUTOCONFIG_URL,
+                    Value: INTERNET_PER_CONN_OPTIONW_0 {
+                        pszValue: empty.as_mut_ptr(),
+                    },
+                });
             }
             Setting::Other => anyhow::bail!("无法修改系统代理"),
+        }
+        let list = INTERNET_PER_CONN_OPTION_LISTW {
+            dwSize: size_of::<INTERNET_PER_CONN_OPTION_LISTW>() as u32,
+            pszConnection: std::ptr::null_mut(),
+            dwOptionCount: options.len() as u32,
+            dwOptionError: 0,
+            pOptions: options.as_mut_ptr(),
+        };
+        // SAFETY: `list`, `options`, and all UTF-16 string buffers outlive the WinINet call.
+        let ok = unsafe {
+            InternetSetOptionW(
+                std::ptr::null(),
+                INTERNET_OPTION_PER_CONNECTION_OPTION,
+                std::ptr::from_ref(&list).cast(),
+                list.dwSize,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: GetLastError reads the last Win32 error code for this thread.
+            let code = unsafe { GetLastError() };
+            anyhow::bail!("无法更新 Windows 系统代理（错误码 {code}）");
+        }
+        // Keep the UTF-16 string buffers alive until after InternetSetOptionW returns.
+        let _ = (&server, &override_list, &pac_url, &empty);
+        if matches!(to, Setting::Off | Setting::Manual(_))
+            && let Ok(key) = CURRENT_USER.create(KEY)
+            && key.get_string("AutoConfigURL").is_ok()
+        {
+            let _ = key.remove_value("AutoConfigURL");
         }
         for option in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
             // SAFETY: both process-wide WinINet notifications take no data.
@@ -466,7 +743,29 @@ mod platform {
                 InternetSetOptionW(std::ptr::null(), option, std::ptr::null(), 0);
             }
         }
+        let topic = wide_nul("Internet Settings");
+        let mut _result = 0usize;
+        // SAFETY: Best-effort broadcast with abort-if-hung timeout so browsers/shell refresh.
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                topic.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                500,
+                &mut _result,
+            );
+        }
         Ok(())
+    }
+
+    pub(super) async fn set(to: &Setting, bypass: &[&str]) -> Result<()> {
+        let to = to.clone();
+        let bypass = windows_bypass_string(bypass);
+        tokio::task::spawn_blocking(move || apply_per_connection(&to, &bypass))
+            .await
+            .context("更新系统代理任务中断")?
     }
 }
 
@@ -508,6 +807,7 @@ mod tests {
             let mut lease = Lease {
                 resume: false,
                 previous: Setting::Manual(8000),
+                previous_bypass: Vec::new(),
                 setting: Setting::Manual(8000),
                 server: None,
             };
@@ -538,6 +838,87 @@ mod tests {
             404
         );
         server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn windows_bypass_converts_cidrs_and_strips_invalid_url_parts() {
+        for entry in WINDOWS_DEFAULT_BYPASS {
+            assert!(!entry.contains('/'), "WinINet rejects CIDR: {entry}");
+        }
+        assert!(WINDOWS_DEFAULT_BYPASS.contains(&"127.*"));
+        assert!(WINDOWS_DEFAULT_BYPASS.contains(&"10.*"));
+        assert!(WINDOWS_DEFAULT_BYPASS.contains(&"172.16.*"));
+        assert!(WINDOWS_DEFAULT_BYPASS.contains(&"172.31.*"));
+        assert!(WINDOWS_DEFAULT_BYPASS.contains(&"192.168.*"));
+        assert!(WINDOWS_DEFAULT_BYPASS.contains(&"<local>"));
+
+        let converted = windows_bypass_string(&[
+            "192.168.0.0/16",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "127.0.0.0/8",
+            "192.168.1.0/24",
+            "1.2.3.4/32",
+            "https://bilibili.com/",
+            "http://example.com/sub/path",
+            "localhost",
+            "LOCALHOST",
+            "  ",
+        ]);
+        let parts: Vec<&str> = converted.split(';').collect();
+        assert!(parts.contains(&"192.168.*"));
+        assert!(parts.contains(&"10.*"));
+        assert!(parts.contains(&"172.16.*"));
+        assert!(parts.contains(&"172.31.*"));
+        assert!(parts.contains(&"127.*"));
+        assert!(parts.contains(&"192.168.1.*"));
+        assert!(parts.contains(&"1.2.3.4"));
+        assert!(parts.contains(&"bilibili.com"));
+        assert!(parts.contains(&"example.com"));
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|p| p.eq_ignore_ascii_case("localhost"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn default_pac_script_bypasses_local_and_private_hosts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = crate::storage::Workspace::open(dir.path().into())?;
+        let catalog = Catalog::load(&ws)?;
+        let script = pac_script(&catalog, 7890);
+        assert!(script.contains("isPlainHostName(host)"));
+        assert!(script.contains("localhost"));
+        assert!(script.contains("127.0.0.1"));
+        assert!(script.contains("192.168.*"));
+        assert!(script.contains("10.*"));
+        assert!(script.contains("PROXY 127.0.0.1:7890; SOCKS5 127.0.0.1:7890; DIRECT"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn detects_dead_vs_live_loopback_pac_servers() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let url = format!("http://127.0.0.1:{port}/pac");
+        assert!(parse_loopback_pac_addr(&url).is_some());
+        assert!(!is_dead_loopback_pac(&url).await);
+        drop(listener);
+        assert!(is_dead_loopback_pac(&url).await);
+
+        for other in [
+            "https://127.0.0.1:8080/pac",
+            "http://example.com:8080/pac",
+            "http://127.0.0.1:8080/other",
+            "http://127.0.0.1:0/pac",
+        ] {
+            assert!(parse_loopback_pac_addr(other).is_none());
+            assert!(!is_dead_loopback_pac(other).await);
+        }
         Ok(())
     }
 }

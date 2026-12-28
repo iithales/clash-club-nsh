@@ -205,6 +205,7 @@ pub enum Action {
     Plugin(super::plugins::PluginAction),
     CustomService(Box<CustomServiceAction>),
     FilterGroup(Box<FilterGroupAction>),
+    Uwp(super::uwp::UwpAction),
     LocalHttp(super::mitm::capture::Command),
 }
 
@@ -281,6 +282,7 @@ pub enum Event {
     MeslChallenge(super::plugins::mesl::MeslChallenge),
     MeslDone(String),
     AppUpdate(super::update::State),
+    UwpLoopback(Arc<super::uwp::UwpSnapshot>),
     RestartApp,
     QuitForElevation,
     Approval(Option<(u64, String)>),

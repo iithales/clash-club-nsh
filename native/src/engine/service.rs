@@ -1297,7 +1297,7 @@ impl Service {
             if was_running || had_proxy {
                 let _ = self.stop().await;
             }
-            if let Err(err) = super::privilege::relaunch_elevated() {
+            if let Err(err) = super::privilege::relaunch_elevated().await {
                 if was_running {
                     let _ = self.start().await;
                 }
@@ -3222,6 +3222,32 @@ impl Service {
             Plugin(action) => self.handle_plugin(action, ticket).await?,
             CustomService(action) => self.handle_custom_service(*action).await?,
             FilterGroup(action) => self.handle_filter_group(*action).await?,
+            Uwp(action) => match action {
+                super::uwp::UwpAction::Load => {
+                    let snapshot = super::uwp::load().await?;
+                    self.emit(Event::UwpLoopback(Arc::new(snapshot))).await;
+                }
+                super::uwp::UwpAction::Apply { selected, unknown } => {
+                    let snapshot = super::uwp::apply(selected, unknown).await?;
+                    let count = snapshot.apps.iter().filter(|a| a.exempted).count();
+                    self.emit(Event::UwpLoopback(Arc::new(snapshot))).await;
+                    self.emit(Event::Notice(format!(
+                        "已保存 UWP 回环豁免设置（当前已豁免 {count} 个应用）"
+                    )))
+                    .await;
+                }
+                super::uwp::UwpAction::ExemptAll => {
+                    let current = super::uwp::load().await?;
+                    let all: Vec<String> = current.apps.iter().map(|a| a.sid.clone()).collect();
+                    let snapshot = super::uwp::apply(all, current.unknown_exempt_sids).await?;
+                    let count = snapshot.apps.iter().filter(|a| a.exempted).count();
+                    self.emit(Event::UwpLoopback(Arc::new(snapshot))).await;
+                    self.emit(Event::Notice(format!(
+                        "已为全部 {count} 个 UWP 应用开启回环豁免"
+                    )))
+                    .await;
+                }
+            },
             Maintain(action) => self.maintain(action).await?,
             LocalHttp(command) => {
                 use super::mitm::capture::{Command, Recorder};

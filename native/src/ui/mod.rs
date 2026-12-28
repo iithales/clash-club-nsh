@@ -29,6 +29,7 @@ mod tests;
 mod themes;
 mod transitions;
 mod user_agents;
+mod uwp;
 
 use crate::{
     config::{Catalog, Document, Kind, array, string},

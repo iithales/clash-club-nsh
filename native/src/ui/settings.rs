@@ -704,7 +704,42 @@ fn proxy(s: State) -> View {
                             ),
                     )
                 }),
-            ),
+            )
+            .child(when(
+                || os() == nsh_core::platform::Os::Windows,
+                move || {
+                    list::group(
+                        "UWP 应用回环豁免",
+                        list::form()
+                            .child(secondary(
+                                "Windows UWP / 商店应用默认禁止访问本地回环代理（127.0.0.1），开启系统代理后可能导致 Microsoft Store、Copilot、Outlook 等无法联网。可按应用勾选放行，或开启虚拟网卡（TUN）接管全部流量。",
+                            ))
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        primary_button("管理 UWP 回环豁免", move || {
+                                            s.open_uwp_loopback();
+                                        })
+                                        .disabled(move || s.busy.get()),
+                                    )
+                                    .child(
+                                        button("一键全部豁免", move || {
+                                            s.confirm(
+                                                "为全部 UWP 应用开启回环豁免",
+                                                "将允许本机所有 UWP / 商店应用访问本地回环代理（127.0.0.1）。若当前未以管理员身份运行，确认后将请求 Windows UAC 授权。",
+                                                Action::Uwp(
+                                                    crate::engine::uwp::UwpAction::ExemptAll,
+                                                ),
+                                            );
+                                        })
+                                        .disabled(move || s.busy.get()),
+                                    ),
+                            ),
+                    )
+                },
+            )),
     )
 }
 

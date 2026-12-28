@@ -37,19 +37,22 @@ const LOGIN_ARG: &str = "--launch-at-login";
 const ELEVATE_TUN_ARG: &str = "--enable-tun";
 
 /// Windows UAC elevation relaunches the app with `--enable-tun` while the old
-/// non-elevated instance is still shutting down. Exempt that handoff from
-/// `single_instance` so the elevated process does not forward to the exiting
-/// process and terminate itself; `Workspace::open_with_retry` coordinates the
-/// lock handoff instead.
+/// non-elevated instance is still shutting down (and `--apply-uwp-loopback`
+/// runs as a short-lived elevated helper). Exempt those handoffs from
+/// `single_instance` so the elevated process never forwards to the running
+/// instance and terminates early; `Workspace::open_with_retry` coordinates the
+/// lock handoff for `--enable-tun`.
 #[cfg(any(target_os = "windows", test))]
 pub fn single_instance_for_args<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    !args
-        .into_iter()
-        .any(|arg| arg.as_ref() == std::ffi::OsStr::new(ELEVATE_TUN_ARG))
+    !args.into_iter().any(|arg| {
+        let arg = arg.as_ref();
+        arg == std::ffi::OsStr::new(ELEVATE_TUN_ARG)
+            || arg == std::ffi::OsStr::new(crate::engine::uwp::HELPER_ARG)
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -239,6 +242,10 @@ mod tests {
         assert!(single_instance_for_args(["--launch-at-login"]));
         assert!(single_instance_for_args::<[&str; 0], &str>([]));
         assert!(!single_instance_for_args(["--enable-tun"]));
+        assert!(!single_instance_for_args([
+            "--apply-uwp-loopback",
+            "in.txt"
+        ]));
     }
 
     #[test]

@@ -153,36 +153,170 @@ pub(super) fn authorized(_binary: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn relaunch_elevated() -> Result<()> {
-    ensure!(!cfg!(test), "测试环境不触发 UAC 提权");
-    use std::{ffi::OsStr, iter::once, os::windows::ffi::OsStrExt};
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    fn wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(once(0)).collect()
-    }
-    let exe = std::env::current_exe().context("无法获取当前程序路径")?;
-    let verb = wide(OsStr::new("runas"));
-    let file = wide(exe.as_os_str());
-    let params = wide(OsStr::new("--enable-tun"));
-    // SAFETY: verb, file, and params are valid NUL-terminated UTF-16 buffers
-    // that outlive the ShellExecuteW call.
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
+fn encode_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::{iter::once, os::windows::ffi::OsStrExt};
+    s.encode_wide().chain(once(0)).collect()
+}
+
+/// Runs `f` inside a single-threaded COM apartment (STA), which Microsoft
+/// requires for `ShellExecuteW` / `ShellExecuteExW` shell verb activation.
+#[cfg(target_os = "windows")]
+pub(crate) fn with_com_sta<T>(f: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::{
+        Foundation::{S_FALSE, S_OK},
+        System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        },
+    };
+    // SAFETY: Initializes STA COM on the current thread and pairs CoUninitialize
+    // only when CoInitializeEx succeeded (S_OK or S_FALSE).
+    let hr = unsafe {
+        CoInitializeEx(
             std::ptr::null(),
-            SW_SHOWNORMAL,
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         )
-    } as isize;
-    if result > 32 {
-        return Ok(());
+    };
+    let result = f();
+    if hr == S_OK || hr == S_FALSE {
+        // SAFETY: Matched with the successful CoInitializeEx call above.
+        unsafe {
+            CoUninitialize();
+        }
     }
-    if result == 5 {
-        bail!("已取消管理员授权");
-    }
-    bail!("无法以管理员身份重启应用（错误码 {result}）")
+    result
+}
+
+/// Invokes `ShellExecuteExW` synchronously inside a COM STA apartment so
+/// DDE/AppX handlers finish activating before COM uninitializes.
+#[cfg(target_os = "windows")]
+pub(crate) fn shell_execute_sync(
+    verb: &str,
+    file: &std::ffi::OsStr,
+    params: Option<&std::ffi::OsStr>,
+    show: i32,
+) -> std::result::Result<(), u32> {
+    use std::{ffi::OsStr, mem::size_of};
+    use windows_sys::Win32::{
+        Foundation::GetLastError,
+        UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
+    };
+    with_com_sta(|| {
+        let verb_w = encode_wide_nul(OsStr::new(verb));
+        let file_w = encode_wide_nul(file);
+        let params_w = params.map(encode_wide_nul);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: verb_w.as_ptr(),
+            lpFile: file_w.as_ptr(),
+            lpParameters: params_w.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+            nShow: show,
+            ..Default::default()
+        };
+        // SAFETY: All UTF-16 buffers outlive the ShellExecuteExW call and cbSize matches.
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            // SAFETY: GetLastError is always safe to call after a failed Win32 API.
+            Err(unsafe { GetLastError() })
+        }
+    })
+}
+
+/// Launches a process via `ShellExecuteExW` (e.g. `"runas"` helper) inside COM
+/// STA, waits up to `timeout_ms`, and returns its exit code.
+#[cfg(target_os = "windows")]
+pub(crate) fn shell_execute_wait(
+    verb: &str,
+    file: &std::ffi::OsStr,
+    params: Option<&std::ffi::OsStr>,
+    show: i32,
+    timeout_ms: u32,
+) -> Result<u32> {
+    use std::{ffi::OsStr, mem::size_of};
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+        UI::Shell::{
+            SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        },
+    };
+    with_com_sta(|| {
+        let verb_w = encode_wide_nul(OsStr::new(verb));
+        let file_w = encode_wide_nul(file);
+        let params_w = params.map(encode_wide_nul);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: verb_w.as_ptr(),
+            lpFile: file_w.as_ptr(),
+            lpParameters: params_w.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+            nShow: show,
+            ..Default::default()
+        };
+        // SAFETY: All UTF-16 buffers outlive ShellExecuteExW and cbSize matches.
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok == 0 {
+            // SAFETY: GetLastError reads this thread's last Win32 error code.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_CANCELLED || code == ERROR_ACCESS_DENIED {
+                bail!("已取消管理员授权");
+            }
+            bail!("无法启动提权操作（错误码 {code}）");
+        }
+        if info.hProcess.is_null() {
+            bail!("未能获取提权进程句柄");
+        }
+        // SAFETY: info.hProcess is a valid process handle owned by us and closed below.
+        let wait = unsafe { WaitForSingleObject(info.hProcess, timeout_ms) };
+        let mut exit_code = 1u32;
+        let got_code = if wait == WAIT_OBJECT_0 {
+            // SAFETY: info.hProcess is still open.
+            unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) != 0 }
+        } else {
+            false
+        };
+        // SAFETY: Close the owned handle returned by SEE_MASK_NOCLOSEPROCESS.
+        unsafe {
+            CloseHandle(info.hProcess);
+        }
+        if wait == WAIT_TIMEOUT {
+            bail!("等待管理员操作超时");
+        }
+        ensure!(wait == WAIT_OBJECT_0 && got_code, "无法获取管理员操作结果");
+        Ok(exit_code)
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub(super) async fn relaunch_elevated() -> Result<()> {
+    ensure!(!cfg!(test), "测试环境不触发 UAC 提权");
+    let exe = std::env::current_exe().context("无法获取当前程序路径")?;
+    tokio::task::spawn_blocking(move || {
+        use std::ffi::OsStr;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ACCESS_DENIED, ERROR_CANCELLED},
+            UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        };
+        match shell_execute_sync(
+            "runas",
+            exe.as_os_str(),
+            Some(OsStr::new("--enable-tun")),
+            SW_SHOWNORMAL,
+        ) {
+            Ok(()) => Ok(()),
+            Err(code) if code == ERROR_CANCELLED || code == ERROR_ACCESS_DENIED => {
+                bail!("已取消管理员授权")
+            }
+            Err(code) => bail!("无法以管理员身份重启应用（错误码 {code}）"),
+        }
+    })
+    .await
+    .context("管理员重启任务中断")?
 }
 
 #[cfg(test)]

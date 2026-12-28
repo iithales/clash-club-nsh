@@ -5962,3 +5962,123 @@ fn managed_overrides_and_js_ctx_editor_integration() -> Result<(), String> {
     app.press("label:返回")?;
     Ok(())
 }
+
+#[test]
+fn windows_uwp_loopback_modal_only_shows_on_windows_and_preserves_unknown_sids()
+-> Result<(), String> {
+    use crate::engine::uwp::{UwpAction, UwpApp, UwpSnapshot};
+    use std::sync::Mutex;
+
+    static ACTIONS: Mutex<Vec<UwpAction>> = Mutex::new(Vec::new());
+    ACTIONS.lock().unwrap().clear();
+
+    #[component]
+    fn UwpFixture() -> impl IntoElement {
+        let s = running_state();
+        let (client, mut rx) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        s.goto(Page::Proxy);
+
+        let handle = spawn(async move {
+            while let Some((action, _)) = rx.recv().await {
+                if let Action::Uwp(uwp_action) = action {
+                    let should_reply = matches!(uwp_action, UwpAction::Load);
+                    ACTIONS.lock().unwrap().push(uwp_action);
+                    if should_reply {
+                        s.receive(Event::UwpLoopback(Arc::new(UwpSnapshot {
+                            apps: vec![
+                                UwpApp {
+                                    sid: "S-1-15-2-100-1".into(),
+                                    name: "microsoft.windowsstore_8wekyb3d8bbwe".into(),
+                                    display_name: "Microsoft Store".into(),
+                                    package_full_name:
+                                        "Microsoft.WindowsStore_1_x64__8wekyb3d8bbwe".into(),
+                                    exempted: true,
+                                },
+                                UwpApp {
+                                    sid: "S-1-15-2-200-2".into(),
+                                    name: "microsoft.copilot_8wekyb3d8bbwe".into(),
+                                    display_name: "Microsoft Copilot".into(),
+                                    package_full_name: "Microsoft.Copilot_1_x64__8wekyb3d8bbwe"
+                                        .into(),
+                                    exempted: false,
+                                },
+                            ],
+                            unknown_exempt_sids: vec!["S-1-15-2-999-9".into()],
+                            elevated: false,
+                        })));
+                    }
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+        crate::window(s)
+    }
+
+    // macOS must NOT show the Windows-only UWP loopback card.
+    let mut mac = fixture_on(
+        Root::of::<UwpFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        760.,
+    );
+    mac.wait_for("代理模式")?;
+    assert!(!mac.shows("UWP 应用回环豁免"));
+    drop(mac);
+
+    // Windows shows the UWP loopback section on Proxy settings and manages exemptions.
+    let mut win = fixture_on(
+        Root::of::<UwpFixture>(),
+        nsh_core::platform::Os::Windows,
+        1120.,
+        760.,
+    );
+    win.wait_for("UWP 应用回环豁免")?;
+    win.press("label:管理 UWP 回环豁免")?;
+    win.wait_for("role:dialog[UWP 应用回环豁免]")?;
+    win.wait_for("Microsoft Store")?;
+    win.wait_for("Microsoft Copilot")?;
+    win.wait_for("共 2 个 UWP 应用 · 已勾选 1 个")?;
+
+    // Search filters to Copilot and toggling marks 1 unsaved change.
+    win.type_text("label:搜索 UWP 应用", "copilot")?;
+    win.wait_for("Microsoft Copilot")?;
+    assert!(!win.shows("microsoft.windowsstore_8wekyb3d8bbwe"));
+    win.press("role:switch[UWP 回环豁免 Microsoft Copilot]")?;
+    win.wait_for("· 1 项待保存")?;
+    win.press("label:保存更改")?;
+    win.settle();
+
+    let recorded = std::mem::take(&mut *ACTIONS.lock().unwrap());
+    assert!(recorded.contains(&UwpAction::Load), "{recorded:?}");
+    assert!(
+        recorded.iter().any(|act| matches!(
+            act,
+            UwpAction::Apply { selected, unknown }
+                if selected.len() == 2
+                    && selected.contains(&"S-1-15-2-100-1".to_owned())
+                    && selected.contains(&"S-1-15-2-200-2".to_owned())
+                    && unknown == &vec!["S-1-15-2-999-9".to_owned()]
+        )),
+        "expected Apply preserving unknown SIDs, got {recorded:?}"
+    );
+
+    // Close modal and trigger one-click ExemptAll via confirmation dialog.
+    win.press("label:返回")?;
+    win.wait_for_gone("role:dialog[UWP 应用回环豁免]", Duration::from_secs(1))?;
+    win.press("label:一键全部豁免")?;
+    win.wait_for("role:alertdialog[为全部 UWP 应用开启回环豁免]")?;
+    win.press("label:继续")?;
+    win.settle();
+    let recorded = std::mem::take(&mut *ACTIONS.lock().unwrap());
+    assert!(recorded.contains(&UwpAction::ExemptAll), "{recorded:?}");
+
+    // Verify nsh.json allows both https and http schemes for openUrl.
+    let manifest: serde_json::Value = serde_json::from_str(include_str!("../../nsh.json")).unwrap();
+    let schemes = manifest["capabilities"]["openUrl"]["schemes"]
+        .as_array()
+        .unwrap();
+    assert!(schemes.iter().any(|v| v == "https"));
+    assert!(schemes.iter().any(|v| v == "http"));
+    Ok(())
+}

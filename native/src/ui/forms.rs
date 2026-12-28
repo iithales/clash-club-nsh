@@ -62,6 +62,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
         Panel::WebDav => ("WebDAV 设置".into(), 620., 540.),
         Panel::McpConnection => ("MCP 连接设置".into(), 500., 346.),
         Panel::AppUpdate => ("软件更新".into(), 600., 520.),
+        Panel::UwpLoopback => ("UWP 应用回环豁免".into(), 720., 640.),
         Panel::UserAgent(id) => (
             if id.is_some() {
                 "编辑 User-Agent"
@@ -526,6 +527,7 @@ fn panel(s: State, panel: Panel, preferred_height: Signal<f32>) -> View {
         Panel::CustomServiceEditor(id) => custom_services::editor_panel(s, id),
         Panel::FilterGroupEditor(id) => filter_groups::editor_panel(s, id),
         Panel::AppUpdate => settings::update_modal(s),
+        Panel::UwpLoopback => uwp::panel(s),
         Panel::Provider(p) => activity::provider(s, p),
         Panel::RuleTools => activity::rule_tools(s),
         Panel::WebDav => webdav(s),

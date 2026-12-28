@@ -8,7 +8,7 @@
   "appearance": "system",
   "capabilities": {
     "application": true,
-    "openUrl": { "schemes": ["https"] },
+    "openUrl": { "schemes": ["https", "http"] },
     "windows": { "kinds": ["normal"], "max": 1 },
     "clipboard": true,
     "picker": true

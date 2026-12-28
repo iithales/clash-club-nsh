@@ -8,6 +8,10 @@ use nsh_platform_macos as platform;
 use nsh_platform_windows as platform;
 
 fn main() -> impl std::process::Termination {
+    #[cfg(target_os = "windows")]
+    if let Some(code) = clash_club_native::maybe_run_windows_helper() {
+        return code;
+    }
     #[cfg(target_os = "macos")]
     clash_club_native::observe_login();
     let meta: serde_json::Value =
