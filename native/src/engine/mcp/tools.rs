@@ -177,6 +177,45 @@ impl Service {
                 let core = self.process.as_ref().ok_or(Error::Core)?;
                 Ok(json!({"version":core.version,"meta":true}))
             }
+            "list_purity_scores" => {
+                use crate::engine::probe::Network;
+                let min_score = a["minScore"].as_u64().map(|n| n as u8);
+                let items = self
+                    .purity_store
+                    .snapshot(min_score)
+                    .into_iter()
+                    .map(|entry| {
+                        let exit = &entry.measurement.exit;
+                        let network = exit.network.map(|n| match n {
+                            Network::Business => "business",
+                            Network::Hosting => "hosting",
+                            Network::Residential => "residential",
+                            Network::Mobile => "mobile",
+                        });
+                        json!({
+                            "name": entry.name,
+                            "score": entry.measurement.score(),
+                            "riskScore": exit.risk.map(|r| r.value()),
+                            "level": entry.measurement.risk_level().map(|l| l.label()),
+                            "estimated": entry.measurement.estimated(),
+                            "source": entry.measurement.source(),
+                            "ip": exit.ip.map(|ip| ip.to_string()),
+                            "secondaryIpv6": exit.secondary_ipv6.map(|ip| ip.to_string()),
+                            "country": exit.country,
+                            "region": exit.region,
+                            "city": exit.city,
+                            "network": network,
+                            "operator": exit.operator,
+                            "vpn": exit.vpn,
+                            "proxy": exit.proxy,
+                            "tor": exit.tor,
+                            "abuse": exit.abuse,
+                            "listed": exit.listed,
+                            "ageSeconds": entry.age_seconds,
+                        })
+                    });
+                Ok(page(a, items))
+            }
             "list_proxy_groups"
             | "list_group_members"
             | "test_proxy_delay"

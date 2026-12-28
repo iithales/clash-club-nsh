@@ -87,6 +87,13 @@ impl Measurement {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub name: String,
+    pub measurement: Measurement,
+    pub age_seconds: u64,
+}
+
 #[derive(Clone)]
 struct Cached {
     at: Instant,
@@ -118,6 +125,37 @@ impl Store {
                 result,
             },
         );
+    }
+
+    pub fn snapshot(&self, min_score: Option<u8>) -> Vec<Snapshot> {
+        let mut items: Vec<Snapshot> = self
+            .entries
+            .iter()
+            .filter_map(|(name, entry)| {
+                let elapsed = entry.at.elapsed();
+                if elapsed >= TTL {
+                    return None;
+                }
+                let measurement = entry.result.as_ref().ok()?;
+                if let Some(min) = min_score
+                    && measurement.score().is_none_or(|score| score < min)
+                {
+                    return None;
+                }
+                Some(Snapshot {
+                    name: name.clone(),
+                    measurement: (**measurement).clone(),
+                    age_seconds: elapsed.as_secs(),
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.measurement
+                .score()
+                .cmp(&a.measurement.score())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        items
     }
 
     pub fn prune_expired(&mut self) -> Vec<String> {
@@ -358,6 +396,51 @@ mod tests {
         );
         assert!(!store.has_fresh_score("Old"));
         assert_eq!(store.prune_expired(), vec!["Old".to_owned()]);
+    }
+
+    #[test]
+    fn store_snapshot_sorts_filters_and_skips_expired() {
+        let mut store = Store::default();
+        store.insert(
+            "Node Low".into(),
+            Ok(Box::new(Measurement::from_report(sample(
+                "203.0.113.1",
+                50,
+            )))),
+        );
+        store.insert(
+            "Node High".into(),
+            Ok(Box::new(Measurement::from_report(sample(
+                "203.0.113.2",
+                10,
+            )))),
+        );
+        store.insert("Node Err".into(), Err("timeout".into()));
+        store.entries.insert(
+            "Node Stale".into(),
+            Cached {
+                at: Instant::now() - TTL,
+                result: Ok(Box::new(Measurement::from_report(sample("203.0.113.3", 5)))),
+            },
+        );
+        let all: Vec<_> = store
+            .snapshot(None)
+            .into_iter()
+            .map(|s| (s.name, s.measurement.score()))
+            .collect();
+        assert_eq!(
+            all,
+            vec![
+                ("Node High".to_owned(), Some(90)),
+                ("Node Low".to_owned(), Some(50)),
+            ]
+        );
+        let clean: Vec<_> = store
+            .snapshot(Some(CLEAN_MIN_SCORE))
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(clean, vec!["Node High".to_owned()]);
     }
 
     #[tokio::test]

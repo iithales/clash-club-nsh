@@ -65,6 +65,7 @@ pub fn tools() -> &'static [Tool] {
         add("get_core_version","Read the running Concord version.",false,false,json!({}),&[]);
         add("list_proxy_groups","List proxy groups and current selections.",false,true,json!({}),&[]);
         add("list_group_members","List members and last delays of a proxy group.",false,true,json!({"group":name}),&["group"]);
+        add("list_purity_scores","List cached node IP purity scores from recent checks.",false,true,json!({"minScore":int(0,100)}),&[]);
         add("list_rules","List runtime rules and the current revision.",false,true,json!({}),&[]);
         add("list_providers","List provider metadata without URLs.",false,true,json!({"kind":provider}),&["kind"]);
         add("test_proxy_delay","Test one existing group member with the saved test URL.",false,false,json!({"group":name,"proxy":name}),&["group","proxy"]);
@@ -201,9 +202,17 @@ mod tests {
             assert!(seen.insert(tool.name));
             assert!(!tool.accepts(&json!({"confirm":true})));
         }
-        assert_eq!(seen.len(), 26);
+        assert_eq!(seen.len(), 27);
         let tool = tools().iter().find(|t| t.name == "list_profiles").unwrap();
         assert!(tool.accepts(&json!({"offset":10,"limit":200})));
         assert!(!tool.accepts(&json!({"limit":201})));
+        let purity = tools()
+            .iter()
+            .find(|t| t.name == "list_purity_scores")
+            .unwrap();
+        assert!(!purity.write);
+        assert!(purity.accepts(&json!({})));
+        assert!(purity.accepts(&json!({"minScore":76,"offset":0,"limit":50})));
+        assert!(!purity.accepts(&json!({"minScore":101})));
     }
 }

@@ -185,7 +185,7 @@ pub(super) struct Service {
     report: (Range, Dimension),
     delay: Option<JoinHandle<()>>,
     purity: Option<JoinHandle<()>>,
-    purity_store: purity::Store,
+    pub(super) purity_store: purity::Store,
     purity_tx: mpsc::Sender<purity::Progress>,
     purity_rx: mpsc::Receiver<purity::Progress>,
     preview_job: Option<JoinHandle<()>>,

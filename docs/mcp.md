@@ -20,24 +20,25 @@
 
 工具通过标准 `tools/list` 自描述。参数是具名字段，额外字段会被拒绝。
 
-| 工具                                      | 用途                                       |
-| ----------------------------------------- | ------------------------------------------ |
-| `get_state`                               | 应用/内核状态、当前配置摘要及写权限        |
-| `list_profiles`                           | 配置元数据及编辑所需的 `revision`          |
-| `get_core_version`                        | 正在运行的 Concord 版本                    |
-| `list_proxy_groups`、`list_group_members` | 策略组、成员和当前选择                     |
-| `list_rules`、`list_providers`            | 运行时规则及集合摘要                       |
-| `test_proxy_delay`                        | 已有组成员测速，仅使用应用保存的测试地址   |
-| `select_profile`、`update_profile`        | 切换已有配置、刷新已有远程订阅             |
-| `select_proxy`、`reset_proxy_selection`   | 选择组内成员、取消固定选择                 |
-| `set_proxy_mode`、`set_rule_enabled`      | 设置有限枚举的代理模式、启停已有运行时规则 |
-| `update_provider`、`close_connections`    | 更新已有集合、关闭全部或指定组连接         |
-| `reload_config`、`restart_core`           | 重载保存的配置、重启内核                   |
-| `edit_profile`                            | 编辑配置名称及有限的订阅更新选项           |
-| `import_wireguard_override`               | 从 WireGuard 或 Loon 配置创建本地覆写      |
-| `get_local_node`、`edit_local_node`       | 读取节点摘要，编辑已有本地节点             |
-| `get_local_group`、`edit_local_group`     | 读取并编辑已有本地策略组                   |
-| `list_local_rules`、`edit_local_rule`     | 读取本地规则，增删改单条结构化规则         |
+| 工具                                      | 用途                                         |
+| ----------------------------------------- | -------------------------------------------- |
+| `get_state`                               | 应用/内核状态、当前配置摘要及写权限          |
+| `list_profiles`                           | 配置元数据及编辑所需的 `revision`            |
+| `get_core_version`                        | 正在运行的 Concord 版本                      |
+| `list_proxy_groups`、`list_group_members` | 策略组、成员和当前选择                       |
+| `list_purity_scores`                      | 读取最近缓存的节点出口 IP 纯净度评分与元数据 |
+| `list_rules`、`list_providers`            | 运行时规则及集合摘要                         |
+| `test_proxy_delay`                        | 已有组成员测速，仅使用应用保存的测试地址     |
+| `select_profile`、`update_profile`        | 切换已有配置、刷新已有远程订阅               |
+| `select_proxy`、`reset_proxy_selection`   | 选择组内成员、取消固定选择                   |
+| `set_proxy_mode`、`set_rule_enabled`      | 设置有限枚举的代理模式、启停已有运行时规则   |
+| `update_provider`、`close_connections`    | 更新已有集合、关闭全部或指定组连接           |
+| `reload_config`、`restart_core`           | 重载保存的配置、重启内核                     |
+| `edit_profile`                            | 编辑配置名称及有限的订阅更新选项             |
+| `import_wireguard_override`               | 从 WireGuard 或 Loon 配置创建本地覆写        |
+| `get_local_node`、`edit_local_node`       | 读取节点摘要，编辑已有本地节点               |
+| `get_local_group`、`edit_local_group`     | 读取并编辑已有本地策略组                     |
+| `list_local_rules`、`edit_local_rule`     | 读取本地规则，增删改单条结构化规则           |
 
 列表工具使用 `offset` 和 `limit`，默认每页 50 条，最多 200 条。返回 `items`、`total` 和 `nextOffset`；本地规则列表还包含编辑版本和可用出站。
 

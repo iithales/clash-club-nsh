@@ -225,7 +225,17 @@ async fn local_mcp_approvals_and_conflicts() -> Result<()> {
             .as_array()
             .unwrap()
             .len(),
-        26
+        27
+    );
+    let purity = http.call("list_purity_scores", json!({})).await?;
+    assert_eq!(
+        purity["result"],
+        json!({"items":[],"total":0,"nextOffset":null})
+    );
+    assert_eq!(
+        http.call("list_purity_scores", json!({"minScore": 101}))
+            .await?["error"]["code"],
+        "INVALID_ARGUMENT"
     );
     let state = http.call("get_state", json!({})).await?;
     assert_eq!(state["result"]["coreRunning"], false);
