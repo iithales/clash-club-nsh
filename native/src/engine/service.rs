@@ -1864,7 +1864,14 @@ impl Service {
         profile_name: String,
         auth_data: &str,
     ) -> Result<()> {
-        let (new_url, yaml) = super::plugins::mesl::open_and_fetch(auth_data).await?;
+        let priority = profile_id
+            .as_deref()
+            .and_then(|pid| self.catalog.item(Kind::Profile, pid).ok())
+            .map(crate::config::subscription_merge::protocol_priority)
+            .unwrap_or_default();
+        let client_meta = self.plugins.mesl_anytls_client().to_owned();
+        let (new_url, yaml) =
+            super::plugins::mesl::open_and_fetch(auth_data, &priority, &client_meta).await?;
         let is_new = profile_id.is_none();
         let id = self
             .apply_mesl_profile(profile_id.as_deref(), &profile_name, new_url, yaml)
@@ -2077,6 +2084,17 @@ impl Service {
                 self.plugins.toggle_mesl(enabled);
                 self.plugins.save(&self.ws)?;
                 self.emit_plugins().await;
+            }
+            SetMeslAnytlsClient(value) => {
+                self.plugins.set_mesl_anytls_client(value)?;
+                self.plugins.save(&self.ws)?;
+                self.emit_plugins().await;
+                let note = if self.plugins.mesl_anytls_client().is_empty() {
+                    "已清空 MESL AnyTLS 客户端标识（下次更新生效）"
+                } else {
+                    "已保存 MESL AnyTLS 客户端标识（下次更新生效）"
+                };
+                self.emit(Event::Notice(note.into())).await;
             }
             LogoutMesl => {
                 let path = super::plugins::PluginStore::mesl_session_path(&self.ws);
@@ -3032,7 +3050,15 @@ impl Service {
                     let path = super::plugins::PluginStore::mesl_session_path(&self.ws);
                     let mut session = super::plugins::mesl::load_session(&path);
                     if let Some(auth_data) = session.auth_data.clone().filter(|s| !s.is_empty()) {
-                        let res = match super::plugins::mesl::open_and_fetch(&auth_data).await {
+                        let priority = crate::config::subscription_merge::protocol_priority(&item);
+                        let client_meta = self.plugins.mesl_anytls_client().to_owned();
+                        let res = match super::plugins::mesl::open_and_fetch(
+                            &auth_data,
+                            &priority,
+                            &client_meta,
+                        )
+                        .await
+                        {
                             Ok((new_url, yaml)) => {
                                 super::plugins::mesl::ensure_logo(
                                     &super::plugins::PluginStore::profile_icon_path(&self.ws, &id),

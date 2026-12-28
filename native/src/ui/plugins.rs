@@ -283,6 +283,16 @@ fn provider_card(s: State, provider: ProviderPlugin) -> View {
 }
 
 fn mesl_provider_card(s: State) -> View {
+    let initial_client = s.plugins.get_untracked().mesl_anytls_client.clone();
+    let client_input = signal(initial_client.clone());
+    let synced_client = signal(initial_client);
+    effect(move || {
+        let saved = s.plugins.get().mesl_anytls_client.clone();
+        if synced_client.get_untracked() != saved {
+            synced_client.set(saved.clone());
+            client_input.set(saved);
+        }
+    });
     dynamic_view(move || {
         let snap = s.plugins.get();
         let enabled = snap.mesl_enabled;
@@ -335,7 +345,8 @@ fn mesl_provider_card(s: State) -> View {
             )
             .disabled(move || s.busy.get()),
         );
-        card().p(px(16.)).child(
+        let ua = crate::engine::plugins::mesl::USER_AGENT;
+        let mut box_card = card().p(px(16.)).gap(px(12.)).child(
             row()
                 .gap(px(12.))
                 .items_center()
@@ -353,19 +364,71 @@ fn mesl_provider_card(s: State) -> View {
                                 .child(badge_view(status_label, status_tone)),
                         )
                         .child(secondary(
-                            "自动匹配 em.mesl.cloud / client.meslapp.com 订阅，支持账号密码与二次验证，优先获取现有订阅，失效时自动重新开启并更新。",
+                            "自动匹配 em.mesl.cloud / client.meslapp.com 订阅，默认拉取 flag=tags,anytls，并随订阅页「协议优先级」切换 AnyTLS / Trojan / SS。",
                         ))
                         .child(
                             secondary(if enabled {
-                                "匹配域名：*.mesl.cloud · *.meslapp.com · 已在订阅列表显示「登录更新」"
+                                format!("当前平台 UA：{ua} · 已在订阅列表显示「登录更新」")
                             } else {
-                                "匹配域名：*.mesl.cloud · *.meslapp.com · 已停用"
+                                format!("当前平台 UA：{ua} · 已停用")
                             })
                             .text_size(px(12.)),
                         ),
                 )
                 .child(right),
-        )
+        );
+        if enabled {
+            box_card = box_card
+                .child(view().h(px(1.)).bg(border()))
+                .child(
+                    view()
+                        .gap(px(6.))
+                        .child(
+                            secondary("AnyTLS 握手客户端标识（client-metadata）")
+                                .text_size(px(12.)),
+                        )
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    input_box(
+                                        "MESL AnyTLS 客户端标识",
+                                        "默认 mihomo/v1.19.13，留空则不注入",
+                                        client_input,
+                                        false,
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(
+                                    button("恢复默认", move || {
+                                        let def = crate::engine::plugins::mesl::DEFAULT_ANYTLS_CLIENT_METADATA
+                                            .to_owned();
+                                        client_input.set(def.clone());
+                                        s.send(Action::Plugin(PluginAction::SetMeslAnytlsClient(
+                                            def,
+                                        )));
+                                    })
+                                    .disabled(move || s.busy.get()),
+                                )
+                                .child(
+                                    primary_button("保存", move || {
+                                        s.send(Action::Plugin(PluginAction::SetMeslAnytlsClient(
+                                            client_input.get_untracked(),
+                                        )));
+                                    })
+                                    .disabled(move || s.busy.get()),
+                                ),
+                        )
+                        .child(
+                            secondary(
+                                "仅对 MESL 插件拉取的 AnyTLS 节点生效，不影响其他机场订阅；清空保存即可停用注入。",
+                            )
+                            .text_size(px(11.5)),
+                        ),
+                );
+        }
+        box_card
     })
 }
 

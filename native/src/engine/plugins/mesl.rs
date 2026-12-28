@@ -1,8 +1,16 @@
 //! Built-in MESL airport plugin: authenticates with MESL's account API
 //! (email/password + 2FA / email device verification), calls `openSubscribe`
-//! and `getSubscribe`, appends `flag=tags`, downloads and validates the YAML
-//! profile, and returns the refreshed URL + content.
-use crate::storage::atomic_write;
+//! and `getSubscribe`, applies protocol-aware `flag` (default `tags,anytls`),
+//! optionally stamps `client-metadata` on MESL AnyTLS nodes, validates the
+//! YAML profile, and returns the refreshed URL + content.
+use crate::{
+    config::{
+        self, array, string,
+        subscription_merge::{self, MergeSource},
+        yaml,
+    },
+    storage::atomic_write,
+};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Url};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -15,8 +23,16 @@ pub const MATCH_HOST: &str = "em.mesl.cloud";
 pub const LOGO_URL: &str = "https://panel.meslcloud.com/site/logo.png";
 
 const API_BASE: &str = "https://client.meslapp.com/api/v1/";
-const VERSION: &str = "2.0.4";
-pub const USER_AGENT: &str = "MeslClientForLinux/v2.0.4";
+const VERSION: &str = "2.0.7";
+pub const USER_AGENT: &str = if cfg!(target_os = "macos") {
+    "MeslClientFormacOS/v2.0.7"
+} else if cfg!(target_os = "windows") {
+    "MeslClientForWindows/v2.0.7"
+} else {
+    "MeslClientForLinux/v2.0.7"
+};
+pub const DEFAULT_FLAG: &str = "tags,anytls";
+pub const DEFAULT_ANYTLS_CLIENT_METADATA: &str = "mihomo/v1.19.13";
 const MAX_YAML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOGO_BYTES: usize = 256 * 1024;
 
@@ -295,7 +311,33 @@ pub async fn login_verify(
     parse_login_outcome(&result)
 }
 
-pub fn ensure_flag_tags(raw: &str) -> Result<String> {
+pub fn flag_for_priority(protocol_priority: &[String]) -> &'static str {
+    for proto in protocol_priority {
+        match proto.as_str() {
+            "anytls" => return "tags,anytls",
+            "trojan" => return "tags",
+            "ss" => return "tags,ss",
+            _ => {}
+        }
+    }
+    DEFAULT_FLAG
+}
+
+fn secondary_flag_for_priority(protocol_priority: &[String]) -> Option<&'static str> {
+    if flag_for_priority(protocol_priority) != "tags,ss" {
+        return None;
+    }
+    for proto in protocol_priority {
+        match proto.as_str() {
+            "anytls" => return Some("tags,anytls"),
+            "trojan" => return Some("tags"),
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn apply_flag(raw: &str, flag: &str) -> Result<String> {
     let mut url = Url::parse(raw.trim()).context("MESL 返回的订阅地址无效")?;
     let host = url.host_str().context("订阅地址缺少主机名")?;
     let lower = host.to_ascii_lowercase();
@@ -312,11 +354,48 @@ pub fn ensure_flag_tags(raw: &str) -> Result<String> {
                 .unwrap_or(true),
         "订阅地址必须是公网且无内嵌凭据的 HTTPS 地址"
     );
-    let has_flag = url.query_pairs().any(|(k, v)| k == "flag" && v == "tags");
-    if !has_flag {
-        url.query_pairs_mut().append_pair("flag", "tags");
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| k != "flag")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
     }
+    let query = match url.query() {
+        Some(existing) if !existing.is_empty() => format!("{existing}&flag={flag}"),
+        _ => format!("flag={flag}"),
+    };
+    url.set_query(Some(&query));
     Ok(url.into())
+}
+
+pub fn inject_anytls_client_metadata(yaml_text: &str, client_metadata: &str) -> Result<String> {
+    let meta = client_metadata.trim();
+    if meta.is_empty() {
+        return Ok(yaml_text.to_owned());
+    }
+    let mut doc = config::parse(yaml_text)?;
+    let mut changed = false;
+    if let Some(proxies) = doc.get_mut("proxies").and_then(Value::as_array_mut) {
+        for proxy in proxies {
+            if string(proxy, "type").eq_ignore_ascii_case("anytls")
+                && string(proxy, "client-metadata").trim().is_empty()
+            {
+                proxy["client-metadata"] = json!(meta);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        yaml(&doc)
+    } else {
+        Ok(yaml_text.to_owned())
+    }
 }
 
 fn validate_yaml(content: &[u8]) -> Result<String> {
@@ -334,7 +413,33 @@ fn validate_yaml(content: &[u8]) -> Result<String> {
     Ok(text.to_owned())
 }
 
-async fn fetch_subscribe_once(client: &Client, auth_data: &str) -> Result<(String, String)> {
+async fn download_flag_yaml(raw_url: &str, flag: &str) -> Result<(String, String)> {
+    let final_url = apply_flag(raw_url, flag)?;
+    let dl_client = http_client(30)?;
+    let resp = dl_client
+        .get(&final_url)
+        .header("Accept", "text/yaml, application/yaml, */*")
+        .send()
+        .await
+        .context("下载 MESL 订阅配置失败")?;
+    ensure!(
+        resp.status().is_success(),
+        "下载 MESL 订阅失败，HTTP {}",
+        resp.status().as_u16()
+    );
+    let bytes = read_limited(resp, MAX_YAML_BYTES)
+        .await
+        .context("读取 MESL 订阅内容失败")?;
+    let yaml_text = validate_yaml(&bytes)?;
+    Ok((final_url, yaml_text))
+}
+
+async fn fetch_subscribe_once(
+    client: &Client,
+    auth_data: &str,
+    protocol_priority: &[String],
+    client_metadata: &str,
+) -> Result<(String, String)> {
     let sub_resp = api_request(
         client,
         reqwest::Method::GET,
@@ -351,34 +456,53 @@ async fn fetch_subscribe_once(client: &Client, auth_data: &str) -> Result<(Strin
         .filter(|s| !s.is_empty())
         .context("MESL 响应缺少 data.subscribe_url")?;
 
-    let final_url = ensure_flag_tags(raw_url)?;
+    let primary_flag = flag_for_priority(protocol_priority);
+    let (final_url, mut yaml_text) = download_flag_yaml(raw_url, primary_flag).await?;
 
-    let dl_client = http_client(30)?;
-    let resp = dl_client
-        .get(&final_url)
-        .header("Accept", "text/yaml, application/yaml, */*")
-        .send()
-        .await
-        .context("下载 MESL 订阅配置失败")?;
-    ensure!(
-        resp.status().is_success(),
-        "下载 MESL 订阅失败，HTTP {}",
-        resp.status().as_u16()
-    );
-    let bytes = read_limited(resp, MAX_YAML_BYTES)
-        .await
-        .context("读取 MESL 订阅内容失败")?;
-    let yaml = validate_yaml(&bytes)?;
-    Ok((final_url, yaml))
+    // When `ss` is preferred first and a fallback protocol (`anytls`/`trojan`) is also listed,
+    // backfill the handful of nodes that MESL omits from `flag=tags,ss`.
+    if let Some(sec_flag) = secondary_flag_for_priority(protocol_priority)
+        && let Ok((_, sec_yaml)) = download_flag_yaml(raw_url, sec_flag).await
+        && let (Ok(primary_cfg), Ok(sec_cfg)) =
+            (config::parse(&yaml_text), config::parse(&sec_yaml))
+        && let Ok(outcome) = subscription_merge::merge_profiles(
+            vec![
+                MergeSource {
+                    label: primary_flag.into(),
+                    has_structure: !array(&primary_cfg, "proxy-groups").is_empty(),
+                    config: primary_cfg,
+                },
+                MergeSource {
+                    label: sec_flag.into(),
+                    has_structure: !array(&sec_cfg, "proxy-groups").is_empty(),
+                    config: sec_cfg,
+                },
+            ],
+            protocol_priority,
+            &[],
+        )
+        && let Ok(merged) = yaml(&outcome.config)
+    {
+        yaml_text = merged;
+    }
+
+    yaml_text = inject_anytls_client_metadata(&yaml_text, client_metadata)?;
+    Ok((final_url, yaml_text))
 }
 
 /// First tries `getSubscribe` + download directly; if fetching or downloading
 /// fails (e.g. temporary link closed/expired), calls `openSubscribe` and
 /// retries `getSubscribe` + download. Never forwards panel `Authorization` to
 /// the subscription host.
-pub async fn open_and_fetch(auth_data: &str) -> Result<(String, String)> {
+pub async fn open_and_fetch(
+    auth_data: &str,
+    protocol_priority: &[String],
+    client_metadata: &str,
+) -> Result<(String, String)> {
     let client = http_client(15)?;
-    if let Ok(result) = fetch_subscribe_once(&client, auth_data).await {
+    if let Ok(result) =
+        fetch_subscribe_once(&client, auth_data, protocol_priority, client_metadata).await
+    {
         return Ok(result);
     }
 
@@ -392,7 +516,7 @@ pub async fn open_and_fetch(auth_data: &str) -> Result<(String, String)> {
     .await
     .context("开启 MESL 临时订阅失败")?;
 
-    fetch_subscribe_once(&client, auth_data).await
+    fetch_subscribe_once(&client, auth_data, protocol_priority, client_metadata).await
 }
 
 /// Best-effort download of MESL's panel logo for subscription card display.
@@ -441,22 +565,46 @@ mod tests {
     }
 
     #[test]
-    fn ensures_flag_tags_and_validates_yaml() -> Result<()> {
+    fn applies_protocol_flag_and_injects_scoped_anytls_client_metadata() -> Result<()> {
+        assert_eq!(flag_for_priority(&[]), "tags,anytls");
+        assert_eq!(flag_for_priority(&["anytls".into()]), "tags,anytls");
         assert_eq!(
-            ensure_flag_tags("https://em.mesl.cloud/s/abc")?,
-            "https://em.mesl.cloud/s/abc?flag=tags"
+            flag_for_priority(&["trojan".into(), "anytls".into()]),
+            "tags"
         );
         assert_eq!(
-            ensure_flag_tags("https://em.mesl.cloud/s/abc?token=1")?,
-            "https://em.mesl.cloud/s/abc?token=1&flag=tags"
+            flag_for_priority(&["ss".into(), "anytls".into()]),
+            "tags,ss"
         );
         assert_eq!(
-            ensure_flag_tags("https://em.mesl.cloud/s/abc?token=1&flag=tags")?,
-            "https://em.mesl.cloud/s/abc?token=1&flag=tags"
+            secondary_flag_for_priority(&["ss".into(), "anytls".into()]),
+            Some("tags,anytls")
         );
-        assert!(ensure_flag_tags("http://em.mesl.cloud/s/abc").is_err());
+        assert_eq!(secondary_flag_for_priority(&["anytls".into()]), None);
+
+        assert_eq!(
+            apply_flag("https://em.mesl.cloud/s/abc", DEFAULT_FLAG)?,
+            "https://em.mesl.cloud/s/abc?flag=tags,anytls"
+        );
+        assert_eq!(
+            apply_flag(
+                "https://em.mesl.cloud/s/abc?token=1&flag=tags",
+                "tags,anytls"
+            )?,
+            "https://em.mesl.cloud/s/abc?token=1&flag=tags,anytls"
+        );
+        assert!(apply_flag("http://em.mesl.cloud/s/abc", DEFAULT_FLAG).is_err());
         assert!(validate_yaml(b"\xef\xbb\xbfproxies:\n  - name: HK\n").is_ok());
         assert!(validate_yaml(b"port: 7890\n").is_err());
+
+        let raw = "proxies:\n  - {name: HK, type: anytls, server: hk.example, port: 443, password: p}\n  - {name: JP, type: trojan, server: jp.example, port: 443, password: p}\nrules: ['MATCH,DIRECT']\n";
+        let stamped = inject_anytls_client_metadata(raw, DEFAULT_ANYTLS_CLIENT_METADATA)?;
+        let parsed = config::parse(&stamped)?;
+        assert_eq!(parsed["proxies"][0]["client-metadata"], "mihomo/v1.19.13");
+        assert!(parsed["proxies"][1].get("client-metadata").is_none());
+
+        // Empty client-metadata leaves YAML untouched.
+        assert_eq!(inject_anytls_client_metadata(raw, "")?, raw);
         Ok(())
     }
 }

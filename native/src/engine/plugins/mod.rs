@@ -166,6 +166,7 @@ pub struct PluginSnapshot {
     pub mesl_enabled: bool,
     pub mesl_logged_in: bool,
     pub mesl_email: String,
+    pub mesl_anytls_client: String,
     pub profile_icons: BTreeMap<String, PathBuf>,
 }
 
@@ -193,6 +194,7 @@ pub enum PluginAction {
     RefreshProvider(String),
     RemoveProvider(String),
     ToggleMesl(bool),
+    SetMeslAnytlsClient(String),
     LogoutMesl,
     MeslLogin {
         profile_id: Option<String>,
@@ -220,6 +222,8 @@ struct Persisted {
     custom_node_plugins: Vec<NodePlugin>,
     #[serde(default)]
     providers: Vec<ProviderPlugin>,
+    #[serde(default)]
+    mesl_anytls_client: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -227,6 +231,7 @@ pub struct PluginStore {
     disabled_builtins: HashSet<String>,
     custom_node_plugins: Vec<NodePlugin>,
     providers: Vec<ProviderPlugin>,
+    mesl_anytls_client: Option<String>,
 }
 
 impl PluginStore {
@@ -242,6 +247,7 @@ impl PluginStore {
             disabled_builtins: data.disabled_builtins.into_iter().collect(),
             custom_node_plugins: data.custom_node_plugins,
             providers: data.providers,
+            mesl_anytls_client: data.mesl_anytls_client,
         }
     }
 
@@ -252,9 +258,26 @@ impl PluginStore {
             disabled_builtins: disabled,
             custom_node_plugins: self.custom_node_plugins.clone(),
             providers: self.providers.clone(),
+            mesl_anytls_client: self.mesl_anytls_client.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&data)?;
         atomic_write(&ws.root.join(STORE_FILE), &bytes).context("无法保存插件配置")
+    }
+
+    pub fn mesl_anytls_client(&self) -> &str {
+        self.mesl_anytls_client
+            .as_deref()
+            .unwrap_or(mesl::DEFAULT_ANYTLS_CLIENT_METADATA)
+    }
+
+    pub fn set_mesl_anytls_client(&mut self, value: String) -> Result<()> {
+        let trimmed = value.trim();
+        ensure!(
+            trimmed.len() <= 128 && !trimmed.chars().any(char::is_control),
+            "请输入有效的 AnyTLS 客户端标识（单行且不超过 128 个字符）"
+        );
+        self.mesl_anytls_client = Some(trimmed.to_owned());
+        Ok(())
     }
 
     pub fn mesl_enabled(&self) -> bool {
@@ -317,6 +340,7 @@ impl PluginStore {
                 .as_deref()
                 .is_some_and(|s| !s.is_empty()),
             mesl_email: mesl_session.email,
+            mesl_anytls_client: self.mesl_anytls_client().to_owned(),
             profile_icons: Self::scan_profile_icons(ws),
         }
     }
@@ -442,4 +466,34 @@ impl PluginStore {
 
 pub fn builtin_labels() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([(node::BUILTIN_FULL, "节点状态检测")])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesl_anytls_client_defaults_and_persists_empty_disable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = Workspace::open(dir.path().into())?;
+
+        let mut store = PluginStore::load(&ws);
+        assert_eq!(store.mesl_anytls_client(), "mihomo/v1.19.13");
+        assert_eq!(store.snapshot(&ws).mesl_anytls_client, "mihomo/v1.19.13");
+
+        store.set_mesl_anytls_client("  ".into())?;
+        store.save(&ws)?;
+        let reloaded = PluginStore::load(&ws);
+        assert_eq!(reloaded.mesl_anytls_client(), "");
+
+        let mut store = reloaded;
+        store.set_mesl_anytls_client("mihomo/v1.19.20".into())?;
+        store.save(&ws)?;
+        assert_eq!(
+            PluginStore::load(&ws).mesl_anytls_client(),
+            "mihomo/v1.19.20"
+        );
+        assert!(store.set_mesl_anytls_client("bad\nline".into()).is_err());
+        Ok(())
+    }
 }
