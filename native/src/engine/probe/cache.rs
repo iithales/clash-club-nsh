@@ -222,7 +222,7 @@ fn fresh(checked_at: i64, max_age_ms: Option<i64>, now_ms: i64) -> bool {
     }
 }
 
-fn support_passes(id: &ServiceId, support: Support, accept_reachable: bool) -> bool {
+pub(crate) fn support_passes(id: &ServiceId, support: Support, accept_reachable: bool) -> bool {
     match support {
         Support::Available => true,
         Support::Reachable => {

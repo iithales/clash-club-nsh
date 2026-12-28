@@ -1660,13 +1660,29 @@ fn purity_checks_cache_filter_and_keep_unmeasured_cards_clean() -> Result<(), St
 
 #[test]
 fn proxy_grid_uses_available_width() -> Result<(), String> {
+    #[component]
+    fn GridFixture() -> impl IntoElement {
+        let s = running_state();
+        s.status.update(|v| {
+            let app = &mut Arc::make_mut(&mut v.as_mut().unwrap().config).app;
+            app["proxyDisplayOrder"] = json!("default");
+            app["hideUnavailableProxies"] = json!(false);
+        });
+        crate::window(s)
+    }
+
     for (w, h, cols) in [
         (892., 600., 2),
         (1120., 740., 3),
         (1360., 820., 4),
         (1600., 950., 5),
     ] {
-        let mut app = fixture(w, h);
+        let mut app = fixture_on(
+            Root::of::<GridFixture>(),
+            nsh_core::platform::Os::MacOs,
+            w,
+            h,
+        );
         app.wait_for("停止内核")?;
         app.set_viewport(size(px(w), px(h)))?;
         app.press("代理组")?;
@@ -1704,9 +1720,25 @@ fn proxy_grid_can_expand_search_locate_and_show_hidden() -> Result<(), String> {
     let mut app = fixture(1120., 740.);
     app.wait_for("停止内核")?;
     app.wait_for("代理组与节点")?;
-    app.wait_for("超时")?;
     app.wait_for("78")?;
+    app.wait_for("43")?;
     app.wait_for("测试")?;
+    assert!(!app.shows("超时"));
+    assert!(
+        app.screen()
+            .layout("label:选择 Test group · Example B")?
+            .unwrap()
+            .bounds
+            .origin
+            .x
+            < app
+                .screen()
+                .layout("label:选择 Test group · Example A")?
+                .unwrap()
+                .bounds
+                .origin
+                .x
+    );
     let header = app.screen().id("label:展开 Video")?;
     app.press("label:展开 Video")?;
     app.wait_for("label:选择 Video · Example B")?;
@@ -1725,6 +1757,13 @@ fn proxy_grid_can_expand_search_locate_and_show_hidden() -> Result<(), String> {
     assert!(app.screen().layout("label:展开 Private")?.is_none());
     app.press("label:节点显示设置")?;
     app.wait_for("信息模式")?;
+    assert!(
+        app.screen()
+            .accessibility_state("label:隐藏不可用节点")?
+            .selected
+    );
+    assert!(app.screen().accessibility_state("label:延迟")?.selected);
+    assert!(!app.screen().accessibility_state("label:默认")?.selected);
     app.press("显示隐藏代理组")?;
     app.wait_for("label:展开 Private")?;
     app.press_key("Escape")?;
@@ -5364,7 +5403,8 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
     use crate::engine::{
         events::FilterGroupAction,
         filter::{
-            FilterGroupRule, FilterGroupStatusSnapshot, FilterGroupsSnapshot, FilterRunProgress,
+            FilterGroupRule, FilterGroupStatusSnapshot, FilterGroupsSnapshot, FilterRejectBucket,
+            FilterRunProgress,
         },
         probe::{ServiceId, Target, starter_presets},
     };
@@ -5398,6 +5438,24 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
                 matched_count: 5,
                 matched_nodes: vec!["Example A".into(), "Example B".into()],
                 candidate_count: 12,
+                total_scope_count: 20,
+                reject_summary: vec![
+                    FilterRejectBucket {
+                        key: "google-cn".into(),
+                        label: "已送中".into(),
+                        count: 4,
+                    },
+                    FilterRejectBucket {
+                        key: "unreachable".into(),
+                        label: "超时/不通".into(),
+                        count: 2,
+                    },
+                    FilterRejectBucket {
+                        key: "svc:gemini".into(),
+                        label: "Gemini 不可用".into(),
+                        count: 1,
+                    },
+                ],
                 last_run_at: crate::config::now() - 120_000,
                 last_applied_at: crate::config::now() - 120_000,
                 last_error: None,
@@ -5538,32 +5596,47 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
     app.wait_for("定时筛选代理组")?;
     app.press("label:一键创建「AI 严选（不送中 + Gemini + ChatGPT + Claude）」")?;
 
-    // 2. Idle matched state renders matched count, summary, and row actions.
+    // 2. Idle matched state renders matched count, summary, reject-reason pills, and row actions.
     app.wait_for("5/12 匹配")?;
+    app.wait_for(
+        "不送中 · Gemini + ChatGPT + Claude · 每 1 小时 · 淘汰 1 天复查 · 上次 2 分钟前 · 自动分流",
+    )?;
+    app.wait_for("已送中 4")?;
+    app.wait_for("超时/不通 2")?;
+    app.wait_for("Gemini 不可用 1")?;
+    app.wait_for("仅测 12/20")?;
     app.wait_for("label:立即筛选 AI 严选")?;
     app.wait_for("label:查看筛选组 AI 严选")?;
     app.wait_for("label:编辑筛选组 AI 严选")?;
 
-    // 3. Editor modal shows Google CN toggle, built-in + custom service chips,
-    //    advanced failed-recheck cooldown selector, and Save/SaveAndRun.
+    // 3. Editor modal shows auto-route toggle, Google CN toggle, built-in + custom service chips,
+    //    advanced max-candidates / failed-recheck selectors, and Save/SaveAndRun.
     app.press("label:编辑筛选组 AI 严选")?;
     app.wait_for("role:dialog[编辑定时筛选代理组]")?;
-    app.wait_for("role:switch[排除 Google 送中节点]")?;
+    app.wait_for("role:switch[自动为所选服务添加前置分流规则（指向本组）]")?;
+    app.press("role:switch[自动为所选服务添加前置分流规则（指向本组）]")?;
     app.wait_for("label:保存并筛选")?;
     app.wait_for("label:保存")?;
-    app.scroll("label:代理组名称", px(320.))?;
+    app.scroll("label:代理组名称", px(460.))?;
+    app.wait_for("role:switch[排除 Google 送中节点]")?;
     app.wait_for("label:Cursor · 自定义")?;
-    app.scroll("label:Cursor · 自定义", px(640.))?;
+    app.scroll("label:Cursor · 自定义", px(680.))?;
     app.wait_for("label:高级稳定性选项")?;
     app.press("label:高级稳定性选项")?;
-    app.scroll("label:高级稳定性选项", px(360.))?;
+    app.scroll("label:高级稳定性选项", px(480.))?;
     app.wait_for("被过滤节点复查间隔")?;
     app.wait_for("label:同普通缓存")?;
     app.wait_for("label:1 天")?;
     app.wait_for("label:3 天")?;
     app.press("label:3 天")?;
+    app.wait_for("最大候选节点数")?;
+    app.wait_for("label:不限 (0)")?;
+    app.wait_for("label:100")?;
+    app.wait_for("label:200")?;
+    app.press("label:100")?;
     app.press("label:保存")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
+    app.wait_for("不送中 · Gemini + ChatGPT + Claude · 每 1 小时 · 淘汰 3 天复查 · 上次 2 分钟前 · 未配置分流")?;
 
     // 4. Running state in Plugins tab shows progress and Cancel button.
     app.press_key("f6")?;
@@ -5577,14 +5650,23 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
     app.wait_for("代理组与节点")?;
     app.press_key("f8")?;
     app.wait_for("定时筛选 · 命中 5")?;
+    app.wait_for("label:查看 AI 严选 淘汰原因")?;
+    app.press("label:查看 AI 严选 淘汰原因")?;
+    app.wait_for("筛选淘汰明细")?;
+    app.wait_for("已送中 4")?;
+    app.wait_for("仅测 12/20")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("筛选淘汰明细", Duration::from_secs(1))?;
     app.wait_for("label:定时筛选代理组")?;
     app.wait_for("label:立即筛选 AI 严选")?;
     app.wait_for("label:编辑筛选规则 AI 严选")?;
     app.press("label:立即筛选 AI 严选")?;
 
-    // Open Proxies toolbar popover and verify rule listing + actions.
+    // Open Proxies toolbar popover and verify rule listing + reject-reason tags + actions.
     app.press("label:定时筛选代理组")?;
     app.wait_for("5/12 匹配")?;
+    app.wait_for("已送中 4")?;
+    app.wait_for("超时/不通 2")?;
     app.wait_for("label:全部筛选")?;
     app.wait_for("label:管理全部")?;
     app.press_key("Escape")?;
@@ -5605,6 +5687,9 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
         .expect("expected SaveAndRun");
     assert_eq!(saved.name, "AI 严选");
     assert!(saved.require_not_google_cn);
+    assert!(saved.auto_route_services);
+    assert_eq!(saved.max_candidates, 0);
+    assert_eq!(saved.probe_concurrency, 6);
     assert_eq!(saved.failed_recheck_minutes, 1440);
     assert_eq!(
         saved.services,
@@ -5620,8 +5705,10 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
             Captured::Save(rule) => Some(rule.as_ref()),
             _ => None,
         })
-        .expect("expected Save after selecting 3 天 failed recheck");
+        .expect("expected Save after editing auto_route / failed_recheck / max_candidates");
+    assert!(!edited.auto_route_services);
     assert_eq!(edited.failed_recheck_minutes, 4320);
+    assert_eq!(edited.max_candidates, 100);
     assert!(
         events
             .iter()

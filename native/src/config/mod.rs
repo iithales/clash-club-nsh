@@ -67,7 +67,8 @@ fn defaults() -> Value {
         "sysProxy":{"enable":false,"mode":"manual"},"mcpEnabled":false,"mcpAllowWrites":false,
         "mcpPort":28765,"appTheme":"system","subscriptionTimeout":30000,"autoStartCore":true,
         "silentStart":false,"loginSystemProxy":false,"loginTun":false,
-        "autoCloseConnection":true,"autoCloseConnectionOnlyGroup":true,"enableSmartOverride":false,"autoCheckUpdate":true,"skippedUpdateTag":""
+        "autoCloseConnection":true,"autoCloseConnectionOnlyGroup":true,"enableSmartOverride":false,"autoCheckUpdate":true,"skippedUpdateTag":"",
+        "proxyDisplayOrder":"delay","hideUnavailableProxies":true
     })
 }
 
@@ -737,6 +738,25 @@ mod tests {
         )?;
         let overridden = Catalog::load(&ws)?;
         assert_eq!(overridden.app["autoCloseConnectionOnlyGroup"], json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_display_defaults_to_delay_and_hides_unavailable_and_respects_overrides() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let ws = Workspace::open(dir.path().into())?;
+        let fresh = Catalog::load(&ws)?;
+        assert_eq!(fresh.app["proxyDisplayOrder"], json!("delay"));
+        assert_eq!(fresh.app["hideUnavailableProxies"], json!(true));
+
+        std::fs::write(
+            ws.root.join("config.yaml"),
+            "proxyDisplayOrder: default\nhideUnavailableProxies: false\n",
+        )?;
+        let overridden = Catalog::load(&ws)?;
+        assert_eq!(overridden.app["proxyDisplayOrder"], json!("default"));
+        assert_eq!(overridden.app["hideUnavailableProxies"], json!(false));
         Ok(())
     }
 

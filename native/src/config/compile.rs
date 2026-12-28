@@ -961,6 +961,7 @@ impl Draft {
                 filter_groups,
                 ctx.filter_states.unwrap_or(&empty_states),
                 ctx.probe_cache.unwrap_or(&empty_cache),
+                ctx.custom_services,
             )?;
         }
 
@@ -1093,6 +1094,7 @@ impl Draft {
                 filter_groups,
                 ctx.filter_states.unwrap_or(&empty_states),
                 ctx.probe_cache.unwrap_or(&empty_cache),
+                ctx.custom_services,
             )?;
             let applied_set: HashSet<&str> = applied.iter().map(String::as_str).collect();
             let generated: Vec<Value> = array(&preview_cfg, "proxy-groups")
@@ -1100,7 +1102,16 @@ impl Draft {
                 .filter(|g| applied_set.contains(string(g, "name")))
                 .cloned()
                 .collect();
-            let body = yaml(&json!({ "proxy-groups": generated }))?;
+            let base_rules_len = array(&base, "rules").len();
+            let preview_rules = array(&preview_cfg, "rules");
+            let added_count = preview_rules.len().saturating_sub(base_rules_len);
+            let added_rules = preview_rules[..added_count].to_vec();
+            let mut preview_doc = serde_json::Map::new();
+            preview_doc.insert("proxy-groups".into(), Value::Array(generated));
+            if !added_rules.is_empty() {
+                preview_doc.insert("rules".into(), Value::Array(added_rules));
+            }
+            let body = yaml(&Value::Object(preview_doc))?;
             return Ok(format!(
                 "# 插件托管覆写：定时筛选代理组\n# 生效规则：{} 条（{}）\n\n{body}",
                 applied.len(),
@@ -1891,7 +1902,9 @@ function main(config, ctx) {
         );
 
         let mut filter_groups = FilterGroupStore::default();
-        let ai_rule = filter_groups.upsert(FilterGroupRule::ai_clean_preset())?;
+        let mut preset = FilterGroupRule::ai_clean_preset();
+        preset.services.push(ServiceId::Custom("openai-api".into()));
+        let ai_rule = filter_groups.upsert(preset)?;
         let mut filter_states = FilterStateStore::default();
         filter_states.set(
             &prof_id,
@@ -1944,11 +1957,22 @@ function main(config, ctx) {
         assert_eq!(compiled["__dynCount"], 1);
         assert_eq!(compiled["proxy-groups"][0]["name"], "AI 严选");
         assert_eq!(compiled["proxy-groups"][0]["proxies"], json!(["JP-01"]));
+        let compiled_rules: Vec<&str> = array(&compiled, "rules")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(compiled_rules.contains(&"DOMAIN-SUFFIX,gemini.google.com,AI 严选"));
+        assert!(compiled_rules.contains(&"DOMAIN-SUFFIX,openai.com,AI 严选"));
+        assert!(compiled_rules.contains(&"DOMAIN-SUFFIX,claude.ai,AI 严选"));
+        assert!(compiled_rules.contains(&"DOMAIN,api.openai.com,AI 严选"));
 
-        // Preview managed overrides.
+        // Preview managed overrides displays BOTH generated proxy-groups and prepended rules.
         let dyn_preview = d.preview_managed_override(&ws, BUILTIN_DYNAMIC_FILTER, &ctx)?;
         assert!(dyn_preview.contains("AI 严选"));
         assert!(dyn_preview.contains("JP-01"));
+        assert!(dyn_preview.contains("rules:"));
+        assert!(dyn_preview.contains("DOMAIN-SUFFIX,gemini.google.com,AI 严选"));
+        assert!(dyn_preview.contains("DOMAIN,api.openai.com,AI 严选"));
         let post_preview = d.preview_managed_override(&ws, "test.post", &ctx)?;
         assert!(post_preview.contains("__order"));
 

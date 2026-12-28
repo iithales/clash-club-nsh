@@ -921,6 +921,14 @@ rules:
     };
     assert!(preview_text.contains("AI 严选"), "{preview_text}");
     assert!(preview_text.contains("US-Clean"), "{preview_text}");
+    assert!(
+        preview_text.contains("DOMAIN-SUFFIX,openai.com,AI 严选"),
+        "{preview_text}"
+    );
+    assert!(
+        preview_text.contains("DOMAIN,api2.cursor.sh,AI 严选"),
+        "{preview_text}"
+    );
 
     // 5. Read(Document::Runtime) verifies full Pre -> User(main(config, ctx)) -> Post pipeline
     //    AND confirms zero ProbePool leakage.
@@ -1086,7 +1094,7 @@ rules:
     let rescoped = read_runtime(&client, &mut rx).await?;
     assert_eq!(rescoped["x-stage-order"], json!(["pre", "user"]));
 
-    // 7. ProbePool::inject_into_runtime adds 4 authenticated loopback listeners + 4 hidden select slots.
+    // 7. ProbePool::inject_into_runtime adds SLOT_COUNT authenticated loopback listeners + hidden select slots.
     let pool = ProbePool::new()?;
     pool.inject_into_runtime(&mut runtime_cfg);
     let injected_groups: Vec<&Value> = runtime_cfg["proxy-groups"]
@@ -1220,7 +1228,14 @@ async fn loopback_concord_probe_pool_and_dynamic_filter_group() -> Result<()> {
             ..Default::default()
         },
     );
-    apply_dynamic_filter_groups(&mut cfg, "p1", &store, &states, &NodeProbeCache::default())?;
+    apply_dynamic_filter_groups(
+        &mut cfg,
+        "p1",
+        &store,
+        &states,
+        &NodeProbeCache::default(),
+        None,
+    )?;
 
     let pool = ProbePool::new()?;
     pool.inject_into_runtime(&mut cfg);

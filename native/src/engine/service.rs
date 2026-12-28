@@ -4029,8 +4029,12 @@ impl Service {
                     }
                 }
                 let topology = api.topology().await?;
-                let candidates =
-                    super::filter::runner::collect_candidates(&rule, &topology, &provider_members);
+                let (candidates, total_scope_count) =
+                    super::filter::runner::collect_candidates_with_total(
+                        &rule,
+                        &topology,
+                        &provider_members,
+                    );
                 let (prog_tx, mut prog_rx) = mpsc::channel(32);
                 let bridge_tx = event_tx.clone();
                 let bridge_rule_id = rule.id.clone();
@@ -4051,6 +4055,7 @@ impl Service {
                     &rule,
                     &profile_id,
                     candidates,
+                    total_scope_count,
                     &custom_services,
                     &cache_snapshot,
                     prev_state.as_ref(),

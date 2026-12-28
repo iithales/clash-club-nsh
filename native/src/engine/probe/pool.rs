@@ -26,7 +26,7 @@ use tokio::sync::Semaphore;
 
 pub const PROBE_SLOT_PREFIX: &str = "__club_probe_slot_";
 pub const PROBE_LISTENER_PREFIX: &str = "__club_probe_in_";
-pub const SLOT_COUNT: usize = 4;
+pub const SLOT_COUNT: usize = 8;
 
 const DEFAULT_SLOT_TIMEOUT: Duration = Duration::from_secs(8);
 

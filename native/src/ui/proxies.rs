@@ -12,6 +12,17 @@ const TUNE: &str = "M3 7h5M12 7h9M3 17h10M17 17h4M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 
 const TARGET: &str = "M12 2v4M12 18v4M2 12h4M18 12h4M4 12a8 8 0 1 0 16 0 8 8 0 1 0-16 0M10 12a2 2 0 1 0 4 0 2 2 0 1 0-4 0";
 const RIGHT: &str = "M9 6l6 6-6 6";
 
+fn display_order(app: &Value) -> &str {
+    match string(app, "proxyDisplayOrder") {
+        "" => "delay",
+        order => order,
+    }
+}
+
+fn hide_unavailable(app: &Value) -> bool {
+    app["hideUnavailableProxies"].as_bool().unwrap_or(true)
+}
+
 fn choice(
     title: &'static str,
     path: &'static str,
@@ -38,19 +49,11 @@ fn display_menu(s: State) -> View {
         choice(
             title,
             path,
-            move || {
-                s.config().is_some_and(|c| {
-                    let selected = string(&c.app, "proxyDisplayOrder");
-                    selected == id || (id == "default" && selected.is_empty())
-                })
-            },
+            move || s.config().is_some_and(|c| display_order(&c.app) == id),
             move || s.change(Change::Settings(json!({"proxyDisplayOrder":id}))),
         )
     };
-    let hide = move || {
-        s.config()
-            .is_some_and(|c| c.app["hideUnavailableProxies"] == true)
-    };
+    let hide = move || s.config().is_some_and(|c| hide_unavailable(&c.app));
     let info = |mode: &'static str, title, path| {
         choice(
             title,
@@ -293,8 +296,8 @@ impl Layout {
         let rows = computed(move || {
             let Some(c) = s.config() else { return vec![] };
             let model = s.groups.get();
-            let order = string(&c.app, "proxyDisplayOrder");
-            let hide = c.app["hideUnavailableProxies"] == true;
+            let order = display_order(&c.app);
+            let hide = hide_unavailable(&c.app);
             let mut rows = vec![];
             let global = s.filter.get().trim().to_lowercase();
             let searching = !global.is_empty();
@@ -1125,9 +1128,8 @@ pub(super) fn page(s: State) -> View {
                                 && !s.purity.filter.get()
                                 && !s.purity.has_entries()
                                 && !s.purity.busy()
-                                && s.config().is_some_and(|c| {
-                                    string(&c.app, "proxyDisplayOrder") == "purity"
-                                })
+                                && s.config()
+                                    .is_some_and(|c| display_order(&c.app) == "purity")
                         },
                         move || {
                             row()
@@ -1298,5 +1300,18 @@ mod tests {
             ),
             ["alpha", "Backup", "Paris", "Taipei"]
         );
+    }
+
+    #[test]
+    fn display_preferences_default_to_delay_and_hiding_unavailable() {
+        assert_eq!(display_order(&json!({})), "delay");
+        assert_eq!(display_order(&json!({"proxyDisplayOrder": ""})), "delay");
+        assert_eq!(
+            display_order(&json!({"proxyDisplayOrder": "default"})),
+            "default"
+        );
+        assert!(hide_unavailable(&json!({})));
+        assert!(hide_unavailable(&json!({"hideUnavailableProxies": null})));
+        assert!(!hide_unavailable(&json!({"hideUnavailableProxies": false})));
     }
 }

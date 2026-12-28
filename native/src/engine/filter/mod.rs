@@ -5,7 +5,8 @@ pub mod runner;
 use crate::{
     config::{array, string},
     engine::probe::{
-        Network, NodeFilterCriteria, NodeProbeCache, ServiceId, Target, is_internal_probe_group,
+        CustomServiceStore, Network, NodeFilterCriteria, NodeProbeCache, ServiceId, Target,
+        is_internal_probe_group,
     },
     storage::{Workspace, atomic_write, read_limited},
 };
@@ -50,7 +51,7 @@ fn default_interval_min() -> u32 {
 }
 
 fn default_concurrency() -> u8 {
-    4
+    6
 }
 
 fn default_cache_ttl_min() -> u32 {
@@ -62,7 +63,7 @@ fn default_failed_recheck_min() -> u32 {
 }
 
 fn default_max_candidates() -> u16 {
-    60
+    0
 }
 
 fn default_fail_threshold() -> u8 {
@@ -232,6 +233,8 @@ pub struct FilterGroupRule {
     pub insert_position: GroupInsertPosition,
     #[serde(default)]
     pub attach_to_groups: Vec<String>,
+    #[serde(default)]
+    pub auto_route_services: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,6 +299,7 @@ impl Default for FilterGroupRule {
             group_type: FilterGroupType::Select,
             insert_position: GroupInsertPosition::Top,
             attach_to_groups: Vec::new(),
+            auto_route_services: false,
             test_url: None,
             test_interval: None,
             tolerance: None,
@@ -347,6 +351,7 @@ impl FilterGroupRule {
             enabled: true,
             group_type: FilterGroupType::Select,
             insert_position: GroupInsertPosition::Top,
+            auto_route_services: true,
             exclude_info_nodes: true,
             require_not_google_cn: true,
             match_any_service: false,
@@ -483,8 +488,8 @@ impl FilterGroupRule {
             "定时筛选间隔需为 0（仅手动）或 5–1440 分钟"
         );
         ensure!(
-            (1..=6).contains(&self.probe_concurrency),
-            "探测并发数需在 1–6 之间"
+            (1..=8).contains(&self.probe_concurrency),
+            "探测并发数需在 1–8 之间"
         );
         ensure!(
             self.cache_ttl_minutes <= 1440,
@@ -495,8 +500,8 @@ impl FilterGroupRule {
             "被过滤节点复查间隔不能超过 10080 分钟（7 天）"
         );
         ensure!(
-            (1..=200).contains(&self.max_candidates),
-            "最大候选节点数需在 1–200 之间"
+            self.max_candidates == 0 || (1..=2000).contains(&self.max_candidates),
+            "最大候选节点数需为 0（不限）或 1–2000 之间"
         );
         ensure!(
             (1..=10).contains(&self.fail_threshold),
@@ -760,6 +765,14 @@ impl FilterGroupStore {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterRejectBucket {
+    pub key: String,
+    pub label: String,
+    pub count: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterGroupRuntimeState {
@@ -775,6 +788,10 @@ pub struct FilterGroupRuntimeState {
     pub last_applied_at: i64,
     #[serde(default)]
     pub last_candidate_count: usize,
+    #[serde(default)]
+    pub total_scope_count: usize,
+    #[serde(default)]
+    pub reject_summary: Vec<FilterRejectBucket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(default)]
@@ -829,6 +846,10 @@ pub struct FilterGroupStatusSnapshot {
     pub matched_count: usize,
     pub matched_nodes: Vec<String>,
     pub candidate_count: usize,
+    #[serde(default)]
+    pub total_scope_count: usize,
+    #[serde(default)]
+    pub reject_summary: Vec<FilterRejectBucket>,
     pub last_run_at: i64,
     pub last_applied_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1011,6 +1032,8 @@ impl FilterStateStore {
                     matched_count: matched_nodes.len(),
                     matched_nodes,
                     candidate_count: state.map_or(0, |s| s.last_candidate_count),
+                    total_scope_count: state.map_or(0, |s| s.total_scope_count),
+                    reject_summary: state.map_or_else(Vec::new, |s| s.reject_summary.clone()),
                     last_run_at: state.map_or(0, |s| s.last_run_at),
                     last_applied_at: state.map_or(0, |s| s.last_applied_at),
                     last_error: state.and_then(|s| s.last_error.clone()),
@@ -1079,8 +1102,100 @@ fn expand_profile_group_members(
     (nodes, providers)
 }
 
+/// Generates Clash/Concord routing rules pointing `id`'s domains to `target`.
+/// - Built-in services emit `DOMAIN-SUFFIX,<domain>,<target>`.
+/// - Custom services parse `spec.url` host and, if a non-IP hostname, emit `DOMAIN,<host>,<target>`.
+pub fn service_route_rules(
+    id: &ServiceId,
+    custom_services: Option<&CustomServiceStore>,
+    target: &str,
+) -> Vec<String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Vec::new();
+    }
+    match id {
+        ServiceId::Builtin(builtin) => {
+            let domains: &[&str] = match builtin {
+                Target::ChatGpt => &[
+                    "openai.com",
+                    "chatgpt.com",
+                    "oaistatic.com",
+                    "oaiusercontent.com",
+                    "oai.ai",
+                ],
+                Target::Claude => &["anthropic.com", "claude.ai", "claude.com"],
+                Target::Gemini => &[
+                    "gemini.google.com",
+                    "generativelanguage.googleapis.com",
+                    "aistudio.google.com",
+                    "makersuite.google.com",
+                    "deepmind.com",
+                    "deepmind.google",
+                ],
+                Target::Antigravity => &[
+                    "daily-cloudcode-pa.googleapis.com",
+                    "cloudcode-pa.googleapis.com",
+                ],
+                Target::YouTube => &["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com"],
+                Target::Netflix => &[
+                    "netflix.com",
+                    "netflix.net",
+                    "nflxvideo.net",
+                    "nflxso.net",
+                    "nflxext.com",
+                ],
+                Target::Disney => &[
+                    "disneyplus.com",
+                    "disney-plus.net",
+                    "dssott.com",
+                    "bamgrid.com",
+                ],
+                Target::Prime => &["primevideo.com", "aiv-cdn.net", "aiv-delivery.net"],
+                Target::Spotify => &["spotify.com", "scdn.co"],
+                Target::TikTok => &["tiktok.com", "tiktokv.com", "tiktokcdn.com", "musical.ly"],
+                Target::Discord => &[
+                    "discord.com",
+                    "discord.gg",
+                    "discordapp.com",
+                    "discordapp.net",
+                ],
+                Target::GitHub => &["github.com", "githubusercontent.com", "githubassets.com"],
+                Target::Google => &["google.com", "googleapis.com", "gstatic.com"],
+                Target::Bilibili => &["bilibili.com", "bilivideo.com"],
+                Target::Exit => &[],
+            };
+            domains
+                .iter()
+                .map(|domain| format!("DOMAIN-SUFFIX,{domain},{target}"))
+                .collect()
+        }
+        ServiceId::Custom(slug) => {
+            let Some(spec) = custom_services.and_then(|store| store.find_by_slug(slug)) else {
+                return Vec::new();
+            };
+            let Ok(url) = reqwest::Url::parse(spec.url.trim()) else {
+                return Vec::new();
+            };
+            match url.host() {
+                Some(url::Host::Domain(domain)) => {
+                    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+                    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+                        Vec::new()
+                    } else {
+                        vec![format!("DOMAIN,{host},{target}")]
+                    }
+                }
+                _ => Vec::new(),
+            }
+        }
+    }
+}
+
 /// Injects enabled dynamic filter proxy groups into a Clash/Concord profile document
 /// using `proxies:` (for static nodes) and `use:` + anchored `filter:` (for provider nodes).
+/// When `rule.auto_route_services` is enabled and `rule.services` is non-empty, also
+/// prepends deduplicated service routing rules to `profile["rules"]`.
 /// Returns the names of injected groups in insertion order.
 pub fn apply_dynamic_filter_groups(
     profile: &mut Value,
@@ -1088,6 +1203,7 @@ pub fn apply_dynamic_filter_groups(
     rules: &FilterGroupStore,
     states: &FilterStateStore,
     cache: &NodeProbeCache,
+    custom_services: Option<&CustomServiceStore>,
 ) -> Result<Vec<String>> {
     let active = rules.active_for_profile(profile_id);
     if active.is_empty() {
@@ -1123,6 +1239,7 @@ pub fn apply_dynamic_filter_groups(
     let groups = groups_val.as_array_mut().unwrap();
 
     let mut applied_names = Vec::new();
+    let mut auto_route_rules = Vec::new();
     let mut top_cursor = 0usize;
     let now_ms = crate::config::now();
 
@@ -1350,7 +1467,43 @@ pub fn apply_dynamic_filter_groups(
             }
         }
 
+        if rule.auto_route_services && !rule.services.is_empty() {
+            for service_id in &rule.services {
+                auto_route_rules.extend(service_route_rules(
+                    service_id,
+                    custom_services,
+                    &rule.name,
+                ));
+            }
+        }
+
         applied_names.push(rule.name.clone());
+    }
+
+    if !auto_route_rules.is_empty() {
+        let rules_val = root
+            .entry("rules")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if !rules_val.is_array() {
+            *rules_val = Value::Array(Vec::new());
+        }
+        let existing = rules_val.as_array_mut().unwrap();
+        let existing_set: HashSet<String> = existing
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|r| r.trim().to_owned())
+            .collect();
+        let mut seen_new = HashSet::new();
+        let mut prepended = Vec::new();
+        for line in auto_route_rules {
+            if seen_new.insert(line.clone()) && !existing_set.contains(&line) {
+                prepended.push(Value::String(line));
+            }
+        }
+        if !prepended.is_empty() {
+            prepended.append(existing);
+            *existing = prepended;
+        }
     }
 
     Ok(applied_names)
@@ -1368,6 +1521,10 @@ mod tests {
         assert_eq!(preset.interval_minutes, 60);
         assert_eq!(preset.cache_ttl_minutes, 60);
         assert_eq!(preset.failed_recheck_minutes, 1440);
+        assert_eq!(preset.max_candidates, 0);
+        assert_eq!(preset.probe_concurrency, 6);
+        assert!(preset.auto_route_services);
+        assert!(!FilterGroupRule::default().auto_route_services);
         assert_eq!(
             preset.required_services(),
             vec![
@@ -1409,7 +1566,20 @@ mod tests {
         assert!(bad.validate().is_ok());
         bad.probe_concurrency = 0;
         assert!(bad.validate().is_err());
-        bad.probe_concurrency = 4;
+        bad.probe_concurrency = 9;
+        assert!(bad.validate().is_err());
+        bad.probe_concurrency = 8;
+        assert!(bad.validate().is_ok());
+        bad.probe_concurrency = 6;
+        bad.max_candidates = 0;
+        assert!(bad.validate().is_ok());
+        bad.max_candidates = 60;
+        assert!(bad.validate().is_ok());
+        bad.max_candidates = 2000;
+        assert!(bad.validate().is_ok());
+        bad.max_candidates = 2001;
+        assert!(bad.validate().is_err());
+        bad.max_candidates = 0;
         bad.failed_recheck_minutes = 10_081;
         assert!(bad.validate().is_err());
         bad.failed_recheck_minutes = 0;
@@ -1420,11 +1590,21 @@ mod tests {
         bad.include_regex = Some("[unclosed".into());
         assert!(bad.validate().is_err());
 
-        // Legacy filter-groups.json without failedRecheckMinutes defaults to 1440.
+        // Legacy filter-groups.json without failedRecheckMinutes / autoRouteServices / maxCandidates.
         let legacy: FilterGroupRule = serde_json::from_str(r#"{"id":"legacy","name":"Legacy"}"#)?;
         assert_eq!(legacy.interval_minutes, 60);
         assert_eq!(legacy.cache_ttl_minutes, 60);
         assert_eq!(legacy.failed_recheck_minutes, 1440);
+        assert_eq!(legacy.max_candidates, 0);
+        assert_eq!(legacy.probe_concurrency, 6);
+        assert!(!legacy.auto_route_services);
+        // Existing saved rule with maxCandidates: 60 remains valid for backward compatibility.
+        let legacy_capped: FilterGroupRule = serde_json::from_str(
+            r#"{"id":"legacy-cap","name":"LegacyCap","maxCandidates":60,"probeConcurrency":4}"#,
+        )?;
+        assert_eq!(legacy_capped.max_candidates, 60);
+        assert_eq!(legacy_capped.probe_concurrency, 4);
+        legacy_capped.validate()?;
         Ok(())
     }
 
@@ -1487,6 +1667,7 @@ mod tests {
             &store,
             &states,
             &NodeProbeCache::default(),
+            None,
         )?;
         assert_eq!(applied, vec!["AI 严选"]);
         let groups = array(&profile, "proxy-groups");
@@ -1524,6 +1705,7 @@ mod tests {
             &target_store,
             &FilterStateStore::default(),
             &NodeProbeCache::default(),
+            None,
         )?;
         let g2 = array(&p2, "proxy-groups");
         assert_eq!(g2[1]["name"], "Clean");
@@ -1564,6 +1746,7 @@ mod tests {
             &target_store,
             &FilterStateStore::default(),
             &cache,
+            None,
         )?;
         assert_eq!(array(&p3, "proxy-groups")[1]["proxies"], json!(["JP-01"]));
         Ok(())
@@ -1652,10 +1835,161 @@ mod tests {
                 .is_empty()
         );
 
-        // Legacy filter-state.json without pendingApply deserializes cleanly to false.
+        // Legacy filter-state.json without pendingApply / rejectSummary / totalScopeCount deserializes cleanly.
         let legacy: FilterGroupRuntimeState =
             serde_json::from_str(r#"{"matchedStatic":["JP-01"],"lastAppliedAt":100}"#)?;
         assert!(!legacy.pending_apply);
+        assert!(legacy.reject_summary.is_empty());
+        assert_eq!(legacy.total_scope_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_route_services_prepends_builtin_and_custom_rules_deduplicated() -> Result<()> {
+        use crate::engine::probe::{CustomServiceSpec, HttpMethod, starter_presets};
+
+        let mut custom_store = CustomServiceStore::default();
+        let cursor = starter_presets()
+            .into_iter()
+            .find(|s| s.id == "cursor")
+            .unwrap();
+        custom_store.upsert(cursor)?;
+        // Direct IP custom service must NOT emit a DOMAIN rule.
+        let ip_spec = CustomServiceSpec {
+            id: "raw-ip".into(),
+            name: "RawIP".into(),
+            enabled: true,
+            icon: None,
+            color: None,
+            icon_label: None,
+            url: "https://1.1.1.1/".into(),
+            method: HttpMethod::Get,
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: 6000,
+            max_body_kb: 16,
+            follow_redirects: true,
+            rules: Default::default(),
+            parser_js: None,
+        };
+        custom_store.upsert(ip_spec)?;
+
+        // Check service_route_rules directly for built-ins and custom services.
+        let gpt_rules = service_route_rules(
+            &ServiceId::Builtin(Target::ChatGpt),
+            Some(&custom_store),
+            "AI 严选",
+        );
+        assert!(gpt_rules.contains(&"DOMAIN-SUFFIX,openai.com,AI 严选".to_owned()));
+        assert!(gpt_rules.contains(&"DOMAIN-SUFFIX,chatgpt.com,AI 严选".to_owned()));
+        assert!(gpt_rules.contains(&"DOMAIN-SUFFIX,oai.ai,AI 严选".to_owned()));
+
+        let cursor_rules = service_route_rules(
+            &ServiceId::Custom("cursor".into()),
+            Some(&custom_store),
+            "AI 严选",
+        );
+        assert_eq!(cursor_rules, vec!["DOMAIN,api2.cursor.sh,AI 严选"]);
+        assert!(
+            service_route_rules(
+                &ServiceId::Custom("raw-ip".into()),
+                Some(&custom_store),
+                "AI 严选"
+            )
+            .is_empty()
+        );
+
+        let mut store = FilterGroupStore::default();
+        let mut rule = FilterGroupRule::ai_clean_preset();
+        rule.services.push(ServiceId::Custom("cursor".into()));
+        rule.services.push(ServiceId::Custom("raw-ip".into()));
+        assert!(rule.auto_route_services);
+        let saved = store.upsert(rule)?;
+
+        let mut states = FilterStateStore::default();
+        states.set(
+            "p1",
+            &saved.id,
+            FilterGroupRuntimeState {
+                matched_static: vec!["JP-01".into()],
+                reject_summary: vec![FilterRejectBucket {
+                    key: "google-cn".into(),
+                    label: "已送中".into(),
+                    count: 3,
+                }],
+                total_scope_count: 10,
+                last_candidate_count: 10,
+                ..Default::default()
+            },
+        );
+
+        // Pre-seed one duplicate rule to verify deduplication against existing rules.
+        let mut profile = json!({
+            "proxies": [{"name": "JP-01", "type": "ss"}],
+            "proxy-groups": [{"name": "Proxy", "type": "select", "proxies": ["JP-01"]}],
+            "rules": [
+                "DOMAIN-SUFFIX,openai.com,AI 严选",
+                "DOMAIN-SUFFIX,openai.com,Proxy",
+                "MATCH,Proxy"
+            ]
+        });
+
+        apply_dynamic_filter_groups(
+            &mut profile,
+            "p1",
+            &store,
+            &states,
+            &NodeProbeCache::default(),
+            Some(&custom_store),
+        )?;
+
+        let rules: Vec<&str> = array(&profile, "rules")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        // Prepended before MATCH,Proxy and before existing openai.com -> Proxy rule.
+        assert!(rules.contains(&"DOMAIN-SUFFIX,gemini.google.com,AI 严选"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,chatgpt.com,AI 严选"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,anthropic.com,AI 严选"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,claude.ai,AI 严选"));
+        assert!(rules.contains(&"DOMAIN,api2.cursor.sh,AI 严选"));
+        assert_eq!(rules.last().copied(), Some("MATCH,Proxy"));
+        // Existing exact duplicate "DOMAIN-SUFFIX,openai.com,AI 严选" appears only once.
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|r| **r == "DOMAIN-SUFFIX,openai.com,AI 严选")
+                .count(),
+            1
+        );
+
+        // When auto_route_services == false, profile["rules"] is untouched.
+        let mut store_off = FilterGroupStore::default();
+        let mut rule_off = FilterGroupRule::ai_clean_preset();
+        rule_off.auto_route_services = false;
+        store_off.upsert(rule_off)?;
+        let mut p_off = json!({
+            "proxies": [{"name": "JP-01", "type": "ss"}],
+            "proxy-groups": [{"name": "Proxy", "type": "select", "proxies": ["JP-01"]}],
+            "rules": ["MATCH,Proxy"]
+        });
+        apply_dynamic_filter_groups(
+            &mut p_off,
+            "p1",
+            &store_off,
+            &states,
+            &NodeProbeCache::default(),
+            Some(&custom_store),
+        )?;
+        assert_eq!(p_off["rules"], json!(["MATCH,Proxy"]));
+
+        // FilterStateStore::snapshot propagates reject_summary & total_scope_count.
+        let snap = states.snapshot("p1", &store, &BTreeMap::new());
+        let st = snap.statuses.get(&saved.id).unwrap();
+        assert_eq!(st.total_scope_count, 10);
+        assert_eq!(st.reject_summary.len(), 1);
+        assert_eq!(st.reject_summary[0].key, "google-cn");
+        assert_eq!(st.reject_summary[0].count, 3);
         Ok(())
     }
 }

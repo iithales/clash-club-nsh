@@ -7,7 +7,7 @@ use crate::engine::{
     events::FilterGroupAction,
     filter::{
         CandidateScope, DEFAULT_TEST_URL, EmptyFallbackPolicy, FilterGroupRule,
-        FilterGroupStatusSnapshot, FilterGroupType, GroupInsertPosition,
+        FilterGroupStatusSnapshot, FilterGroupType, FilterRejectBucket, GroupInsertPosition,
     },
     plugins::{BadgeTone, OVERRIDE_PLUGIN_TEMPLATE, OverridePlugin, OverrideStage, PluginAction},
     probe::{CustomServiceSpec, ServiceId, Target},
@@ -50,6 +50,8 @@ const FAILED_RECHECK_PRESETS: [(&str, u32); 4] = [
     ("1 天", 1440),
     ("3 天", 4320),
 ];
+
+const MAX_CANDIDATES_PRESETS: [(&str, u16); 3] = [("不限 (0)", 0), ("100", 100), ("200", 200)];
 
 fn service_display_name(id: &ServiceId, custom: &[CustomServiceSpec]) -> String {
     match id {
@@ -133,7 +135,79 @@ fn rule_summary(
     {
         parts.push(format!("上次 {}", format_relative_time(st.last_run_at)));
     }
+    if rule.auto_route_services {
+        parts.push("自动分流".to_owned());
+    }
+    if !rule.attach_to_groups.is_empty() {
+        parts.push(format!("已附加到 {}", rule.attach_to_groups.join("、")));
+    } else if !rule.auto_route_services {
+        parts.push("未配置分流".to_owned());
+    }
     parts.join(" · ")
+}
+
+fn has_candidate_truncation(st: &FilterGroupStatusSnapshot) -> bool {
+    st.total_scope_count > st.candidate_count && st.candidate_count > 0
+}
+
+fn reject_bucket_tone(bucket: &FilterRejectBucket) -> BadgeTone {
+    match bucket.key.as_str() {
+        "google-cn" => BadgeTone::Danger,
+        "unreachable" | "high-delay" | "high-risk" => BadgeTone::Warn,
+        _ => BadgeTone::Neutral,
+    }
+}
+
+fn compact_reason_pill(text: String, tone: BadgeTone) -> View {
+    let (bg_color, fg_color) = match tone {
+        BadgeTone::Good => (ok_bg(), good()),
+        BadgeTone::Warn => (tint(), accent()),
+        BadgeTone::Danger => (danger_bg(), danger()),
+        BadgeTone::Neutral => (inset(), muted()),
+    };
+    view()
+        .px(px(6.))
+        .py(px(1.5))
+        .rounded(px(999.))
+        .bg(bg_color)
+        .flex_shrink_0()
+        .child(
+            label(text)
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg_color),
+        )
+}
+
+fn reject_tags_row(status: Option<&FilterGroupStatusSnapshot>) -> Option<View> {
+    let st = status?;
+    if st.progress.running {
+        return None;
+    }
+    let truncated = has_candidate_truncation(st);
+    if !truncated && st.reject_summary.is_empty() {
+        return None;
+    }
+    let mut pills = Vec::with_capacity(st.reject_summary.len() + usize::from(truncated));
+    if truncated {
+        pills.push(compact_reason_pill(
+            format!("仅测 {}/{}", st.candidate_count, st.total_scope_count),
+            BadgeTone::Warn,
+        ));
+    }
+    for bucket in &st.reject_summary {
+        if bucket.count == 0 {
+            continue;
+        }
+        pills.push(compact_reason_pill(
+            format!("{} {}", bucket.label, bucket.count),
+            reject_bucket_tone(bucket),
+        ));
+    }
+    if pills.is_empty() {
+        return None;
+    }
+    Some(row().gap(px(5.)).flex_wrap().children(pills))
 }
 
 fn running_totals(snap: &crate::engine::filter::FilterGroupsSnapshot) -> (usize, usize) {
@@ -242,6 +316,10 @@ fn filter_rule_row(
                 .child(badge),
         )
         .child(secondary(summary).text_size(px(12.)).truncate());
+
+    if let Some(tags) = reject_tags_row(status.as_ref()) {
+        info = info.child(tags);
+    }
 
     if let Some(err) = last_error {
         info = info.child(
@@ -769,6 +847,7 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
 
     let attach_to_groups = signal(initial.attach_to_groups.clone());
     let attach_input = signal(String::new());
+    let auto_route_services = signal(initial.auto_route_services);
 
     let require_not_google_cn = signal(initial.require_not_google_cn);
     let match_any_service = signal(initial.match_any_service);
@@ -893,6 +972,7 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
             _ => GroupInsertPosition::Top,
         };
         rule.attach_to_groups = attach_to_groups.get_untracked();
+        rule.auto_route_services = auto_route_services.get_untracked();
 
         rule.require_not_google_cn = require_not_google_cn.get_untracked();
         rule.match_any_service = match_any_service.get_untracked();
@@ -1163,50 +1243,70 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
                     },
                 )),
         )
+        .child(view().h(px(1.)).bg(border()))
         .child(
             view()
-                .gap(px(6.))
-                .child(secondary(
-                    "附加到现有代理组（可选，将该筛选组插入所选组的候选项首位）",
-                ))
-                .child(dynamic(move || {
-                    let exclude = name.get();
-                    let (_, selectors) = available_proxy_groups(s, &exclude);
-                    let current = attach_to_groups.get();
-                    let choices = merge_chip_choices(selectors, &current);
-                    if choices.is_empty() {
-                        return view();
-                    }
-                    row()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .children(choices.into_iter().map(|g| {
-                            let key = stored(g.clone());
-                            chip(
-                                g,
-                                move || {
-                                    attach_to_groups
-                                        .with(|list| key.with(|k| list.iter().any(|v| v == k)))
-                                },
-                                move || toggle_string_item(attach_to_groups, key.get()),
-                            )
-                        }))
-                }))
+                .gap(px(8.))
                 .child(
-                    row()
-                        .gap(px(8.))
+                    secondary("流量接入")
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink()),
+                )
+                .child(setting(
+                    "自动为所选服务添加前置分流规则（指向本组）",
+                    "开启后自动在规则顶部添加所选内置/自定义服务的前置分流规则并指向本组；也可在下方将本组附加到现有代理组（如 🤖 AI / MESL），两种方式可单独或同时启用。",
+                    toggle(
+                        "自动为所选服务添加前置分流规则（指向本组）",
+                        move || auto_route_services.get(),
+                        move || auto_route_services.update(|v| *v = !*v),
+                    ),
+                ))
+                .child(
+                    view()
+                        .gap(px(6.))
+                        .child(secondary(
+                            "附加到现有代理组（可选，将该筛选组插入所选组的候选项首位）",
+                        ))
+                        .child(dynamic(move || {
+                            let exclude = name.get();
+                            let (_, selectors) = available_proxy_groups(s, &exclude);
+                            let current = attach_to_groups.get();
+                            let choices = merge_chip_choices(selectors, &current);
+                            if choices.is_empty() {
+                                return view();
+                            }
+                            row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(choices.into_iter().map(|g| {
+                                    let key = stored(g.clone());
+                                    chip(
+                                        g,
+                                        move || {
+                                            attach_to_groups.with(|list| {
+                                                key.with(|k| list.iter().any(|v| v == k))
+                                            })
+                                        },
+                                        move || toggle_string_item(attach_to_groups, key.get()),
+                                    )
+                                }))
+                        }))
                         .child(
-                            input_box(
-                                "附加目标代理组名",
-                                "输入代理组名（如 节点选择 / Proxy）",
-                                attach_input,
-                                false,
-                            )
-                            .flex_1(),
-                        )
-                        .child(button("添加", move || {
-                            add_string_item(attach_to_groups, attach_input);
-                        })),
+                            row()
+                                .gap(px(8.))
+                                .child(
+                                    input_box(
+                                        "附加目标代理组名",
+                                        "输入代理组名（如 🤖 AI / MESL / Proxy）",
+                                        attach_input,
+                                        false,
+                                    )
+                                    .flex_1(),
+                                )
+                                .child(button("添加", move || {
+                                    add_string_item(attach_to_groups, attach_input);
+                                })),
+                        ),
                 ),
         );
 
@@ -1556,7 +1656,9 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
                     .child(
                         row()
                             .gap(px(10.))
-                            .child(field("并发数（1–6）", "4", probe_concurrency, false).flex_1())
+                            .child(
+                                field("并发探测数（1–8）", "6", probe_concurrency, false).flex_1(),
+                            )
                             .child(
                                 field("探测缓存有效期（分钟）", "60", cache_ttl_minutes, false)
                                     .flex_1(),
@@ -1596,14 +1698,38 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
                             ),
                     )
                     .child(
-                        row()
-                            .gap(px(10.))
+                        view()
+                            .gap(px(6.))
+                            .child(secondary("最大候选节点数"))
+                            .child(row().flex_wrap().gap(px(6.)).children(
+                                MAX_CANDIDATES_PRESETS.map(|(text, count)| {
+                                    chip(
+                                        text,
+                                        move || {
+                                            max_candidates.with(|v| {
+                                                v.trim().parse::<u16>().ok() == Some(count)
+                                            })
+                                        },
+                                        move || max_candidates.set(count.to_string()),
+                                    )
+                                }),
+                            ))
                             .child(
-                                field("最大候选数（1–200）", "60", max_candidates, false).flex_1(),
-                            )
-                            .child(
-                                field("连续失败移出阈值（1–10）", "2", fail_threshold, false)
-                                    .flex_1(),
+                                row()
+                                    .gap(px(10.))
+                                    .child(
+                                        field(
+                                            "自定义最大候选数（0 为不限，支持 0–2000）",
+                                            "0",
+                                            max_candidates,
+                                            false,
+                                        )
+                                        .flex_1(),
+                                    )
+                                    .child(
+                                        field("连续失败移出阈值（1–10）", "2", fail_threshold, false)
+                                            .flex_1(),
+                                    ),
                             ),
                     )
                     .child(
@@ -1661,7 +1787,7 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
 
 fn popover_menu(s: State, open: Signal<bool>) -> View {
     card()
-        .w(px(296.))
+        .w(px(328.))
         .p(px(10.))
         .gap(px(8.))
         .child(dynamic_view(move || {
@@ -1771,6 +1897,26 @@ fn popover_menu(s: State, open: Signal<bool>) -> View {
                         .disabled(move || !s.running() || !enabled || !rule_enabled)
                     };
 
+                    let mut col = view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(3.))
+                        .child(
+                            label(rule.name.clone())
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                        )
+                        .child(
+                            secondary(status_text)
+                                .text_size(px(11.))
+                                .text_color(status_color)
+                                .truncate(),
+                        );
+                    if let Some(tags) = reject_tags_row(st) {
+                        col = col.child(tags);
+                    }
+
                     rows = rows.child(
                         row()
                             .px(px(6.))
@@ -1779,24 +1925,7 @@ fn popover_menu(s: State, open: Signal<bool>) -> View {
                             .gap(px(6.))
                             .items_center()
                             .hover(|h| h.bg(hover()))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .gap(px(2.))
-                                    .child(
-                                        label(rule.name.clone())
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        secondary(status_text)
-                                            .text_size(px(11.))
-                                            .text_color(status_color)
-                                            .truncate(),
-                                    ),
-                            )
+                            .child(col)
                             .child(action_btn)
                             .child(icon_button(
                                 format!("编辑筛选规则 {rule_name_edit}"),
@@ -1810,7 +1939,7 @@ fn popover_menu(s: State, open: Signal<bool>) -> View {
                             )),
                     );
                 }
-                body = body.child(scroll().fade_edges().max_h(px(240.)).child(rows));
+                body = body.child(scroll().fade_edges().max_h(px(280.)).child(rows));
             }
 
             let mut footer = row().gap(px(6.)).flex_wrap();
@@ -1984,6 +2113,82 @@ pub(super) fn group_header_extras(s: State, group_name: &str) -> Option<View> {
             .child(secondary("定时筛选").text_size(px(11.)))
     };
 
+    let has_breakdown = !running
+        && (!status.reject_summary.is_empty()
+            || has_candidate_truncation(&status)
+            || status.last_error.is_some());
+    let status_pill = if has_breakdown {
+        let reason_open = signal(false);
+        let trigger = pill
+            .focusable(true)
+            .role(AccessibilityRole::Button)
+            .label(format!("查看 {} 淘汰原因", status.name))
+            .cursor_pointer()
+            .transition_colors()
+            .duration(transitions::RESPONSE)
+            .ease_out()
+            .focus_visible(|h| h.outline(px(2.)).outline_color(accent()))
+            .hover(|h| h.bg(hover()));
+        let mut detail_card = card().w(px(292.)).p(px(10.)).gap(px(8.)).child(
+            row()
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    heading("筛选淘汰明细")
+                        .text_size(px(13.))
+                        .flex_1()
+                        .truncate(),
+                )
+                .child(
+                    secondary(format!(
+                        "{}/{} 匹配",
+                        status.matched_count, status.candidate_count
+                    ))
+                    .text_size(px(11.5))
+                    .flex_shrink_0(),
+                ),
+        );
+        if has_candidate_truncation(&status) {
+            detail_card = detail_card.child(
+                secondary(format!(
+                    "受最大候选数限制，本次仅探测前 {}/{} 个节点；可在编辑 → 高级稳定性选项中设为 0（不限）。",
+                    status.candidate_count, status.total_scope_count
+                ))
+                .text_size(px(11.5))
+                .text_color(accent()),
+            );
+        }
+        if let Some(tags) = reject_tags_row(Some(&status)) {
+            detail_card = detail_card.child(tags);
+        }
+        if let Some(err) = &status.last_error {
+            detail_card = detail_card.child(
+                secondary(format!("最近错误：{err}"))
+                    .text_size(px(11.5))
+                    .text_color(danger()),
+            );
+        }
+        view().child(
+            nsh_base::popover()
+                .open(move || Some(reason_open.get()))
+                .on_open_change(move |e: &nsh_base::PopoverEvent| {
+                    if let nsh_base::PopoverEvent::OpenChange(next, _) = e {
+                        reason_open.set(*next);
+                    }
+                })
+                .popup_class("transition duration-150 ease-out")
+                .popup_starting_class("opacity-0 -translate-y-[4px]")
+                .popup_ending_class("opacity-0 -translate-y-[2px] duration-100")
+                .align(Align::End)
+                .offset(px(4.))
+                .margin(px(8.))
+                .trigger(trigger)
+                .child(detail_card),
+        )
+    } else {
+        pill
+    };
+
     let run_btn = if running {
         icon_button(
             format!("取消筛选 {gname}"),
@@ -2022,7 +2227,7 @@ pub(super) fn group_header_extras(s: State, group_name: &str) -> Option<View> {
             .gap(px(4.))
             .items_center()
             .flex_shrink_0()
-            .child(pill)
+            .child(status_pill)
             .child(run_btn)
             .child(edit_btn),
     )

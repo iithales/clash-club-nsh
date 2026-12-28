@@ -253,9 +253,9 @@ fn native_desktop() -> Result<(), String> {
             serde_json::from_slice(&fs::read(folder.path().join("themes.json")).unwrap()).unwrap();
         assert_eq!(themes["active"], "builtin:obsidian");
         assert_eq!(themes["plugins"], serde_json::json!([]));
-        assert_eq!(cfg.app["proxyDisplayOrder"], "delay");
+        assert_eq!(cfg.app["proxyDisplayOrder"], "default");
         assert_eq!(cfg.app["proxyDisplayMode"], "simple");
-        assert_eq!(cfg.app["hideUnavailableProxies"], true);
+        assert_eq!(cfg.app["hideUnavailableProxies"], false);
         assert_eq!(cfg.app["core"], "concord");
         assert_eq!(cfg.app["enableSmartOverride"], false);
         assert_eq!(cfg.app["userAgentPreset"], "auto");
@@ -513,7 +513,13 @@ fn native_desktop() -> Result<(), String> {
     app.press("代理组")?;
     app.press("label:节点显示设置")?;
     app.wait_for("信息模式")?;
-    app.press("label:延迟")?;
+    assert!(app.screen().accessibility_state("label:延迟")?.selected);
+    assert!(
+        app.screen()
+            .accessibility_state("label:隐藏不可用节点")?
+            .selected
+    );
+    app.press("label:默认")?;
     app.press("label:简洁信息")?;
     app.press("label:隐藏不可用节点")?;
     app.press_key("Escape")?;

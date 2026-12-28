@@ -3,8 +3,8 @@
 //! -> criteria evaluation + consecutive-failure hysteresis.
 use super::{
     CandidateScope, DEFAULT_TEST_URL, EmptyFallbackPolicy, FilterGroupRule,
-    FilterGroupRuntimeState, FilterRunProgress, compile_filter_regex, is_info_node,
-    is_reserved_outbound,
+    FilterGroupRuntimeState, FilterRejectBucket, FilterRunProgress, compile_filter_regex,
+    is_info_node, is_reserved_outbound,
 };
 use crate::{
     config::string,
@@ -12,7 +12,7 @@ use crate::{
         api::Proxies,
         probe::{
             CustomServiceStore, NodeProbeCache, NodeProbeRecord, NodeProbeResult, ProbePool,
-            ServiceId, Support, Target, is_internal_probe_group, parse,
+            ServiceId, Support, Target, cache::support_passes, is_internal_probe_group, parse,
         },
         process::rpc::Rpc,
     },
@@ -296,12 +296,17 @@ fn is_leaf_proxy(name: &str, runtime_proxies: &Proxies) -> bool {
 
 /// Collects candidate leaf proxy nodes for `rule` from Concord's live proxy table
 /// and provider member lists, excluding built-ins, proxy groups, internal probe slots,
-/// optional subscription info nodes, and applying include/exclude regexes + candidate cap.
-pub fn collect_candidates(
+/// optional subscription info nodes, and applying include/exclude regexes + optional
+/// `max_candidates` cap (`0` = unlimited).
+///
+/// Returns `(candidates, total_scope_count)` where `total_scope_count` is the count
+/// matching scope, info-node filter, and include/exclude regexes BEFORE applying
+/// `max_candidates`.
+pub fn collect_candidates_with_total(
     rule: &FilterGroupRule,
     runtime_proxies: &Proxies,
     provider_members: &BTreeMap<String, Vec<String>>,
-) -> Vec<CandidateNode> {
+) -> (Vec<CandidateNode>, usize) {
     let mut node_to_provider: HashMap<&str, &str> = HashMap::new();
     for (prov, members) in provider_members {
         for member in members {
@@ -382,7 +387,7 @@ pub fn collect_candidates(
         .as_deref()
         .and_then(|p| compile_filter_regex(p).ok());
 
-    raw_candidates
+    let mut filtered: Vec<CandidateNode> = raw_candidates
         .into_iter()
         .filter(|c| {
             if rule.exclude_info_nodes && is_info_node(&c.name) {
@@ -400,8 +405,21 @@ pub fn collect_candidates(
             }
             true
         })
-        .take(usize::from(rule.max_candidates))
-        .collect()
+        .collect();
+    let total_scope_count = filtered.len();
+    if rule.max_candidates > 0 {
+        filtered.truncate(usize::from(rule.max_candidates));
+    }
+    (filtered, total_scope_count)
+}
+
+/// Convenience wrapper returning only the collected candidate nodes.
+pub fn collect_candidates(
+    rule: &FilterGroupRule,
+    runtime_proxies: &Proxies,
+    provider_members: &BTreeMap<String, Vec<String>>,
+) -> Vec<CandidateNode> {
+    collect_candidates_with_total(rule, runtime_proxies, provider_members).0
 }
 
 fn is_cancelled(cancel: Option<&watch::Receiver<bool>>) -> bool {
@@ -490,17 +508,233 @@ async fn prefilter_delays(
     out
 }
 
-/// Pure hysteresis + empty-fallback evaluation step (unit-testable without RPC).
+fn bump_reject_bucket(
+    buckets: &mut BTreeMap<String, (String, usize)>,
+    key: impl Into<String>,
+    label: impl Into<String>,
+) {
+    let key = key.into();
+    let entry = buckets.entry(key).or_insert_with(|| (label.into(), 0));
+    entry.1 += 1;
+}
+
+fn service_display_name(id: &ServiceId, custom_services: Option<&CustomServiceStore>) -> String {
+    match id {
+        ServiceId::Builtin(target) => target.name().to_owned(),
+        ServiceId::Custom(slug) => custom_services
+            .and_then(|store| store.find_by_slug(slug))
+            .map(|spec| spec.name.clone())
+            .unwrap_or_else(|| slug.clone()),
+    }
+}
+
+fn is_fresh_age(checked_at: i64, max_age_ms: Option<i64>, now_ms: i64) -> bool {
+    match max_age_ms {
+        Some(limit) => now_ms.saturating_sub(checked_at) <= limit,
+        None => true,
+    }
+}
+
+fn tally_alive_record_failures(
+    buckets: &mut BTreeMap<String, (String, usize)>,
+    rule: &FilterGroupRule,
+    rec: Option<&NodeProbeRecord>,
+    max_age_ms: Option<i64>,
+    now_ms: i64,
+    custom_services: Option<&CustomServiceStore>,
+) {
+    if let Some(max_delay) = rule.max_delay_ms
+        && let Some(r) = rec
+    {
+        let delay_at = r.delay_at.unwrap_or(r.updated_at);
+        if is_fresh_age(delay_at, max_age_ms, now_ms) {
+            if r.delay_ms == Some(0) {
+                bump_reject_bucket(buckets, "unreachable", "超时/不通");
+            } else if r.delay_ms.is_some_and(|ms| ms > max_delay) {
+                bump_reject_bucket(buckets, "high-delay", "延迟过高");
+            }
+        }
+    }
+
+    if rule.require_not_google_cn {
+        let fresh_google_cn = rec.and_then(|r| {
+            let at = r.google_geo_at.unwrap_or(r.updated_at);
+            is_fresh_age(at, max_age_ms, now_ms)
+                .then_some(r.google_cn)
+                .flatten()
+        });
+        match fresh_google_cn {
+            Some(true) => bump_reject_bucket(buckets, "google-cn", "已送中"),
+            None => bump_reject_bucket(buckets, "google-geo-unknown", "送中未知"),
+            Some(false) => {}
+        }
+    }
+
+    if !rule.allowed_google_regions.is_empty() {
+        let fresh_region = rec.and_then(|r| {
+            let at = r.google_geo_at.unwrap_or(r.updated_at);
+            is_fresh_age(at, max_age_ms, now_ms)
+                .then_some(r.google_region.as_deref())
+                .flatten()
+        });
+        if !fresh_region.is_some_and(|reg| country_in_list(reg, &rule.allowed_google_regions)) {
+            bump_reject_bucket(buckets, "google-region", "Google 地区不符");
+        }
+    }
+
+    let fresh_exit = rec
+        .and_then(|r| r.exit.as_ref())
+        .filter(|e| is_fresh_age(e.checked_at, max_age_ms, now_ms));
+
+    if let Some(max_risk) = rule.max_risk
+        && !fresh_exit
+            .and_then(|e| e.risk)
+            .is_some_and(|r| r <= max_risk)
+    {
+        bump_reject_bucket(buckets, "high-risk", "高风险");
+    }
+
+    if !rule.allowed_networks.is_empty()
+        && !fresh_exit
+            .and_then(|e| e.network)
+            .is_some_and(|n| rule.allowed_networks.contains(&n))
+    {
+        bump_reject_bucket(buckets, "network", "网络类型不符");
+    }
+
+    if !rule.allowed_countries.is_empty()
+        && !fresh_exit
+            .and_then(|e| e.country.as_deref())
+            .is_some_and(|c| country_in_list(c, &rule.allowed_countries))
+    {
+        bump_reject_bucket(buckets, "country", "出口地区不符");
+    }
+
+    if !rule.services.is_empty() {
+        let svc_passed = |id: &ServiceId| {
+            rec.and_then(|r| r.services.get(id))
+                .filter(|s| is_fresh_age(s.checked_at, max_age_ms, now_ms))
+                .is_some_and(|s| support_passes(id, s.support, rule.accept_reachable))
+        };
+        if !rule.match_any_service {
+            for id in &rule.services {
+                if !svc_passed(id) {
+                    let display_name = service_display_name(id, custom_services);
+                    bump_reject_bucket(
+                        buckets,
+                        format!("svc:{}", id.as_str()),
+                        format!("{display_name} 不可用"),
+                    );
+                }
+            }
+        } else if !rule.services.iter().any(svc_passed) {
+            for id in &rule.services {
+                let display_name = service_display_name(id, custom_services);
+                bump_reject_bucket(
+                    buckets,
+                    format!("svc:{}", id.as_str()),
+                    format!("{display_name} 不可用"),
+                );
+            }
+        }
+    }
+}
+
+fn tally_cooldown_record_failures(
+    buckets: &mut BTreeMap<String, (String, usize)>,
+    rule: &FilterGroupRule,
+    rec: Option<&NodeProbeRecord>,
+    now_ms: i64,
+    custom_services: Option<&CustomServiceStore>,
+) {
+    let mut tallied = 0usize;
+    if let Some(r) = rec {
+        if rule.require_not_google_cn && r.google_cn == Some(true) {
+            bump_reject_bucket(buckets, "google-cn", "已送中");
+            tallied += 1;
+        }
+        if !rule.allowed_google_regions.is_empty()
+            && r.google_region
+                .as_deref()
+                .is_some_and(|reg| !country_in_list(reg, &rule.allowed_google_regions))
+        {
+            bump_reject_bucket(buckets, "google-region", "Google 地区不符");
+            tallied += 1;
+        }
+        if let Some(exit) = r.exit.as_ref().filter(|e| e.ip.is_some()) {
+            if let Some(max_risk) = rule.max_risk
+                && exit.risk.is_some_and(|risk| risk > max_risk)
+            {
+                bump_reject_bucket(buckets, "high-risk", "高风险");
+                tallied += 1;
+            }
+            if !rule.allowed_networks.is_empty()
+                && exit
+                    .network
+                    .is_some_and(|n| !rule.allowed_networks.contains(&n))
+            {
+                bump_reject_bucket(buckets, "network", "网络类型不符");
+                tallied += 1;
+            }
+            if !rule.allowed_countries.is_empty()
+                && exit
+                    .country
+                    .as_deref()
+                    .is_some_and(|c| !country_in_list(c, &rule.allowed_countries))
+            {
+                bump_reject_bucket(buckets, "country", "出口地区不符");
+                tallied += 1;
+            }
+        }
+        if !rule.services.is_empty() {
+            let any_passed = rule.services.iter().any(|id| {
+                r.services
+                    .get(id)
+                    .is_some_and(|s| support_passes(id, s.support, rule.accept_reachable))
+            });
+            if !rule.match_any_service || !any_passed {
+                for id in &rule.services {
+                    if r.services
+                        .get(id)
+                        .is_some_and(|s| !support_passes(id, s.support, rule.accept_reachable))
+                    {
+                        let display_name = service_display_name(id, custom_services);
+                        bump_reject_bucket(
+                            buckets,
+                            format!("svc:{}", id.as_str()),
+                            format!("{display_name} 不可用"),
+                        );
+                        tallied += 1;
+                    }
+                }
+            }
+        }
+    }
+    if tallied == 0 {
+        tally_alive_record_failures(buckets, rule, rec, None, now_ms, custom_services);
+    }
+}
+
+/// Pure hysteresis + empty-fallback + reject-reason breakdown evaluation step
+/// (unit-testable without RPC).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_with_hysteresis(
     rule: &FilterGroupRule,
     profile_id: &str,
     candidates: &[CandidateNode],
     alive_set: &HashSet<String>,
+    delays: &BTreeMap<String, u32>,
+    cooldown_skipped: &HashSet<String>,
     cache: &NodeProbeCache,
+    custom_services: Option<&CustomServiceStore>,
     prev_state: Option<&FilterGroupRuntimeState>,
+    total_scope_count: usize,
     now_ms: i64,
 ) -> (FilterGroupRuntimeState, bool) {
     let criteria = rule.to_criteria();
+    let max_age_ms = criteria
+        .max_age_sec
+        .map(|s| i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX));
     let prev_matched: HashSet<&str> = prev_state
         .map(|s| {
             s.matched_static
@@ -554,6 +788,70 @@ pub fn evaluate_with_hysteresis(
         }
     }
 
+    // Tally reject breakdown for every candidate NOT in the matched set (before
+    // KeepLast empty-fallback restoration, so 0-match runs still explain why every
+    // candidate failed).
+    let matched_names: HashSet<&str> = matched_static
+        .iter()
+        .map(String::as_str)
+        .chain(
+            matched_provider_nodes
+                .values()
+                .flat_map(|list| list.iter().map(String::as_str)),
+        )
+        .collect();
+    let mut buckets: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for cand in candidates {
+        if matched_names.contains(cand.name.as_str()) {
+            continue;
+        }
+        if !alive_set.contains(&cand.name) {
+            if cooldown_skipped.contains(&cand.name) {
+                tally_cooldown_record_failures(
+                    &mut buckets,
+                    rule,
+                    cache.get(profile_id, &cand.name),
+                    now_ms,
+                    custom_services,
+                );
+            } else {
+                let delay = delays
+                    .get(&cand.name)
+                    .copied()
+                    .or_else(|| {
+                        if delays.is_empty() {
+                            cache.get(profile_id, &cand.name).and_then(|r| r.delay_ms)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if delay == 0 {
+                    bump_reject_bucket(&mut buckets, "unreachable", "超时/不通");
+                } else if rule.max_delay_ms.is_some_and(|m| delay > m) {
+                    bump_reject_bucket(&mut buckets, "high-delay", "延迟过高");
+                } else {
+                    bump_reject_bucket(&mut buckets, "unreachable", "超时/不通");
+                }
+            }
+        } else {
+            tally_alive_record_failures(
+                &mut buckets,
+                rule,
+                cache.get(profile_id, &cand.name),
+                max_age_ms,
+                now_ms,
+                custom_services,
+            );
+        }
+    }
+    let mut reject_summary: Vec<FilterRejectBucket> = buckets
+        .into_iter()
+        .filter(|(_, (_, count))| *count > 0)
+        .map(|(key, (label, count))| FilterRejectBucket { key, label, count })
+        .collect();
+    reject_summary.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+
     let mut used_fallback = false;
     if matched_static.is_empty() && matched_provider_nodes.is_empty() {
         used_fallback = true;
@@ -597,6 +895,8 @@ pub fn evaluate_with_hysteresis(
         last_run_at: now_ms,
         last_applied_at: prev_state.map_or(0, |s| s.last_applied_at),
         last_candidate_count: candidates.len(),
+        total_scope_count: total_scope_count.max(candidates.len()),
+        reject_summary,
         last_error: None,
         used_fallback,
         pending_apply: prev_state.is_some_and(|s| s.pending_apply) || membership_changed,
@@ -616,6 +916,7 @@ pub async fn run_filter_rule(
     rule: &FilterGroupRule,
     profile_id: &str,
     candidates: Vec<CandidateNode>,
+    total_scope_count: usize,
     custom_services: &CustomServiceStore,
     cache_snapshot: &NodeProbeCache,
     prev_state: Option<&FilterGroupRuntimeState>,
@@ -636,13 +937,19 @@ pub async fn run_filter_rule(
 
     let started_ms = crate::config::now();
     if candidates.is_empty() {
+        let empty_delays = BTreeMap::new();
+        let empty_skipped = HashSet::new();
         let (next_state, membership_changed) = evaluate_with_hysteresis(
             rule,
             profile_id,
             &candidates,
             &HashSet::new(),
+            &empty_delays,
+            &empty_skipped,
             cache_snapshot,
+            Some(custom_services),
             prev_state,
+            total_scope_count,
             started_ms,
         );
         return Ok(FilterRunOutcome {
@@ -664,6 +971,8 @@ pub async fn run_filter_rule(
         force_refresh,
         started_ms,
     );
+    let cooldown_skipped_set: HashSet<String> =
+        cooldown_skipped.iter().map(|c| c.name.clone()).collect();
     let cooldown_count = cooldown_skipped.len();
     if cooldown_count > 0
         && let Some(tx) = &progress_tx
@@ -735,7 +1044,7 @@ pub async fn run_filter_rule(
 
     let req_services = rule.required_services();
     let need_exit = rule.needs_exit_probe();
-    let concurrency = usize::from(rule.probe_concurrency.clamp(1, 6));
+    let concurrency = usize::from(rule.probe_concurrency.clamp(1, 8));
     let cache_for_checks = Arc::new(working_cache.clone());
 
     let probe_results: Vec<NodeProbeResult> = stream::iter(alive_candidates)
@@ -805,8 +1114,12 @@ pub async fn run_filter_rule(
         profile_id,
         &candidates,
         &alive_set,
+        &delays,
+        &cooldown_skipped_set,
         &working_cache,
+        Some(custom_services),
         prev_state,
+        total_scope_count,
         finished_ms,
     );
 
@@ -959,8 +1272,21 @@ mod tests {
         );
 
         let alive = HashSet::from(["JP-01".into(), "Prov-US".into()]);
-        let (state1, changed1) =
-            evaluate_with_hysteresis(&rule, "p1", &cands, &alive, &cache, None, now);
+        let empty_delays = BTreeMap::new();
+        let empty_skipped = HashSet::new();
+        let (state1, changed1) = evaluate_with_hysteresis(
+            &rule,
+            "p1",
+            &cands,
+            &alive,
+            &empty_delays,
+            &empty_skipped,
+            &cache,
+            None,
+            None,
+            cands.len(),
+            now,
+        );
         assert!(changed1);
         assert_eq!(state1.matched_static, vec!["JP-01"]);
         assert_eq!(
@@ -985,8 +1311,12 @@ mod tests {
             "p1",
             &cands,
             &alive,
+            &empty_delays,
+            &empty_skipped,
             &cache,
+            None,
             Some(&state1),
+            cands.len(),
             now + 1000,
         );
         assert!(!changed2);
@@ -999,8 +1329,12 @@ mod tests {
             "p1",
             &cands,
             &alive,
+            &empty_delays,
+            &empty_skipped,
             &cache,
+            None,
             Some(&state2),
+            cands.len(),
             now + 2000,
         );
         assert!(changed3);
@@ -1017,8 +1351,12 @@ mod tests {
             "p1",
             &cands,
             &empty_alive,
+            &empty_delays,
+            &empty_skipped,
             &cache,
+            None,
             Some(&state3),
+            cands.len(),
             now + 3000,
         );
         // Prov-US had 1st failure so still kept via hysteresis; 2nd failure triggers KeepLast fallback!
@@ -1027,8 +1365,12 @@ mod tests {
             "p1",
             &cands,
             &empty_alive,
+            &empty_delays,
+            &empty_skipped,
             &cache,
+            None,
             Some(&state4),
+            cands.len(),
             now + 4000,
         );
         assert!(state5.used_fallback);
@@ -1068,10 +1410,23 @@ mod tests {
             now,
         );
         let alive = HashSet::from(["JP-01".into(), "US-01".into()]);
+        let empty_delays = BTreeMap::new();
+        let empty_skipped = HashSet::new();
 
         // Initial run changes membership -> pending_apply = true.
-        let (mut state1, changed1) =
-            evaluate_with_hysteresis(&rule, "p1", &cands, &alive, &cache, None, now);
+        let (mut state1, changed1) = evaluate_with_hysteresis(
+            &rule,
+            "p1",
+            &cands,
+            &alive,
+            &empty_delays,
+            &empty_skipped,
+            &cache,
+            None,
+            None,
+            cands.len(),
+            now,
+        );
         assert!(changed1);
         assert!(state1.pending_apply);
 
@@ -1096,8 +1451,12 @@ mod tests {
             "p1",
             &cands,
             &alive,
+            &empty_delays,
+            &empty_skipped,
             &cache,
+            None,
             Some(&state1),
+            cands.len(),
             now + 10_000,
         );
         assert!(changed2);
@@ -1110,8 +1469,12 @@ mod tests {
             "p1",
             &cands,
             &alive,
+            &empty_delays,
+            &empty_skipped,
             &cache,
+            None,
             Some(&state2),
+            cands.len(),
             now + 20_000,
         );
         assert!(!changed3);
@@ -1125,8 +1488,12 @@ mod tests {
             "p1",
             &cands,
             &alive,
+            &empty_delays,
+            &empty_skipped,
             &cache,
+            None,
             Some(&state3),
+            cands.len(),
             now + 610_000,
         );
         assert!(!changed4);
@@ -1495,18 +1862,46 @@ mod tests {
                 ]
             );
 
-            // Cooldown-skipped nodes remain excluded in evaluate_with_hysteresis.
+            // Cooldown-skipped nodes remain excluded in evaluate_with_hysteresis and NEVER
+            // misreport as unreachable when their cached rejection reason is known.
             let alive = HashSet::from(["PrevMatched-Node".into()]);
+            let empty_delays = BTreeMap::new();
+            let skipped_set: HashSet<String> = skipped.iter().map(|c| c.name.clone()).collect();
             let (next_state, _) = evaluate_with_hysteresis(
                 &rule,
                 "p1",
                 &cands,
                 &alive,
+                &empty_delays,
+                &skipped_set,
                 &cache,
+                None,
                 Some(&prev_state),
+                cands.len(),
                 now,
             );
             assert_eq!(next_state.last_candidate_count, 6);
+            assert_eq!(next_state.total_scope_count, 6);
+            assert!(
+                !next_state
+                    .reject_summary
+                    .iter()
+                    .any(|b| b.key == "unreachable"),
+                "cooldown-skipped nodes must not misreport as unreachable: {:?}",
+                next_state.reject_summary
+            );
+            assert!(
+                next_state
+                    .reject_summary
+                    .iter()
+                    .any(|b| b.key == "google-cn" && b.count == 1)
+            );
+            assert!(
+                next_state
+                    .reject_summary
+                    .iter()
+                    .any(|b| b.key == "high-risk" && b.count == 1)
+            );
             for rejected in &skipped_names {
                 assert!(!next_state.matched_static.iter().any(|m| m == rejected));
             }
@@ -1826,5 +2221,292 @@ mod tests {
             skipped2.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
             vec!["Node-B"]
         );
+    }
+
+    #[test]
+    fn collect_candidates_unlimited_zero_cap_collects_all_180_nodes_and_reports_total_scope() {
+        let mut proxies = Proxies::default();
+        for idx in 0..180 {
+            proxies.proxies.insert(
+                format!("Node-{idx:03}"),
+                Proxy {
+                    kind: "Shadowsocks".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        // Add an info node that should be excluded before total_scope_count.
+        proxies.proxies.insert(
+            "剩余流量：500GB".into(),
+            Proxy {
+                kind: "Shadowsocks".into(),
+                ..Default::default()
+            },
+        );
+        let providers = BTreeMap::new();
+
+        // Default max_candidates == 0 collects all 180 nodes.
+        let mut rule = FilterGroupRule::ai_clean_preset();
+        assert_eq!(rule.max_candidates, 0);
+        let (all, total) = collect_candidates_with_total(&rule, &proxies, &providers);
+        assert_eq!(all.len(), 180);
+        assert_eq!(total, 180);
+
+        // Legacy cap max_candidates == 60 truncates candidates to 60 while preserving total_scope_count = 180.
+        rule.max_candidates = 60;
+        let (capped, total_capped) = collect_candidates_with_total(&rule, &proxies, &providers);
+        assert_eq!(capped.len(), 60);
+        assert_eq!(total_capped, 180);
+    }
+
+    #[test]
+    fn reject_summary_tallies_alive_unreachable_high_delay_and_cooldown_skipped() {
+        use crate::engine::probe::{Network, Risk, starter_presets};
+
+        let mut custom_store = CustomServiceStore::default();
+        let cursor = starter_presets()
+            .into_iter()
+            .find(|s| s.id == "cursor")
+            .unwrap();
+        custom_store.upsert(cursor).unwrap();
+
+        let mut rule = FilterGroupRule::ai_clean_preset();
+        rule.services = vec![
+            ServiceId::Builtin(Target::Gemini),
+            ServiceId::Builtin(Target::ChatGpt),
+            ServiceId::Custom("cursor".into()),
+        ];
+        rule.max_delay_ms = Some(500);
+        rule.max_risk = Some(40);
+        rule.allowed_networks = vec![Network::Residential];
+        rule.allowed_countries = vec!["JP".into(), "US".into()];
+        rule.allowed_google_regions = vec!["JP".into(), "US".into()];
+        rule.fail_threshold = 1;
+
+        let t0 = 1_700_000_000_000i64;
+        let now = t0 + 180 * 60_000; // 3 hours after t0 (> 60m TTL, < 1440m cooldown)
+        let mut cache = NodeProbeCache::default();
+
+        // 1. Pass-Node: passes every check cleanly.
+        cache.record_delay("p1", "Pass-Node", 120, now);
+        cache.record_exit(
+            "p1",
+            "Pass-Node",
+            &Report {
+                support: Support::Available,
+                ip: Some("1.1.1.1".parse().unwrap()),
+                country: Some("JP".into()),
+                network: Some(Network::Residential),
+                risk: Some(Risk::IpPure(10)),
+                ..Report::default()
+            },
+            now,
+        );
+        for sid in &rule.services {
+            cache.record_service(
+                "p1",
+                "Pass-Node",
+                sid.clone(),
+                &Report {
+                    support: Support::Available,
+                    country: Some("JP".into()),
+                    ..Report::default()
+                },
+                now,
+            );
+        }
+
+        // 2. Alive-Fail: google_cn=true, high risk, wrong network/country, Gemini & Cursor failing.
+        cache.record_delay("p1", "Alive-Fail", 100, now);
+        cache.record_exit(
+            "p1",
+            "Alive-Fail",
+            &Report {
+                support: Support::Available,
+                ip: Some("2.2.2.2".parse().unwrap()),
+                country: Some("SG".into()),
+                network: Some(Network::Hosting),
+                risk: Some(Risk::IpPure(85)),
+                ..Report::default()
+            },
+            now,
+        );
+        cache.record_service(
+            "p1",
+            "Alive-Fail",
+            ServiceId::Builtin(Target::Gemini),
+            &Report {
+                support: Support::Unsupported,
+                country: Some("CN".into()),
+                ..Report::default()
+            },
+            now,
+        );
+        cache.record_service(
+            "p1",
+            "Alive-Fail",
+            ServiceId::Builtin(Target::ChatGpt),
+            &Report {
+                support: Support::Available,
+                ..Report::default()
+            },
+            now,
+        );
+        cache.record_service(
+            "p1",
+            "Alive-Fail",
+            ServiceId::Custom("cursor".into()),
+            &Report {
+                support: Support::Restricted,
+                ..Report::default()
+            },
+            now,
+        );
+
+        // 3. Alive-GeoUnknown: google_cn is None (Gemini timed out), ChatGPT & Cursor ok, exit ok.
+        cache.record_delay("p1", "Alive-GeoUnknown", 90, now);
+        cache.record_exit(
+            "p1",
+            "Alive-GeoUnknown",
+            &Report {
+                support: Support::Available,
+                ip: Some("3.3.3.3".parse().unwrap()),
+                country: Some("US".into()),
+                network: Some(Network::Residential),
+                risk: Some(Risk::IpPure(5)),
+                ..Report::default()
+            },
+            now,
+        );
+        cache.record_service(
+            "p1",
+            "Alive-GeoUnknown",
+            ServiceId::Builtin(Target::Gemini),
+            &Report {
+                support: Support::Timeout,
+                ..Report::default()
+            },
+            now,
+        );
+        cache.record_service(
+            "p1",
+            "Alive-GeoUnknown",
+            ServiceId::Builtin(Target::ChatGpt),
+            &Report {
+                support: Support::Available,
+                ..Report::default()
+            },
+            now,
+        );
+        cache.record_service(
+            "p1",
+            "Alive-GeoUnknown",
+            ServiceId::Custom("cursor".into()),
+            &Report {
+                support: Support::Available,
+                ..Report::default()
+            },
+            now,
+        );
+
+        // 4. Cooldown-CN: cached at t0 (3h ago), google_cn=true + ChatGPT Unsupported.
+        cache.record_service(
+            "p1",
+            "Cooldown-CN",
+            ServiceId::Builtin(Target::Gemini),
+            &Report {
+                support: Support::Unsupported,
+                country: Some("CN".into()),
+                ..Report::default()
+            },
+            t0,
+        );
+        cache.record_service(
+            "p1",
+            "Cooldown-CN",
+            ServiceId::Builtin(Target::ChatGpt),
+            &Report {
+                support: Support::Unsupported,
+                ..Report::default()
+            },
+            t0,
+        );
+
+        // 5. Dead-Node (delay == 0) and 6. Slow-Node (delay == 920 > 500).
+        let cands: Vec<CandidateNode> = [
+            "Pass-Node",
+            "Alive-Fail",
+            "Alive-GeoUnknown",
+            "Cooldown-CN",
+            "Dead-Node",
+            "Slow-Node",
+        ]
+        .into_iter()
+        .map(|n| CandidateNode {
+            name: n.into(),
+            provider: None,
+        })
+        .collect();
+
+        let alive_set = HashSet::from([
+            "Pass-Node".into(),
+            "Alive-Fail".into(),
+            "Alive-GeoUnknown".into(),
+        ]);
+        let delays = BTreeMap::from([
+            ("Pass-Node".into(), 120),
+            ("Alive-Fail".into(), 100),
+            ("Alive-GeoUnknown".into(), 90),
+            ("Dead-Node".into(), 0),
+            ("Slow-Node".into(), 920),
+        ]);
+        let cooldown_skipped = HashSet::from(["Cooldown-CN".into()]);
+
+        let (state, _) = evaluate_with_hysteresis(
+            &rule,
+            "p1",
+            &cands,
+            &alive_set,
+            &delays,
+            &cooldown_skipped,
+            &cache,
+            Some(&custom_store),
+            None,
+            180,
+            now,
+        );
+
+        assert_eq!(state.matched_static, vec!["Pass-Node"]);
+        assert_eq!(state.last_candidate_count, 6);
+        assert_eq!(state.total_scope_count, 180);
+
+        let by_key: BTreeMap<&str, (&str, usize)> = state
+            .reject_summary
+            .iter()
+            .map(|b| (b.key.as_str(), (b.label.as_str(), b.count)))
+            .collect();
+        // Alive-Fail + Alive-GeoUnknown + Cooldown-CN all failed Gemini -> 3
+        assert_eq!(by_key.get("svc:gemini"), Some(&("Gemini 不可用", 3)));
+        // Alive-Fail + Cooldown-CN -> google-cn == 2 (Cooldown-CN NOT misreported as unreachable!)
+        assert_eq!(by_key.get("google-cn"), Some(&("已送中", 2)));
+        assert_eq!(by_key.get("unreachable"), Some(&("超时/不通", 1)));
+        assert_eq!(by_key.get("high-delay"), Some(&("延迟过高", 1)));
+        assert_eq!(by_key.get("google-geo-unknown"), Some(&("送中未知", 1)));
+        assert_eq!(by_key.get("google-region"), Some(&("Google 地区不符", 3)));
+        assert_eq!(by_key.get("high-risk"), Some(&("高风险", 1)));
+        assert_eq!(by_key.get("network"), Some(&("网络类型不符", 1)));
+        assert_eq!(by_key.get("country"), Some(&("出口地区不符", 1)));
+        assert_eq!(by_key.get("svc:chatgpt"), Some(&("ChatGPT 不可用", 1)));
+        assert_eq!(by_key.get("svc:custom:cursor"), Some(&("Cursor 不可用", 1)));
+
+        // Sorted by count desc, then label asc.
+        for pair in state.reject_summary.windows(2) {
+            assert!(
+                pair[0].count > pair[1].count
+                    || (pair[0].count == pair[1].count && pair[0].label <= pair[1].label),
+                "reject_summary not sorted: {:?}",
+                state.reject_summary
+            );
+        }
     }
 }
