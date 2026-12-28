@@ -180,11 +180,75 @@ jobs:
           do
             printf '%s\n' "${entries}" | grep -Fxq "${required}"
           done
+      - name: Build and verify Arch/Manjaro package
+        shell: bash
+        run: |
+          set -euo pipefail
+          archives=(dist/native/clash-club-*-linux-x86_64.tar.gz)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "Expected exactly one Linux archive, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          archive="${archives[0]}"
+          base=$(basename "${archive}")
+          ver="${base#clash-club-}"
+          ver="${ver%-linux-x86_64.tar.gz}"
+          pkg_name="clash-club-${ver}-1-x86_64.pkg.tar.zst"
+          stage=$(mktemp -d "${RUNNER_TEMP}/arch-pkg.XXXXXX")
+          trap 'rm -rf "${stage}"' EXIT
+          cp native/linux/PKGBUILD native/linux/clash-club.install "${archive}" "${stage}/"
+          docker run --rm \
+            -e "CLASH_CLUB_VERSION=${ver}" \
+            -e "PKG_NAME=${pkg_name}" \
+            -e "OUT_UID=$(id -u)" \
+            -e "OUT_GID=$(id -g)" \
+            -v "${stage}:/work" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              useradd -m builder
+              mkdir -p /tmp/build
+              cp /work/PKGBUILD /work/clash-club.install /work/*.tar.gz /tmp/build/
+              chown -R builder:builder /tmp/build
+              cd /tmp/build
+              runuser -u builder -- env \
+                CLASH_CLUB_VERSION="${CLASH_CLUB_VERSION}" \
+                PKGEXT=".pkg.tar.zst" \
+                BUILDDIR="/tmp/build" \
+                SRCDEST="/tmp/build" \
+                PKGDEST="/tmp/build" \
+                makepkg --nodeps --clean
+              pkg="/tmp/build/${PKG_NAME}"
+              test -f "${pkg}"
+              entries=$(bsdtar -tf "${pkg}")
+              for required in \
+                ".PKGINFO" \
+                ".INSTALL" \
+                "usr/bin/clash-club" \
+                "usr/lib/clash-club/clash-club" \
+                "usr/lib/clash-club/resources/sidecar/concord" \
+                "usr/lib/clash-club/resources/sidecar/libconcord_tsnet.so" \
+                "usr/share/applications/org.clash.club.desktop" \
+                "usr/share/icons/hicolor/512x512/apps/org.clash.club.png"
+              do
+                printf "%s\n" "${entries}" | grep -Fxq "${required}"
+              done
+              cp "${pkg}" "/work/${PKG_NAME}"
+              chown "${OUT_UID}:${OUT_GID}" "/work/${PKG_NAME}"
+            '
+          cp "${stage}/${pkg_name}" "dist/native/${pkg_name}"
+          (cd dist/native && sha256sum "${pkg_name}" > "${pkg_name}.sha256" && sha256sum -c "${pkg_name}.sha256")
       - name: Upload standalone archive
         if: github.event_name != 'push' || github.ref_type != 'tag'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/native/*-linux-x86_64.tar.gz
+          archive: false
+          if-no-files-found: error
+      - name: Upload standalone Arch/Manjaro package
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/native/*-x86_64.pkg.tar.zst
           archive: false
           if-no-files-found: error
       - name: Upload release files
@@ -195,6 +259,8 @@ jobs:
           path: |
             dist/native/*-linux-x86_64.tar.gz
             dist/native/*-linux-x86_64.tar.gz.sha256
+            dist/native/*-x86_64.pkg.tar.zst
+            dist/native/*-x86_64.pkg.tar.zst.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -229,7 +295,8 @@ jobs:
           $installer = "$winBase-setup.exe"
           $winZip = "$winBase.zip"
           $linuxArchive = "clash-club-$ver-linux-x86_64.tar.gz"
-          $releaseFiles = @($installer, $winZip, $linuxArchive)
+          $archPkg = "clash-club-$ver-1-x86_64.pkg.tar.zst"
+          $releaseFiles = @($installer, $winZip, $linuxArchive, $archPkg)
           $assets = @()
           foreach ($file in $releaseFiles) {
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -238,10 +305,14 @@ jobs:
             }
             if ($file.EndsWith('.tar.gz')) {
               tar -tzf "$file" | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "Invalid package: $file" }
+            } elseif ($file.EndsWith('.pkg.tar.zst')) {
+              $magic = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file))[0..3]
+              if (($magic -join ',') -ne '40,181,47,253') { throw "Invalid zstd package: $file" }
             } else {
               7z t "$file"
+              if ($LASTEXITCODE -ne 0) { throw "Invalid package: $file" }
             }
-            if ($LASTEXITCODE -ne 0) { throw "Invalid package: $file" }
             $assets += $file, "$file.sha256"
           }
           $commit = gh api "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_REF" --jq .sha
@@ -289,11 +360,35 @@ jobs:
 
           $notes = @"
           - [下载 Windows x64 安装程序]($repo/releases/download/$tag/$installer)（[免安装 / 应用内更新 ZIP]($repo/releases/download/$tag/$winZip)）
-          - [下载 Linux x64 压缩包]($repo/releases/download/$tag/$linuxArchive)（解压运行或用于应用内更新；Arch Linux 可配合 ``nub run build:arch`` 构建 ``.pkg.tar.zst``）
+          - [下载 Linux x64 压缩包]($repo/releases/download/$tag/$linuxArchive)（解压运行，支持应用内自动更新）
+          - [下载 Arch / Manjaro x64 安装包]($repo/releases/download/$tag/$archPkg)（含桌面菜单与 TUN 权限）
 
           双击安装程序或解压即可运行 Clash Club，内置 Concord。升级前请从托盘退出旧版。
           所有发布包均附同名 SHA-256 校验文件及统一的 Ed25519 签名清单（``release-manifest.json`` / ``.sig``）。
           macOS 等暂无 CI 预编译包的平台可拉取标签 ``$tag`` 自行编译：[安装与编译指南]($repo/blob/$env:GITHUB_SHA/native/README.md)
+
+          ### Linux 安装与运行
+
+          **Arch / Manjaro（推荐，含桌面快捷方式与 TUN 权限；升级请下载新版重新执行）：**
+
+          ``````bash
+          sudo pacman -U $archPkg
+          ``````
+
+          **通用 Linux（解压到用户可写目录运行，支持应用内自动更新）：**
+
+          ``````bash
+          # 安装运行依赖（Debian / Ubuntu）
+          sudo apt install libgtk-4-1 libglib2.0-0t64 libcap2-bin
+          # 安装运行依赖（Arch / Manjaro）
+          sudo pacman -S --needed gtk4 glib2 libcap
+
+          tar -xzf $linuxArchive
+          cd "Clash Club"
+          ./clash-club
+          # 如需免密开启 TUN（可选）
+          sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw=+ep "./resources/sidecar/concord"
+          ``````
 
           ### $rangeTitle
           $skippedNote
