@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::plugins::{
     BadgeTone, NodePlugin, NodePluginResult, PluginAction, ProviderPlugin, ProviderStatus,
 };
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
+use nsh_core::file_dialog::FileFilter;
 use std::sync::Arc;
 
 fn pick_file(
@@ -13,11 +13,11 @@ fn pick_file(
     send: impl FnOnce(std::path::PathBuf) + 'static,
 ) {
     spawn(async move {
-        let dialog = OpenDialog::files()
+        if let Ok(Some(path)) = file_dialog()
             .title(title)
-            .filter(FileFilter::new(ext, [ext]));
-        if let Ok(Some(paths)) = pick_paths(dialog).await
-            && let Some(path) = paths.into_iter().next()
+            .filter(FileFilter::new(ext, [ext]))
+            .open_file()
+            .await
         {
             send(path);
         }

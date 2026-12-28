@@ -8,8 +8,8 @@ use std::{env, fs, path::PathBuf, process::Command, time::Duration};
 fn theme_shop(app: &mut Headless) -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let plugin = dir.path().join("tidal.theme.js");
-    app.on_pick_save_path(Some(plugin.clone()))?;
-    app.on_pick_paths(vec![plugin.clone()])?;
+    app.on_save_dialog(Some(plugin.clone()))?;
+    app.on_open_dialog(vec![plugin.clone()])?;
     app.press("label:主题商店")?;
     app.wait_for("label:预览主题 日落橘猫")?;
     app.press("label:预览主题 日落橘猫")?;
@@ -328,7 +328,7 @@ fn native_desktop() -> Result<(), String> {
     let files = tempfile::tempdir().unwrap();
     let script = files.path().join("independent.theme.js");
     fs::write(&script, include_str!("../themes/minimal.theme.js")).unwrap();
-    app.on_pick_paths(vec![script])?;
+    app.on_open_dialog(vec![script])?;
     app.press("label:主题商店")?;
     app.wait_for("导入 JS 插件")?;
     app.press("导入 JS 插件")?;

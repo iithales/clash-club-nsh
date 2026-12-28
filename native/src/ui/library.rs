@@ -1,7 +1,6 @@
 mod preview;
 use super::*;
 use crate::{config::aggregate::is_aggregate, storage};
-use nsh_core::file_dialog::{OpenDialog, SaveDialog};
 pub(super) use preview::Preview;
 use std::{
     cell::RefCell,
@@ -36,18 +35,15 @@ pub(super) fn pick(
     folder: bool,
     done: impl FnOnce(PathBuf) + 'static,
 ) {
-    let dialog = if folder {
-        OpenDialog::folders()
-    } else {
-        OpenDialog::files()
-    };
     spawn(async move {
-        match pick_paths(dialog.title(title)).await {
-            Ok(Some(paths)) => {
-                if let Some(path) = paths.into_iter().next() {
-                    done(path)
-                }
-            }
+        let dialog = file_dialog().title(title);
+        let result = if folder {
+            dialog.open_folder().await
+        } else {
+            dialog.open_file().await
+        };
+        match result {
+            Ok(Some(path)) => done(path),
             Ok(None) => {}
             Err(e) => s.error(e),
         }
@@ -56,7 +52,12 @@ pub(super) fn pick(
 
 pub(super) fn save_as(s: State, name: &'static str, done: impl FnOnce(PathBuf) + 'static) {
     spawn(async move {
-        match pick_save_path(SaveDialog::new().title("另存为新文件").file_name(name)).await {
+        match file_dialog()
+            .title("另存为新文件")
+            .file_name(name)
+            .save_file()
+            .await
+        {
             Ok(Some(p)) => done(p),
             Ok(None) => {}
             Err(e) => s.error(e),
@@ -69,7 +70,11 @@ pub(super) fn backup(s: State) {
         let filename = chrono::Local::now()
             .format("Clash-Club-%Y-%m-%d-%H%M%S.zip")
             .to_string();
-        match pick_save_path(SaveDialog::new().title("保存配置备份").file_name(filename)).await
+        match file_dialog()
+            .title("保存配置备份")
+            .file_name(filename)
+            .save_file()
+            .await
         {
             Ok(Some(p)) => s.send(Action::Backup(p)),
             Ok(None) => {}

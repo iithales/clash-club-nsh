@@ -1,6 +1,6 @@
 ---
 name: clash-club-theme
-description: Write, customize, and hot-reload native JavaScript themes for Clash Club (NSH 0.10.1 desktop client). Use when asked to create, edit, restyle, or debug a Clash Club `.theme.js` file.
+description: Write, customize, and hot-reload native JavaScript themes for Clash Club (NSH 0.11.1 desktop client). Use when asked to create, edit, restyle, or debug a Clash Club `.theme.js` file.
 ---
 
 # Clash Club Theme Authoring Skill

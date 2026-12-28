@@ -10,7 +10,7 @@ mod services;
 mod thumbnail;
 use super::*;
 use crate::themes::{BUILTINS, Destination, EXAMPLES, Example, Plot, Plugin, Preferences, Store};
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::file_dialog::FileFilter;
 use std::sync::Arc;
 
 pub(super) use dashboard::overview;
@@ -180,20 +180,18 @@ fn choose_file(s: State, export: Option<Example>) {
     spawn(async move {
         let filter = FileFilter::new("JavaScript 主题", ["js"]);
         let path = if let Some(example) = export {
-            pick_save_path(
-                SaveDialog::new()
-                    .title("保存主题插件示例")
-                    .file_name(example.filename())
-                    .filter(filter),
-            )
-            .await
-        } else {
-            let dialog = OpenDialog::files()
-                .title("选择可信的 JavaScript 主题插件")
-                .filter(filter);
-            pick_paths(dialog)
+            file_dialog()
+                .title("保存主题插件示例")
+                .file_name(example.filename())
+                .filter(filter)
+                .save_file()
                 .await
-                .map(|paths| paths?.into_iter().next())
+        } else {
+            file_dialog()
+                .title("选择可信的 JavaScript 主题插件")
+                .filter(filter)
+                .open_file()
+                .await
         };
         match path {
             Ok(Some(path)) => {
