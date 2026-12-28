@@ -307,14 +307,10 @@ pub(super) struct Worker {
     id: u64,
     queue: Option<mpsc::UnboundedSender<(Target, Option<Lookup>)>>,
     tasks: JoinSet<()>,
-    #[cfg(target_os = "macos")]
     last_path: Option<std::time::Instant>,
-    #[cfg(not(target_os = "macos"))]
-    last_path: Option<(std::time::Instant, [Option<IpAddr>; 2])>,
 }
 
 impl Worker {
-    #[cfg(target_os = "macos")]
     pub fn network_changed(&mut self) -> bool {
         if !super::network::path_changed() {
             return false;
@@ -327,29 +323,6 @@ impl Worker {
         }
         self.last_path = Some(std::time::Instant::now());
         true
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn network_changed(&mut self) -> bool {
-        if self
-            .last_path
-            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(10))
-        {
-            return false;
-        }
-        // UDP connect asks the OS for the source address without sending a datagram.
-        fn source(bind: &str, dest: &str) -> Option<IpAddr> {
-            let socket = std::net::UdpSocket::bind(bind).ok()?;
-            socket.connect(dest).ok()?;
-            Some(socket.local_addr().ok()?.ip())
-        }
-        let path = [
-            source("0.0.0.0:0", "192.0.2.1:443"),
-            source("[::]:0", "[2001:db8::1]:443"),
-        ];
-        self.last_path
-            .replace((std::time::Instant::now(), path))
-            .is_some_and(|(_, old)| old != path)
     }
 
     pub fn cancel(&mut self) {

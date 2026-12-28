@@ -10,7 +10,6 @@ pub mod maintenance;
 mod mcp;
 pub mod mesh;
 pub mod mitm;
-#[cfg(target_os = "macos")]
 mod network;
 pub mod plugins;
 pub mod portrait;

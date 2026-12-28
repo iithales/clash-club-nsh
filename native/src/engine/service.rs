@@ -146,9 +146,7 @@ pub(super) struct Service {
     actions: mpsc::Receiver<Command>,
     barrier: Option<Command>,
     shutdown: Option<watch::Receiver<bool>>,
-    #[cfg(target_os = "macos")]
     network_refresh_at: Option<tokio::time::Instant>,
-    #[cfg(target_os = "macos")]
     last_network_refresh: Option<tokio::time::Instant>,
     pending_proxy: Option<Arc<Lease>>,
     tun_override: Option<bool>,
@@ -264,9 +262,7 @@ impl Service {
             actions: mpsc::channel(1).1,
             barrier: None,
             shutdown: None,
-            #[cfg(target_os = "macos")]
             network_refresh_at: None,
-            #[cfg(target_os = "macos")]
             last_network_refresh: None,
             pending_proxy: None,
             tun_override: None,
@@ -553,13 +549,12 @@ impl Service {
                     if self.listening() { self.portrait.save(&self.ws); }
                     self.scheduled();
                 },
-                _=audit.tick(),if self.live.is_some() || (cfg!(target_os = "macos") && (self.proxy.is_some() || self.process.is_some()))=>{
+                _=audit.tick(),if self.live.is_some() || self.process.is_some() || (cfg!(target_os = "macos") && self.proxy.is_some())=>{
                     #[cfg(target_os = "macos")]
                     if self.proxy.is_some() && super::network::disconnected() {
                         let result = self.reconnect_proxy().await;
                         self.respond(result).await;
                     }
-                    #[cfg(target_os = "macos")]
                     if self.process.is_some() {
                         const NETWORK_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
                         let now = tokio::time::Instant::now();
@@ -1131,12 +1126,9 @@ impl Service {
             .await?,
         );
         self.tun_override = tun;
-        #[cfg(target_os = "macos")]
-        {
-            // Drain any stale link-change flag accumulated while the core was stopped.
-            let _ = super::network::link_changed();
-            self.network_refresh_at = None;
-        }
+        // Drain any stale link-change flag accumulated while the core was stopped.
+        let _ = super::network::link_changed();
+        self.network_refresh_at = None;
         self.preview_config(&cfg);
         drop(cfg);
         self.dns_guarded = guarded;
@@ -1396,10 +1388,8 @@ impl Service {
 
     async fn stop(&mut self) -> Result<()> {
         #[cfg(target_os = "macos")]
-        {
-            super::network::set_background_active(false);
-            self.network_refresh_at = None;
-        }
+        super::network::set_background_active(false);
+        self.network_refresh_at = None;
         self.cancel_preview();
         self.cancel_tool().await;
         let job = self.geo.take();
@@ -2136,7 +2126,6 @@ impl Service {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     async fn handle_network_change(&mut self) {
         if !self.listening() {
             return;

@@ -28,12 +28,12 @@ unsafe extern "C" {
 
 static LOST: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn path_changed() -> bool {
+pub(in crate::engine) fn path_changed() -> bool {
     // SAFETY: the process-wide monitor returns an atomic flag by value.
     unsafe { ClubNetworkPathChanged() }
 }
 
-pub(super) fn link_changed() -> bool {
+pub(in crate::engine) fn link_changed() -> bool {
     #[cfg(not(test))]
     // SAFETY: the process-wide monitor returns an atomic flag by value.
     unsafe {
@@ -44,7 +44,7 @@ pub(super) fn link_changed() -> bool {
 }
 
 #[cfg(not(test))]
-pub(super) fn primary_interface() -> Option<String> {
+pub(in crate::engine) fn primary_interface() -> Option<String> {
     // SAFETY: returns NULL or a caller-owned strdup allocation.
     unsafe {
         let ptr = ClubPrimaryInterface();
@@ -57,11 +57,11 @@ pub(super) fn primary_interface() -> Option<String> {
     }
 }
 
-pub(super) fn disconnected() -> bool {
+pub(in crate::engine) fn disconnected() -> bool {
     LOST.swap(false, Ordering::AcqRel)
 }
 
-pub(super) fn set_background_active(active: bool) {
+pub(in crate::engine) fn set_background_active(active: bool) {
     #[cfg(not(test))]
     // SAFETY: manages a process-wide NSProcessInfo activity token on a serial queue.
     unsafe {
@@ -73,7 +73,7 @@ pub(super) fn set_background_active(active: bool) {
 
 static AUTH_CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
 
-pub(super) fn authorized() -> bool {
+pub(in crate::engine) fn authorized() -> bool {
     if !cfg!(test)
         && let Ok(guard) = AUTH_CACHE.lock()
         && let Some((value, at)) = *guard
@@ -91,7 +91,7 @@ pub(super) fn authorized() -> bool {
     value
 }
 
-pub(super) async fn ensure_service(interactive: bool) -> Result<()> {
+pub(in crate::engine) async fn ensure_service(interactive: bool) -> Result<()> {
     let status = tokio::task::spawn_blocking(move || {
         // SAFETY: both flags are passed by value. Tests cannot change registration.
         unsafe { ClubNetworkStatus(!cfg!(test), interactive && !cfg!(test)) }
@@ -121,7 +121,7 @@ fn decode(ptr: *mut c_char) -> Result<Value> {
     }
 }
 
-pub(super) async fn current() -> Result<Value> {
+pub(in crate::engine) async fn current() -> Result<Value> {
     tokio::task::spawn_blocking(|| {
         // SAFETY: read-only, returns a fresh allocation.
         decode(unsafe { ClubProxyRead() })
@@ -130,7 +130,7 @@ pub(super) async fn current() -> Result<Value> {
 }
 
 #[cfg(not(test))]
-pub(super) async fn apply(request: Value) -> Result<()> {
+pub(in crate::engine) async fn apply(request: Value) -> Result<()> {
     extern "C" fn lost() {
         LOST.store(true, Ordering::Release);
     }
