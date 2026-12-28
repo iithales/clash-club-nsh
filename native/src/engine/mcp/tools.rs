@@ -232,9 +232,24 @@ impl Service {
                     _ => std::sync::Arc::new(api.topology().await.map_err(|_| Error::Core)?),
                 };
                 if name == "list_proxy_groups" {
-                    return Ok(page(a,proxies.proxies.iter().filter(|(_,g)| !g.all.is_empty()).map(|(key,g)|json!({
-                        "name":key,"type":g.kind,"selected":g.now,"memberCount":g.all.len(),"hidden":g.hidden
-                    }))));
+                    return Ok(page(
+                        a,
+                        proxies
+                            .proxies
+                            .iter()
+                            .filter(|(key, g)| {
+                                !g.all.is_empty()
+                                    && !crate::engine::probe::is_internal_probe_group(key)
+                            })
+                            .map(|(key, g)| {
+                                json!({
+                                    "name":key,"type":g.kind,"selected":g.now,"memberCount":g.all.len(),"hidden":g.hidden
+                                })
+                            }),
+                    ));
+                }
+                if crate::engine::probe::is_internal_probe_group(group) {
+                    return Err(Error::NotFound);
                 }
                 let target = proxies
                     .proxies
@@ -242,15 +257,22 @@ impl Service {
                     .filter(|p| !p.all.is_empty())
                     .ok_or(Error::NotFound)?;
                 if name == "list_group_members" {
+                    let visible_members: Vec<&String> = target
+                        .all
+                        .iter()
+                        .filter(|n| !crate::engine::probe::is_internal_probe_group(n))
+                        .collect();
                     let (offset, limit) = pagination(a);
-                    let members = target.all.get(offset..).unwrap_or_default();
-                    let states = api
-                        .member_states(&members[..limit.min(members.len())])
-                        .await
-                        .map_err(|_| Error::Core)?;
+                    let slice: Vec<String> = visible_members
+                        .iter()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|s| (*s).clone())
+                        .collect();
+                    let states = api.member_states(&slice).await.map_err(|_| Error::Core)?;
                     return Ok(page(
                         a,
-                        target.all.iter().map(|n| {
+                        visible_members.into_iter().map(|n| {
                             let p = proxies.proxies.get(n);
                             let state = states.get(n);
                             json!({"name":n,"type":p.map(|p|&p.kind),"alive":state.map(|s|s.0),

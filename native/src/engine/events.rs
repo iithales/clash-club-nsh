@@ -120,6 +120,30 @@ pub enum Change {
     },
 }
 
+#[derive(Clone, Debug)]
+pub enum CustomServiceAction {
+    Save(super::probe::CustomServiceSpec),
+    Remove(String),
+    Toggle(String, bool),
+    Test {
+        ticket: u64,
+        spec: super::probe::CustomServiceSpec,
+        proxy: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum FilterGroupAction {
+    Save(super::filter::FilterGroupRule),
+    SaveAndRun(super::filter::FilterGroupRule),
+    Remove(String),
+    Toggle(String, bool),
+    ToggleGlobal(bool),
+    Run(String),
+    RunAll,
+    Cancel(Option<String>),
+}
+
 #[derive(Clone)]
 pub enum Action {
     ExportThemeExample(crate::themes::Example, PathBuf),
@@ -147,7 +171,7 @@ pub enum Action {
     ViewRoutes,
     ProxyStates(Vec<String>),
     Arrival(u32, String),
-    Probe(super::probe::Request),
+    Probe(super::probe::ServiceRequest),
     Refresh,
     Read(Document),
     ExportOverride(String, PathBuf),
@@ -179,27 +203,46 @@ pub enum Action {
     Maintain(super::maintenance::Maintenance),
     Tool(super::tools::Tool),
     Plugin(super::plugins::PluginAction),
+    CustomService(Box<CustomServiceAction>),
+    FilterGroup(Box<FilterGroupAction>),
     LocalHttp(super::mitm::capture::Command),
 }
 
 impl Action {
+    pub fn custom_service(action: CustomServiceAction) -> Self {
+        Self::CustomService(Box::new(action))
+    }
+
+    pub fn filter_group(action: FilterGroupAction) -> Self {
+        Self::FilterGroup(Box::new(action))
+    }
+
     pub fn quiet(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::View(_)
-                | Self::ViewRoutes
-                | Self::ProxyStates(_)
-                | Self::Purity { .. }
-                | Self::CancelPurity
-                | Self::ClearPurityCache
-                | Self::Arrival(..)
-                | Self::Probe(_)
-                | Self::Usage(_, _)
-                | Self::Read(_)
-                | Self::RuleOverrides { .. }
-                | Self::ConnectionRules { .. }
-                | Self::ForgetRemoval(_)
-        )
+            | Self::ViewRoutes
+            | Self::ProxyStates(_)
+            | Self::Purity { .. }
+            | Self::CancelPurity
+            | Self::ClearPurityCache
+            | Self::Arrival(..)
+            | Self::Probe(_)
+            | Self::Usage(_, _)
+            | Self::Read(_)
+            | Self::RuleOverrides { .. }
+            | Self::ConnectionRules { .. }
+            | Self::ForgetRemoval(_) => true,
+            Self::CustomService(action) => {
+                matches!(action.as_ref(), CustomServiceAction::Test { .. })
+            }
+            Self::FilterGroup(action) => matches!(
+                action.as_ref(),
+                FilterGroupAction::Run(_)
+                    | FilterGroupAction::RunAll
+                    | FilterGroupAction::Cancel(_)
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -250,7 +293,10 @@ pub enum Event {
     // Automatic groups can switch even without a visible selector.
     Routes(Option<super::api::RouteGroup>, u64),
     InvalidateProbes,
-    Probe(u64, super::probe::Target, super::probe::Report),
+    Probe(u64, super::probe::ServiceId, super::probe::Report),
+    CustomServices(Arc<Vec<super::probe::CustomServiceSpec>>),
+    CustomServiceTestResult(u64, Result<super::probe::Report, String>),
+    FilterGroups(Arc<super::filter::FilterGroupsSnapshot>),
     Rules(Arc<Vec<Rule>>),
     Providers(Arc<Vec<Provider>>),
     Summary(super::api::Summary),

@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
+#[allow(dead_code)]
 pub(super) fn check_stamp(reply: &Value, stamp: &Value) -> Result<()> {
     ensure!(
         stamp["running"] == true
@@ -16,6 +17,16 @@ pub(super) fn check_stamp(reply: &Value, stamp: &Value) -> Result<()> {
             && reply["epoch"] == stamp["epoch"]
             && reply["version"] == stamp["version"],
         "探测期间路由已变化，请重新探测"
+    );
+    Ok(())
+}
+
+/// Pinned-proxy probes only depend on the config reload/restart `epoch`, never
+/// on unrelated group selection bumps (`route_version`) from background probe slots.
+pub(super) fn check_pinned_stamp(reply: &Value, stamp: &Value) -> Result<()> {
+    ensure!(
+        stamp["running"] == true && stamp["epoch"].is_u64() && reply["epoch"] == stamp["epoch"],
+        "探测期间配置已重载，请重新探测"
     );
     Ok(())
 }
@@ -80,11 +91,11 @@ async fn run(rpc: &Rpc, proxy: &str, services: bool, urls: &[&str]) -> Result<St
         let items = array(&reply, "items");
         ensure!(!items.is_empty(), "内核没有返回服务检查结果");
         for row in items {
-            check_stamp(row, &stamp)?;
+            check_pinned_stamp(row, &stamp)?;
         }
         Ok(items.iter().map(service).collect::<Vec<_>>().join("\n"))
     } else {
-        check_stamp(&reply, &stamp)?;
+        check_pinned_stamp(&reply, &stamp)?;
         ensure!(reply["error"].is_null(), "未能通过指定代理获取出口 IP");
         let data = parse::ippure(string(&reply, "body")).context("出口服务未返回可识别的 IP")?;
         let ip = data.ip.context("未获得出口 IP")?;

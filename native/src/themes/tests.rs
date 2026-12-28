@@ -406,7 +406,7 @@ fn only_unmodified_sunset_gets_the_new_pages() -> Result<()> {
     let mut before_tint = compiler::compile(&sunset_140())?;
     let mut prefs = Preferences {
         order: before_tint.navigation(),
-        services: vec![Target::Google],
+        services: vec![ServiceId::Builtin(crate::engine::probe::Target::Google)],
         ..Default::default()
     };
     prefs.order.rotate_right(1);
@@ -700,6 +700,7 @@ fn service_layout_round_trips_and_only_accepts_builtin_services() -> Result<()> 
         "{items: ['github'], limit: 2}",
         "{items: ['github', 'github']}",
         "{items: ['exit']}",
+        "{items: ['custom:openai-api']}",
         "{items: ['https://example.org']}",
         "{columns: 0}",
         "{columns: 5}",
@@ -714,6 +715,45 @@ fn service_layout_round_trips_and_only_accepts_builtin_services() -> Result<()> 
         compiler::compile(&source.replace("ui.slot('node')", "ui.slot('node', {columns: 2})"))
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn preferences_preserve_custom_service_ids_across_save_and_load() -> Result<()> {
+    use crate::engine::probe::Target;
+    let dir = tempfile::tempdir()?;
+    let sunset = compiler::compile(Example::Sunset.source())?;
+    let custom_a = ServiceId::custom("openai-api")?;
+    let custom_b = ServiceId::custom("cursor_ide")?;
+    let prefs = Preferences {
+        services: vec![
+            custom_a.clone(),
+            ServiceId::Builtin(Target::Google),
+            custom_b.clone(),
+        ],
+        ..Default::default()
+    };
+    let store = Store::default().with_preferences(&sunset, prefs);
+    store.save(dir.path())?;
+    let loaded = Store::load(dir.path())?;
+    assert_eq!(loaded, store);
+    let saved_services = &loaded.preferences(loaded.active()).services;
+    assert_eq!(saved_services[0], custom_a);
+    assert_eq!(saved_services[1], ServiceId::Builtin(Target::Google));
+    assert_eq!(saved_services[2], custom_b);
+    assert_eq!(saved_services.len(), Target::SERVICES.len() + 2);
+
+    // Forward-compatible load of a saved JSON subset containing custom IDs and
+    // only a partial list of built-in targets appends missing built-ins cleanly.
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("themes.json"))?)?;
+    raw["preferences"][&sunset.id]["services"] = serde_json::json!(["custom:openai-api", "github"]);
+    std::fs::write(dir.path().join("themes.json"), serde_json::to_vec(&raw)?)?;
+    let migrated = Store::load(dir.path())?;
+    let order = &migrated.preferences(migrated.active()).services;
+    assert_eq!(order[0], custom_a);
+    assert_eq!(order[1], ServiceId::Builtin(Target::GitHub));
+    assert_eq!(order.len(), Target::SERVICES.len() + 1);
     Ok(())
 }
 

@@ -168,6 +168,10 @@ fn country(raw: &str) -> Option<String> {
     normalize_country_code(raw)
 }
 
+pub(crate) fn parse_public_ip(value: &str) -> Option<IpAddr> {
+    ip(value)
+}
+
 fn ip(value: &str) -> Option<IpAddr> {
     let addr = value.trim().parse::<IpAddr>().ok()?.to_canonical();
     let local = match addr {
@@ -364,6 +368,10 @@ pub(super) fn combine(observations: &[Report]) -> Report {
 }
 
 // Only inspect specific fields. Never render untrusted page text in the UI.
+pub(crate) fn json_string_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    field(body, key)
+}
+
 fn field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     let tail = body
         .split_once(&format!("\"{key}\""))?
@@ -422,6 +430,16 @@ pub(super) fn response(target: Target, status: u16, body: &str) -> Report {
             if r.ip.is_none() && r.country.is_none() {
                 r.support = Failed;
             }
+            if target == ChatGpt
+                && matches!(
+                    r.country.as_deref(),
+                    Some(
+                        "AF" | "BY" | "CN" | "CU" | "HK" | "IR" | "KP" | "MO" | "RU" | "SY" | "VE"
+                    )
+                )
+            {
+                r.support = Unsupported;
+            }
             if target == Claude
                 && matches!(
                     r.country.as_deref(),
@@ -465,7 +483,7 @@ pub(super) fn response(target: Target, status: u16, body: &str) -> Report {
                 .and_then(country);
             if matches!(
                 r.country.as_deref(),
-                Some("CN" | "RU" | "BY" | "CU" | "IR" | "KP" | "SY")
+                Some("CN" | "HK" | "MO" | "RU" | "BY" | "CU" | "IR" | "KP" | "SY")
             ) {
                 r.support = Unsupported;
             } else if r.country.is_some() {

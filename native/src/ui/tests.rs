@@ -2844,7 +2844,7 @@ fn traffic_cards_only_count_the_current_core_session() -> Result<(), String> {
 
 #[component]
 fn ServicesFixture() -> impl IntoElement {
-    use crate::engine::probe::{Network, Report, Risk, Support, Target};
+    use crate::engine::probe::{Network, Report, Risk, ServiceId, Support, Target};
     let s = sunset_state();
     s.receive(Event::Speed(crate::engine::api::Speed {
         up: 6144,
@@ -2870,37 +2870,51 @@ fn ServicesFixture() -> impl IntoElement {
                 cycle += 1;
                 assert!(cycle <= 3, "unexpected dashboard refresh");
             }
-            if cycle == 1 && request.targets.contains(&Target::Google) {
-                assert_eq!(request.targets, &Target::SERVICES[4..]);
+            if cycle == 1
+                && request
+                    .targets
+                    .contains(&ServiceId::Builtin(Target::Google))
+            {
+                let expected: Vec<_> = Target::SERVICES[4..]
+                    .iter()
+                    .copied()
+                    .map(ServiceId::Builtin)
+                    .collect();
+                assert_eq!(request.targets, expected);
             }
             for t in request.targets {
-                let (region, ip, node, support) = match t {
-                    Target::Exit => ("JP", "192.0.2.8", "Example A", Support::Available),
-                    Target::ChatGpt if cycle > 1 => {
+                let (region, ip, node, support) = match t.as_builtin() {
+                    Some(Target::Exit) => ("JP", "192.0.2.8", "Example A", Support::Available),
+                    Some(Target::ChatGpt) if cycle > 1 => {
                         ("CA", "192.0.2.16", "Toronto", Support::Reachable)
                     }
-                    Target::ChatGpt => ("US", "198.51.100.12", "Seattle", Support::Reachable),
-                    Target::Claude => (
+                    Some(Target::ChatGpt) => ("US", "198.51.100.12", "Seattle", Support::Reachable),
+                    Some(Target::Claude) => (
                         "JP",
                         "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
                         "Tokyo · Example · long long long long name",
                         Support::Available,
                     ),
-                    Target::Gemini => ("SG", "203.0.113.32", "Singapore", Support::Restricted),
-                    Target::Discord => ("SG", "203.0.113.32", "Singapore", Support::Restricted),
-                    Target::Bilibili => ("HK", "192.0.2.90", "Hong Kong", Support::Reachable),
-                    Target::Google => ("", "", "Example A", Support::Available),
-                    Target::GitHub => ("HK", "192.0.2.90", "Unknown", Support::Reachable),
-                    Target::Antigravity => ("", "", "Isolated", Support::Reachable),
+                    Some(Target::Gemini) => {
+                        ("SG", "203.0.113.32", "Singapore", Support::Restricted)
+                    }
+                    Some(Target::Discord) => {
+                        ("SG", "203.0.113.32", "Singapore", Support::Restricted)
+                    }
+                    Some(Target::Bilibili) => ("HK", "192.0.2.90", "Hong Kong", Support::Reachable),
+                    Some(Target::Google) => ("", "", "Example A", Support::Available),
+                    Some(Target::GitHub) => ("HK", "192.0.2.90", "Unknown", Support::Reachable),
+                    Some(Target::Antigravity) => ("", "", "Isolated", Support::Reachable),
                     _ => ("", "", "", Support::Timeout),
                 };
+                let is_exit = t.is_exit();
                 let report = Report {
                     support,
                     country: (!region.is_empty()).then(|| region.to_owned()),
                     ip: ip.parse().ok(),
                     node: (!node.is_empty()).then(|| node.to_owned()),
-                    region: (t == Target::Exit).then(|| "Tokyo".into()),
-                    city: (t == Target::Exit).then(|| {
+                    region: is_exit.then(|| "Tokyo".into()),
+                    city: is_exit.then(|| {
                         if cycle == 1 {
                             "Tokyo"
                         } else {
@@ -2908,9 +2922,9 @@ fn ServicesFixture() -> impl IntoElement {
                         }
                         .into()
                     }),
-                    network: (t == Target::Exit).then_some(Network::Business),
-                    risk: (t == Target::Exit).then_some(Risk::IpPure(10)),
-                    secondary_ipv6: (t == Target::Exit).then(|| "2001:db8::2".parse().unwrap()),
+                    network: is_exit.then_some(Network::Business),
+                    risk: is_exit.then_some(Risk::IpPure(10)),
+                    secondary_ipv6: is_exit.then(|| "2001:db8::2".parse().unwrap()),
                     ..Report::default()
                 };
                 s.receive(Event::Probe(request.id, t, report));
@@ -3153,7 +3167,7 @@ fn sunset_shows_per_service_flags_addresses_and_refreshes_shared_results() -> Re
 
 #[component]
 fn ServiceLayoutFixture() -> impl IntoElement {
-    use crate::engine::probe::{Report, Risk, Support, Target};
+    use crate::engine::probe::{Report, Risk, ServiceId, Support, Target};
     let s = running_state();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("services.theme.js");
@@ -3195,9 +3209,9 @@ fn ServiceLayoutFixture() -> impl IntoElement {
             match batch {
                 1 => assert_eq!(
                     request.targets,
-                    [Exit, GitHub, YouTube, ChatGpt, Claude, Netflix]
+                    [Exit, GitHub, YouTube, ChatGpt, Claude, Netflix].map(ServiceId::Builtin)
                 ),
-                2 => assert_eq!(request.targets, [Spotify]),
+                2 => assert_eq!(request.targets, [ServiceId::Builtin(Spotify)]),
                 3 => assert_eq!(
                     request.targets,
                     [
@@ -3210,20 +3224,22 @@ fn ServiceLayoutFixture() -> impl IntoElement {
                         Disney,
                         Prime
                     ]
+                    .map(ServiceId::Builtin)
                 ),
                 4 => assert_eq!(
                     request.targets,
-                    [Exit, Google, GitHub, YouTube, ChatGpt, Spotify]
+                    [Exit, Google, GitHub, YouTube, ChatGpt, Spotify].map(ServiceId::Builtin)
                 ),
                 _ => panic!("redundant probes"),
             }
             for t in request.targets {
-                let tw = matches!(t, Exit | Spotify);
+                let tw = matches!(t.as_builtin(), Some(Exit | Spotify));
+                let is_exit = t.is_exit();
                 let report = Report {
                     support: Support::Reachable,
                     country: Some(if tw { "TW" } else { "JP" }.into()),
                     ip: Some(if tw { "192.0.2.1" } else { "192.0.2.2" }.parse().unwrap()),
-                    risk: (t == Exit).then_some(Risk::Estimated(if batch == 4 { 1 } else { 0 })),
+                    risk: is_exit.then_some(Risk::Estimated(if batch == 4 { 1 } else { 0 })),
                     ..Default::default()
                 };
                 s.receive(Event::Probe(request.id, t, report));
@@ -5077,5 +5093,785 @@ fn subscription_card_export_menu_and_redesigned_add_modal() -> Result<(), String
     app.wait_for("默认 UA · 每 60 分钟更新 · 直连下载")?;
     app.press("label:取消")?;
     app.wait_for_gone("role:dialog[添加订阅]", Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn custom_service_crud_reorder_node_modal_and_live_test_flow() -> Result<(), String> {
+    use crate::engine::{
+        events::CustomServiceAction,
+        plugins::{NodeExitInfo, NodePluginResult, NodeServiceItem},
+        probe::{CustomServiceSpec, Network, Report, Risk, ServiceId, Support, Target},
+    };
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Captured {
+        Save(String),
+        Test { ticket: u64, id: String },
+    }
+
+    static LOG: Mutex<Vec<Captured>> = Mutex::new(Vec::new());
+    LOG.lock().unwrap().clear();
+
+    #[component]
+    fn CustomServiceFlowFixture() -> impl IntoElement {
+        let s = sunset_state();
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        let handle = spawn(async move {
+            let mut stored: Vec<CustomServiceSpec> = Vec::new();
+            while let Some((action, ticket)) = actions.recv().await {
+                match action {
+                    Action::Probe(request) => {
+                        for target in request.targets {
+                            let report = match &target {
+                                ServiceId::Builtin(Target::Exit) => Report {
+                                    support: Support::Available,
+                                    country: Some("JP".into()),
+                                    region: Some("Tokyo".into()),
+                                    city: Some("Tokyo".into()),
+                                    ip: "192.0.2.8".parse().ok(),
+                                    network: Some(Network::Residential),
+                                    risk: Some(Risk::IpPure(12)),
+                                    node: Some("Example A".into()),
+                                    ..Report::default()
+                                },
+                                ServiceId::Custom(slug) if slug == "openai-api" => Report {
+                                    support: Support::Available,
+                                    country: Some("US".into()),
+                                    ip: "198.51.100.77".parse().ok(),
+                                    node: Some("Example A".into()),
+                                    delay_ms: Some(41),
+                                    status_code: Some(200),
+                                    ..Report::default()
+                                },
+                                _ => Report {
+                                    support: Support::Reachable,
+                                    country: Some("JP".into()),
+                                    ip: "192.0.2.9".parse().ok(),
+                                    node: Some("Example A".into()),
+                                    ..Report::default()
+                                },
+                            };
+                            s.receive(Event::Probe(request.id, target, report));
+                        }
+                    }
+                    Action::SaveThemes(store) => {
+                        s.receive(Event::Themes(store));
+                        if let Some(id) = ticket {
+                            s.receive(Event::Completed(id, Ok(())));
+                        }
+                    }
+                    Action::CustomService(cmd) => match *cmd {
+                        CustomServiceAction::Save(spec) => {
+                            LOG.lock().unwrap().push(Captured::Save(spec.id.clone()));
+                            if let Some(existing) = stored.iter_mut().find(|c| c.id == spec.id) {
+                                *existing = spec;
+                            } else {
+                                stored.push(spec);
+                            }
+                            s.receive(Event::CustomServices(Arc::new(stored.clone())));
+                            if let Some(id) = ticket {
+                                s.receive(Event::Completed(id, Ok(())));
+                            }
+                        }
+                        CustomServiceAction::Test {
+                            ticket: test_ticket,
+                            spec,
+                            ..
+                        } => {
+                            LOG.lock().unwrap().push(Captured::Test {
+                                ticket: test_ticket,
+                                id: spec.id,
+                            });
+                            s.receive(Event::CustomServiceTestResult(
+                                test_ticket,
+                                Ok(Report {
+                                    support: Support::Available,
+                                    country: Some("JP".into()),
+                                    ip: "198.51.100.88".parse().ok(),
+                                    delay_ms: Some(47),
+                                    status_code: Some(200),
+                                    detail: Some("ok-live".into()),
+                                    ..Report::default()
+                                }),
+                            ));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+
+        on_key("f7", move |_| {
+            s.panel.set(Some(Panel::NodePluginLoading {
+                plugin_id: crate::engine::plugins::node::BUILTIN_FULL.into(),
+                plugin_name: "节点状态检测".into(),
+                proxy: "Example A".into(),
+            }));
+            s.receive(Event::NodePluginResult(Arc::new(NodePluginResult {
+                plugin_id: crate::engine::plugins::node::BUILTIN_FULL.into(),
+                plugin_name: "节点状态检测".into(),
+                proxy: "Example A".into(),
+                title: "节点状态检测".into(),
+                badges: Vec::new(),
+                rows: Vec::new(),
+                exit: Some(NodeExitInfo {
+                    ip: "198.51.100.42".into(),
+                    secondary_ipv6: None,
+                    country: Some("US".into()),
+                    region: Some("California".into()),
+                    city: Some("San Jose".into()),
+                    network: Some(Network::Residential),
+                    risk: Some(Risk::IpPure(10)),
+                    operator: Some("Example ISP".into()),
+                    vpn: Some(false),
+                    proxy: Some(false),
+                    tor: Some(false),
+                    abuse: Some(false),
+                    listed: Some(false),
+                    delay_ms: 35,
+                    chains: "Example A".into(),
+                }),
+                services: vec![
+                    NodeServiceItem {
+                        service_id: ServiceId::Builtin(Target::ChatGpt),
+                        name: "ChatGPT".into(),
+                        custom: false,
+                        status_code: "available".into(),
+                        status_label: "可用".into(),
+                        region: "US".into(),
+                        ip: "198.51.100.42".into(),
+                        delay_ms: 52,
+                        detail: String::new(),
+                    },
+                    NodeServiceItem {
+                        service_id: ServiceId::Custom("openai-api".into()),
+                        name: "OpenAI API".into(),
+                        custom: true,
+                        status_code: "available".into(),
+                        status_label: "可用".into(),
+                        region: "US".into(),
+                        ip: String::new(),
+                        delay_ms: 63,
+                        detail: String::new(),
+                    },
+                ],
+            })));
+        });
+
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<CustomServiceFlowFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+
+    // 1. Open Services panel -> Custom tab -> starter presets appear -> add OpenAI API preset.
+    app.wait_for("label:查看全部服务")?;
+    app.press("label:查看全部服务")?;
+    app.wait_for("role:dialog[服务状态]")?;
+    app.press("label:自定义服务")?;
+    app.wait_for("尚未添加自定义服务")?;
+    app.wait_for("label:添加预设 OpenAI API")?;
+    app.wait_for("label:添加预设 Cursor")?;
+    app.press("label:添加预设 OpenAI API")?;
+    app.wait_for("text:custom:openai-api  ·  api.openai.com")?;
+    app.wait_for("声明式规则")?;
+
+    // 2. Open CustomServiceEditor -> run live Test -> verify report renders cleanly.
+    app.press("label:编辑自定义服务 OpenAI API")?;
+    app.wait_for("role:dialog[编辑自定义服务]")?;
+    app.wait_for("text:custom:openai-api")?;
+    app.press("label:测试探测")?;
+    app.wait_for("HTTP 200")?;
+    app.wait_for("47 ms")?;
+    app.wait_for("地区：JP")?;
+    app.wait_for("IP：198.51.100.88")?;
+    app.wait_for("诊断详情：ok-live")?;
+    app.press("label:返回")?;
+    app.wait_for("role:dialog[服务状态]")?;
+    app.wait_for("text:custom:openai-api  ·  api.openai.com")?;
+
+    // 3. Return to Status list -> verify custom service appears with 自定义 tag.
+    app.press("label:完成")?;
+    app.wait_for("label:排序与展示")?;
+    app.wait_for("text:OpenAI API")?;
+    app.wait_for("text:自定义")?;
+
+    // 4. Reorder -> promote OpenAI API into Overview top-4 -> close -> verify Overview tile.
+    app.press("label:排序与展示")?;
+    app.scroll("label:下移ChatGPT", px(400.))?;
+    app.wait_for("label:移入概览 OpenAI API")?;
+    app.press("label:移入概览 OpenAI API")?;
+    app.wait_for("label:移出概览 OpenAI API")?;
+    app.press("label:完成")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
+    app.wait_for("label:查看 OpenAI API 服务状态")?;
+    app.wait_for("🇺🇸  198.51.100.77")?;
+
+    // 5. Right-click NodePluginResult renders built-in + custom services in promoted user order.
+    app.press_key("f7")?;
+    app.wait_for("节点状态检测 · Example A")?;
+    app.wait_for("text:OpenAI API")?;
+    app.wait_for("text:ChatGPT")?;
+    app.wait_for("text:自定义")?;
+    app.wait_for("63 ms")?;
+    let custom_y = app
+        .screen()
+        .layout("role:dialog >> text:OpenAI API")?
+        .unwrap()
+        .bounds
+        .origin
+        .y;
+    let builtin_y = app
+        .screen()
+        .layout("role:dialog >> text:ChatGPT")?
+        .unwrap()
+        .bounds
+        .origin
+        .y;
+    assert!(
+        custom_y < builtin_y,
+        "promoted custom service should render ahead of ChatGPT: {custom_y:?} vs {builtin_y:?}"
+    );
+
+    let events = std::mem::take(&mut *LOG.lock().unwrap());
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Captured::Save(id) if id == "openai-api")),
+        "expected Save(openai-api), got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Captured::Test { id, .. } if id == "openai-api")),
+        "expected Test(openai-api), got {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), String> {
+    use crate::engine::{
+        events::FilterGroupAction,
+        filter::{
+            FilterGroupRule, FilterGroupStatusSnapshot, FilterGroupsSnapshot, FilterRunProgress,
+        },
+        probe::{ServiceId, Target, starter_presets},
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone)]
+    enum Captured {
+        Save(Box<FilterGroupRule>),
+        SaveAndRun(Box<FilterGroupRule>),
+        Cancel(Option<String>),
+        Run(String),
+    }
+
+    static LOG: Mutex<Vec<Captured>> = Mutex::new(Vec::new());
+    LOG.lock().unwrap().clear();
+
+    fn make_snapshot(
+        rule: &FilterGroupRule,
+        running: bool,
+        completed: usize,
+        total: usize,
+    ) -> Arc<FilterGroupsSnapshot> {
+        let mut statuses = BTreeMap::new();
+        statuses.insert(
+            rule.id.clone(),
+            FilterGroupStatusSnapshot {
+                rule_id: rule.id.clone(),
+                name: rule.name.clone(),
+                enabled: rule.enabled,
+                matched_count: 5,
+                matched_nodes: vec!["Example A".into(), "Example B".into()],
+                candidate_count: 12,
+                last_run_at: crate::config::now() - 120_000,
+                last_applied_at: crate::config::now() - 120_000,
+                last_error: None,
+                used_fallback: false,
+                progress: FilterRunProgress {
+                    running,
+                    completed,
+                    total,
+                },
+            },
+        );
+        Arc::new(FilterGroupsSnapshot {
+            enabled: true,
+            rules: vec![rule.clone()],
+            statuses,
+        })
+    }
+
+    #[component]
+    fn DynamicFilterUiFixture() -> impl IntoElement {
+        let s = running_state();
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        s.goto(Page::Plugins);
+
+        let cursor_preset = starter_presets()
+            .into_iter()
+            .find(|p| p.id == "cursor")
+            .unwrap();
+        s.receive(Event::CustomServices(Arc::new(vec![cursor_preset])));
+
+        let handle = spawn(async move {
+            while let Some((action, ticket)) = actions.recv().await {
+                if let Action::FilterGroup(cmd) = action {
+                    match *cmd {
+                        FilterGroupAction::Save(rule) => {
+                            LOG.lock()
+                                .unwrap()
+                                .push(Captured::Save(Box::new(rule.clone())));
+                            s.receive(Event::FilterGroups(make_snapshot(&rule, false, 0, 0)));
+                            if let Some(id) = ticket {
+                                s.receive(Event::Completed(id, Ok(())));
+                            }
+                        }
+                        FilterGroupAction::SaveAndRun(rule) => {
+                            LOG.lock()
+                                .unwrap()
+                                .push(Captured::SaveAndRun(Box::new(rule.clone())));
+                            s.receive(Event::FilterGroups(make_snapshot(&rule, false, 0, 0)));
+                            if let Some(id) = ticket {
+                                s.receive(Event::Completed(id, Ok(())));
+                            }
+                        }
+                        FilterGroupAction::Cancel(id) => {
+                            LOG.lock().unwrap().push(Captured::Cancel(id));
+                        }
+                        FilterGroupAction::Run(id) => {
+                            LOG.lock().unwrap().push(Captured::Run(id));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+
+        let rule_idle = FilterGroupRule::ai_clean_preset();
+        let rule_run_plugins = rule_idle.clone();
+        let rule_run_proxies = rule_idle.clone();
+
+        on_key("f6", move |_| {
+            s.receive(Event::FilterGroups(make_snapshot(
+                &rule_run_plugins,
+                true,
+                3,
+                12,
+            )));
+        });
+        on_key("f7", move |_| {
+            s.receive(Event::FilterGroups(make_snapshot(&rule_idle, false, 0, 0)));
+        });
+        on_key("f8", move |_| {
+            let mut groups = Proxies::default();
+            groups.proxies.insert(
+                "AI 严选".into(),
+                Proxy {
+                    kind: "Selector".into(),
+                    all: vec!["Example A".into(), "Example B".into()],
+                    now: "Example A".into(),
+                    ..Default::default()
+                },
+            );
+            groups.proxies.insert(
+                "Test group".into(),
+                Proxy {
+                    kind: "Selector".into(),
+                    all: vec!["Example A".into(), "Example B".into()],
+                    now: "Example A".into(),
+                    ..Default::default()
+                },
+            );
+            for name in ["Example A", "Example B"] {
+                groups.proxies.insert(
+                    name.into(),
+                    Proxy {
+                        kind: "AnyTLS".into(),
+                        udp: true,
+                        alive: Some(true),
+                        history: vec![Delay { delay: 55 }],
+                        ..Default::default()
+                    },
+                );
+            }
+            s.receive(Event::Proxies(Arc::new(groups)));
+        });
+        on_key("f9", move |_| {
+            s.receive(Event::FilterGroups(make_snapshot(
+                &rule_run_proxies,
+                true,
+                7,
+                12,
+            )));
+        });
+
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<DynamicFilterUiFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        760.,
+    );
+
+    // 1. Plugins page -> 覆写插件 tab -> 1-click AI 严选 preset dispatches SaveAndRun.
+    app.wait_for("label:覆写插件")?;
+    app.press("label:覆写插件")?;
+    app.wait_for("定时筛选代理组")?;
+    app.press("label:一键创建「AI 严选（不送中 + Gemini + ChatGPT + Claude）」")?;
+
+    // 2. Idle matched state renders matched count, summary, and row actions.
+    app.wait_for("5/12 匹配")?;
+    app.wait_for("label:立即筛选 AI 严选")?;
+    app.wait_for("label:查看筛选组 AI 严选")?;
+    app.wait_for("label:编辑筛选组 AI 严选")?;
+
+    // 3. Editor modal shows Google CN toggle, built-in + custom service chips,
+    //    advanced failed-recheck cooldown selector, and Save/SaveAndRun.
+    app.press("label:编辑筛选组 AI 严选")?;
+    app.wait_for("role:dialog[编辑定时筛选代理组]")?;
+    app.wait_for("role:switch[排除 Google 送中节点]")?;
+    app.wait_for("label:保存并筛选")?;
+    app.wait_for("label:保存")?;
+    app.scroll("label:代理组名称", px(320.))?;
+    app.wait_for("label:Cursor · 自定义")?;
+    app.scroll("label:Cursor · 自定义", px(640.))?;
+    app.wait_for("label:高级稳定性选项")?;
+    app.press("label:高级稳定性选项")?;
+    app.scroll("label:高级稳定性选项", px(360.))?;
+    app.wait_for("被过滤节点复查间隔")?;
+    app.wait_for("label:同普通缓存")?;
+    app.wait_for("label:1 天")?;
+    app.wait_for("label:3 天")?;
+    app.press("label:3 天")?;
+    app.press("label:保存")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
+
+    // 4. Running state in Plugins tab shows progress and Cancel button.
+    app.press_key("f6")?;
+    app.wait_for("筛选中 3/12")?;
+    app.press("label:取消筛选 AI 严选")?;
+
+    // 5. Switch back to idle -> jump to Proxies via [查看] -> inject AI 严选 into live Proxies.
+    app.press_key("f7")?;
+    app.wait_for("label:立即筛选 AI 严选")?;
+    app.press("label:查看筛选组 AI 严选")?;
+    app.wait_for("代理组与节点")?;
+    app.press_key("f8")?;
+    app.wait_for("定时筛选 · 命中 5")?;
+    app.wait_for("label:定时筛选代理组")?;
+    app.wait_for("label:立即筛选 AI 严选")?;
+    app.wait_for("label:编辑筛选规则 AI 严选")?;
+    app.press("label:立即筛选 AI 严选")?;
+
+    // Open Proxies toolbar popover and verify rule listing + actions.
+    app.press("label:定时筛选代理组")?;
+    app.wait_for("5/12 匹配")?;
+    app.wait_for("label:全部筛选")?;
+    app.wait_for("label:管理全部")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("label:管理全部", Duration::from_secs(1))?;
+
+    // Running state updates BOTH toolbar button and dynamic group header pill.
+    app.press_key("f9")?;
+    app.wait_for("筛选中 7/12")?;
+    app.wait_for("label:取消筛选 AI 严选")?;
+
+    let events = std::mem::take(&mut *LOG.lock().unwrap());
+    let saved = events
+        .iter()
+        .find_map(|e| match e {
+            Captured::SaveAndRun(rule) => Some(rule.as_ref()),
+            _ => None,
+        })
+        .expect("expected SaveAndRun");
+    assert_eq!(saved.name, "AI 严选");
+    assert!(saved.require_not_google_cn);
+    assert_eq!(saved.failed_recheck_minutes, 1440);
+    assert_eq!(
+        saved.services,
+        vec![
+            ServiceId::Builtin(Target::Gemini),
+            ServiceId::Builtin(Target::ChatGpt),
+            ServiceId::Builtin(Target::Claude),
+        ]
+    );
+    let edited = events
+        .iter()
+        .find_map(|e| match e {
+            Captured::Save(rule) => Some(rule.as_ref()),
+            _ => None,
+        })
+        .expect("expected Save after selecting 3 天 failed recheck");
+    assert_eq!(edited.failed_recheck_minutes, 4320);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Captured::Cancel(Some(id)) if id == "ai-clean")),
+        "expected Cancel(Some(ai-clean)), got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Captured::Run(id) if id == "ai-clean")),
+        "expected Run(ai-clean), got {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn managed_overrides_and_js_ctx_editor_integration() -> Result<(), String> {
+    use crate::{
+        config::OverrideScope,
+        engine::plugins::{
+            BUILTIN_DYNAMIC_FILTER, JS_OVERRIDE_CTX_TEMPLATE, ManagedOverrideInfo, OverridePlugin,
+            OverrideStage, PluginAction, PluginSnapshot,
+        },
+    };
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Captured {
+        Preview(String),
+        ToggleDynamicFilter(bool),
+        ToggleOverridePlugin(String, bool),
+        SetScope {
+            id: String,
+            profile: String,
+            scope: OverrideScope,
+        },
+    }
+
+    static LOG: Mutex<Vec<Captured>> = Mutex::new(Vec::new());
+    LOG.lock().unwrap().clear();
+
+    #[component]
+    fn ManagedOverridesFixture() -> impl IntoElement {
+        let s = running_state();
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+
+        let custom_plugin = OverridePlugin {
+            id: "override.ai-clean".into(),
+            name: "AI 自动分组插件".into(),
+            description: "基于只读探测缓存生成 AI 代理组".into(),
+            enabled: true,
+            stage: OverrideStage::Post,
+            global: false,
+            profile_ids: Vec::new(),
+            source: "defineOverridePlugin({ id: 'override.ai-clean', name: 'AI 自动分组插件', apply(c){ return c; } });".into(),
+        };
+        s.receive(Event::Plugins(Arc::new(PluginSnapshot {
+            node_plugins: crate::engine::plugins::node::builtins(),
+            override_plugins: vec![custom_plugin],
+            dynamic_filter_enabled: true,
+            managed_overrides: vec![
+                ManagedOverrideInfo {
+                    id: BUILTIN_DYNAMIC_FILTER.into(),
+                    name: "定时筛选代理组".into(),
+                    description: "内置动态筛选代理组覆写".into(),
+                    builtin: true,
+                    enabled: true,
+                    stage: OverrideStage::Pre,
+                    global: true,
+                    profile_ids: Vec::new(),
+                    summary: "2 个筛选组已启用".into(),
+                },
+                ManagedOverrideInfo {
+                    id: "override.ai-clean".into(),
+                    name: "AI 自动分组插件".into(),
+                    description: "基于只读探测缓存生成 AI 代理组".into(),
+                    builtin: false,
+                    enabled: true,
+                    stage: OverrideStage::Post,
+                    global: false,
+                    profile_ids: Vec::new(),
+                    summary: "未绑定订阅".into(),
+                },
+            ],
+            mesl_enabled: true,
+            ..Default::default()
+        })));
+        s.goto(Page::Overrides);
+
+        let handle = spawn(async move {
+            while let Some((action, _)) = actions.recv().await {
+                if let Action::Plugin(cmd) = action {
+                    match cmd {
+                        PluginAction::PreviewManagedOverride(id) => {
+                            LOG.lock().unwrap().push(Captured::Preview(id));
+                        }
+                        PluginAction::ToggleDynamicFilter(on) => {
+                            LOG.lock().unwrap().push(Captured::ToggleDynamicFilter(on));
+                        }
+                        PluginAction::ToggleOverridePlugin(id, on) => {
+                            LOG.lock()
+                                .unwrap()
+                                .push(Captured::ToggleOverridePlugin(id, on));
+                        }
+                        PluginAction::SetOverridePluginScope { id, profile, scope } => {
+                            LOG.lock()
+                                .unwrap()
+                                .push(Captured::SetScope { id, profile, scope });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+
+        // Populate JS + YAML overrides on demand and open their editors.
+        let mut draft = s.config().unwrap().draft();
+        let js_id = draft
+            .add(
+                Kind::Override,
+                json!({"name": "ScriptOverride", "ext": "js"}),
+                "function main(config) { return config; }\n".into(),
+            )
+            .unwrap();
+        let yaml_id = draft
+            .add(
+                Kind::Override,
+                json!({"name": "YamlOverride", "ext": "yaml"}),
+                "ipv6: false\n".into(),
+            )
+            .unwrap();
+        let with_files = Arc::new(draft.catalog);
+
+        let js_catalog = Arc::clone(&with_files);
+        let js_doc_id = js_id.clone();
+        on_key("f6", move |_| {
+            s.status.update(|st| {
+                st.as_mut().unwrap().config = Arc::clone(&js_catalog);
+            });
+            s.receive(Event::Editor(crate::engine::events::Editor {
+                document: Document::Override(js_doc_id.clone()),
+                text: "function main(config) { return config; }\n".into(),
+                revision: 1,
+            }));
+        });
+
+        let yaml_catalog = Arc::clone(&with_files);
+        let yaml_doc_id = yaml_id.clone();
+        on_key("f7", move |_| {
+            s.status.update(|st| {
+                st.as_mut().unwrap().config = Arc::clone(&yaml_catalog);
+            });
+            s.receive(Event::Editor(crate::engine::events::Editor {
+                document: Document::Override(yaml_doc_id.clone()),
+                text: "ipv6: false\n".into(),
+                revision: 1,
+            }));
+        });
+
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<ManagedOverridesFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        760.,
+    );
+
+    // 1. Even with 0 file overrides, 插件托管 renders BOTH built-in & custom override plugins.
+    app.wait_for("插件托管")?;
+    app.wait_for("定时筛选代理组")?;
+    app.wait_for("AI 自动分组插件")?;
+    app.wait_for("2 个筛选组已启用")?;
+    app.wait_for("还没有文件覆写")?;
+
+    // 2. Verify actions dispatch expected PluginAction variants.
+    app.press("label:查看生成 >> nth=0")?;
+    app.press("role:switch[切换 定时筛选代理组]")?;
+    app.press("role:switch[全局]")?;
+    app.press("label:应用")?;
+    app.press("role:switch[切换 AI 自动分组插件]")?;
+    app.settle();
+
+    let events = std::mem::take(&mut *LOG.lock().unwrap());
+    assert!(
+        events
+            .iter()
+            .any(|e| e == &Captured::Preview(BUILTIN_DYNAMIC_FILTER.into())),
+        "expected PreviewManagedOverride, got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e == &Captured::ToggleDynamicFilter(false)),
+        "expected ToggleDynamicFilter(false), got {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e == &Captured::ToggleOverridePlugin("override.ai-clean".into(), false)),
+        "expected ToggleOverridePlugin(false), got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Captured::SetScope {
+                id,
+                scope: OverrideScope::Global,
+                ..
+            } if id == "override.ai-clean"
+        )),
+        "expected SetOverridePluginScope(Global), got {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Captured::SetScope {
+                id,
+                profile,
+                scope: OverrideScope::Subscription,
+            } if id == "override.ai-clean" && !profile.is_empty()
+        )),
+        "expected SetOverridePluginScope(Subscription), got {events:?}"
+    );
+
+    // 3. JS override editor shows ctx API helper and inserts main(config, ctx) template.
+    app.press_key("f6")?;
+    app.wait_for("role:dialog[编辑配置]")?;
+    app.wait_for("label:ctx API 参考与代码片段")?;
+    app.press("label:ctx API 参考与代码片段")?;
+    app.wait_for(
+        "text:• ctx.probe.filter({ noGoogleCn: true, services: ['gemini', 'chatgpt', 'claude'], maxRisk: 40 })：返回匹配节点名数组",
+    )?;
+    app.press("label:插入 AI 筛选组模板")?;
+    assert_eq!(
+        app.screen().input_field_text("label:覆写配置")?,
+        Some(JS_OVERRIDE_CTX_TEMPLATE)
+    );
+    app.press("label:返回")?;
+    app.wait_for_gone("role:dialog[编辑配置]", Duration::from_secs(1))?;
+
+    // 4. YAML override editor does NOT show the JS ctx helper.
+    app.press_key("f7")?;
+    app.wait_for("role:dialog[编辑配置]")?;
+    app.wait_for("label:覆写配置")?;
+    assert!(!app.shows("label:ctx API 参考与代码片段"));
+    assert!(!app.shows("label:插入 AI 筛选组模板"));
+    app.press("label:返回")?;
     Ok(())
 }

@@ -22,7 +22,10 @@ const PAGES: [(Page, &str); 19] = [
         Page::Tailscale,
         "tailscale headscale 组网 前置代理 出口节点",
     ),
-    (Page::Plugins, "plugins 插件 节点插件 机场插件 cpx 右键探测"),
+    (
+        Page::Plugins,
+        "plugins 插件 节点插件 机场插件 cpx 右键探测 覆写插件 定时筛选 节点筛选",
+    ),
     (Page::Themes, "theme skin 外观 皮肤 插件 安装主题"),
     (Page::Settings, "settings 更新软件 WebDAV MCP"),
 ];
@@ -300,6 +303,23 @@ fn choices(s: State) -> Vec<Choice> {
         "wg 二维码",
         "",
         Box::new(move || s.wg()),
+    );
+    push(
+        create,
+        "新建定时筛选代理组",
+        "filter dynamic group 定时筛选 动态筛选 代理组 送中",
+        "",
+        Box::new(move || s.panel.set(Some(Panel::FilterGroupEditor(None)))),
+    );
+    push(
+        create,
+        "管理自定义服务探测",
+        "custom service probe 自定义服务 服务状态 探测",
+        "",
+        Box::new(move || {
+            s.services_tab.set(2);
+            s.panel.set(Some(Panel::Services));
+        }),
     );
     push(
         create,

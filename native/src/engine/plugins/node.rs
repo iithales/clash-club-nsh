@@ -5,7 +5,10 @@ use super::{
 use crate::{
     config::{array, string, subscription::read_body},
     engine::{
-        probe::{self, Network, Risk},
+        probe::{
+            self, CustomServiceStore, Network, NodeProbeResult, ProbePool, Report, Risk, ServiceId,
+            Support, Target,
+        },
         process::rpc::Rpc,
     },
 };
@@ -87,12 +90,8 @@ pub fn builtins() -> Vec<NodePlugin> {
 
 fn check_stamp(reply: &Value, stamp: &Value) -> Result<()> {
     ensure!(
-        stamp["running"] == true
-            && stamp["epoch"].is_u64()
-            && stamp["version"].is_u64()
-            && reply["epoch"] == stamp["epoch"]
-            && reply["version"] == stamp["version"],
-        "探测期间路由已变化，请重新探测"
+        stamp["running"] == true && stamp["epoch"].is_u64() && reply["epoch"] == stamp["epoch"],
+        "探测期间配置已重载，请重新探测"
     );
     Ok(())
 }
@@ -119,6 +118,49 @@ struct ExitProbe {
 }
 
 impl ExitProbe {
+    fn from_report(data: &Report, chains: String) -> Option<Self> {
+        let ip = data.ip?.to_string();
+        let country = data.country.clone().unwrap_or_else(|| "未知".into());
+        let mut loc = Vec::new();
+        if let Some(c) = &data.country {
+            loc.push(c.as_str());
+        }
+        if let Some(r) = &data.region
+            && data.country.as_deref() != Some(r.as_str())
+        {
+            loc.push(r.as_str());
+        }
+        if let Some(c) = &data.city
+            && !loc.contains(&c.as_str())
+        {
+            loc.push(c.as_str());
+        }
+        let location = if loc.is_empty() {
+            "未知".into()
+        } else {
+            loc.join(" · ")
+        };
+        Some(Self {
+            ip,
+            secondary_ipv6: data.secondary_ipv6.map(|ip| ip.to_string()),
+            location,
+            country,
+            country_code: data.country.clone(),
+            region_name: data.region.clone(),
+            city_name: data.city.clone(),
+            network: data.network,
+            risk: data.risk,
+            operator: data.operator.clone(),
+            vpn: data.vpn,
+            proxy: data.proxy,
+            tor: data.tor,
+            abuse: data.abuse,
+            listed: data.listed,
+            delay_ms: i64::from(data.delay_ms.unwrap_or_default()),
+            chains,
+        })
+    }
+
     fn to_info(&self) -> NodeExitInfo {
         NodeExitInfo {
             ip: self.ip.clone(),
@@ -152,14 +194,80 @@ struct ServiceProbeItem {
 
 impl ServiceProbeItem {
     fn to_item(&self) -> NodeServiceItem {
+        let service_id =
+            ServiceId::parse_lenient(&self.name).unwrap_or(ServiceId::Builtin(Target::Google));
         NodeServiceItem {
+            custom: service_id.is_custom(),
+            service_id,
             name: self.name.clone(),
             status_code: self.status_code.clone(),
             status_label: self.status_label.clone(),
             region: self.region.clone(),
             ip: self.ip.clone(),
             delay_ms: self.delay_ms,
+            detail: String::new(),
         }
+    }
+}
+
+fn service_item_from_report(
+    id: &ServiceId,
+    custom_store: &CustomServiceStore,
+    report: &Report,
+) -> NodeServiceItem {
+    let region = report.country.clone().unwrap_or_default();
+    let detail = report.detail.clone().unwrap_or_default();
+    let is_google_cn = detail == "google-cn"
+        || (matches!(
+            id,
+            ServiceId::Builtin(Target::Gemini | Target::YouTube | Target::Antigravity)
+        ) && region.eq_ignore_ascii_case("CN"));
+    let (status_code, status_label) = match report.support {
+        Support::Available => ("available", "可用"),
+        Support::Reachable => {
+            if matches!(
+                id,
+                ServiceId::Builtin(Target::GitHub | Target::Google | Target::Antigravity)
+            ) {
+                ("available", "可用")
+            } else {
+                ("reachable", "可达")
+            }
+        }
+        Support::Restricted => match detail.as_str() {
+            "originals-only" => ("originals-only", "仅自制"),
+            "disallowed-isp" => ("disallowed-isp", "受限"),
+            _ => ("restricted", "受限"),
+        },
+        Support::Unsupported => {
+            if is_google_cn {
+                ("unsupported-region", "已送中")
+            } else if detail == "blocked" {
+                ("blocked", "不支持")
+            } else {
+                ("unsupported-region", "不支持")
+            }
+        }
+        Support::Timeout => ("timeout", "超时"),
+        Support::Failed => ("failed", "失败"),
+    };
+    let name = match id {
+        ServiceId::Builtin(target) => target.id_str().to_owned(),
+        ServiceId::Custom(slug) => custom_store
+            .find_by_slug(slug)
+            .map(|spec| spec.name.clone())
+            .unwrap_or_else(|| slug.clone()),
+    };
+    NodeServiceItem {
+        service_id: id.clone(),
+        name,
+        custom: id.is_custom(),
+        status_code: status_code.into(),
+        status_label: status_label.into(),
+        region,
+        ip: report.ip.map(|v| v.to_string()).unwrap_or_default(),
+        delay_ms: i64::from(report.delay_ms.unwrap_or_default()),
+        detail,
     }
 }
 
@@ -468,16 +576,54 @@ fn google_region_and_antigravity(
             ("failed", "失败")
         };
         Some(NodeServiceItem {
+            service_id: ServiceId::Builtin(Target::Antigravity),
             name: "antigravity".into(),
+            custom: false,
             status_code: status_code.into(),
             status_label: status_label.into(),
             region: google_region,
             ip: String::new(),
             delay_ms,
+            detail: if is_cn {
+                "google-cn".into()
+            } else {
+                String::new()
+            },
         })
     };
 
     (badge, antigravity)
+}
+
+fn node_service_badges_and_rows(
+    items: &[NodeServiceItem],
+    badges: &mut Vec<Badge>,
+    rows: &mut Vec<(String, String)>,
+) {
+    let ok = items
+        .iter()
+        .filter(|i| i.status_code == "available")
+        .count();
+    badges.push(Badge {
+        label: format!("可用 {ok}/{}", items.len()),
+        tone: if ok * 2 >= items.len() {
+            BadgeTone::Good
+        } else if ok > 0 {
+            BadgeTone::Warn
+        } else {
+            BadgeTone::Danger
+        },
+    });
+    for item in items {
+        let mut parts = vec![item.status_label.clone()];
+        if !item.region.is_empty() {
+            parts.push(item.region.clone());
+        }
+        if item.delay_ms > 0 {
+            parts.push(format!("{} ms", item.delay_ms));
+        }
+        rows.push((item.name.clone(), parts.join(" · ")));
+    }
 }
 
 pub async fn run(
@@ -486,9 +632,89 @@ pub async fn run(
     proxy: &str,
     proxy_port: Option<u16>,
 ) -> Result<NodePluginResult> {
+    run_with_context(
+        rpc,
+        None,
+        plugin,
+        proxy,
+        proxy_port,
+        &CustomServiceStore::default(),
+    )
+    .await
+    .map(|(res, _)| res)
+}
+
+/// Unified right-click node probe execution. When `pool` is provided, executes
+/// built-in + enabled custom services concurrently through a leased authenticated
+/// loopback probe slot and returns the raw `NodeProbeResult` so callers can persist
+/// it straight into `NodeProbeCache`.
+pub async fn run_with_context(
+    rpc: &Rpc,
+    pool: Option<&ProbePool>,
+    plugin: &NodePlugin,
+    proxy: &str,
+    proxy_port: Option<u16>,
+    custom_store: &CustomServiceStore,
+) -> Result<(NodePluginResult, Option<NodeProbeResult>)> {
     ensure!(!proxy.trim().is_empty(), "请选择有效的代理节点");
     match plugin.id.as_str() {
         BUILTIN_FULL => {
+            if let Some(pool) = pool {
+                let mut targets = ServiceId::builtin_services();
+                for spec in custom_store.enabled() {
+                    targets.push(spec.service_id());
+                }
+                let probe_res = pool
+                    .probe_node_services(rpc, proxy, &targets, custom_store, true)
+                    .await?;
+                let mut badges = Vec::new();
+                let mut rows = Vec::new();
+                let exit_info = match probe_res
+                    .exit
+                    .as_ref()
+                    .and_then(|r| ExitProbe::from_report(r, proxy.to_owned()))
+                {
+                    Some(exit) => {
+                        exit_badges_and_rows(&exit, &mut badges, &mut rows);
+                        Some(exit.to_info())
+                    }
+                    None => {
+                        rows.push(("出口探测".into(), "失败（未能获取出口 IP）".into()));
+                        None
+                    }
+                };
+                let services: Vec<NodeServiceItem> = targets
+                    .iter()
+                    .filter_map(|id| {
+                        probe_res
+                            .services
+                            .get(id)
+                            .map(|report| service_item_from_report(id, custom_store, report))
+                    })
+                    .collect();
+                if !services.is_empty() {
+                    node_service_badges_and_rows(&services, &mut badges, &mut rows);
+                    let (geo_badge, _) =
+                        google_region_and_antigravity(exit_info.as_ref(), &services);
+                    if let Some(badge) = geo_badge {
+                        badges.insert(0, badge);
+                    }
+                }
+                ensure!(!rows.is_empty(), "节点状态检测未返回任何结果");
+                return Ok((
+                    NodePluginResult {
+                        plugin_id: plugin.id.clone(),
+                        plugin_name: plugin.name.clone(),
+                        proxy: proxy.to_owned(),
+                        title: plugin.name.clone(),
+                        badges,
+                        rows,
+                        exit: exit_info,
+                        services,
+                    },
+                    Some(probe_res),
+                ));
+            }
             let (exit_res, svc_res) =
                 tokio::join!(probe_exit(rpc, proxy), probe_services(rpc, proxy));
             let mut badges = Vec::new();
@@ -524,18 +750,21 @@ pub async fn run(
                 }
             }
             ensure!(!rows.is_empty(), "节点状态检测未返回任何结果");
-            Ok(NodePluginResult {
-                plugin_id: plugin.id.clone(),
-                plugin_name: plugin.name.clone(),
-                proxy: proxy.to_owned(),
-                title: plugin.name.clone(),
-                badges,
-                rows,
-                exit: exit_info,
-                services,
-            })
+            Ok((
+                NodePluginResult {
+                    plugin_id: plugin.id.clone(),
+                    plugin_name: plugin.name.clone(),
+                    proxy: proxy.to_owned(),
+                    title: plugin.name.clone(),
+                    badges,
+                    rows,
+                    exit: exit_info,
+                    services,
+                },
+                None,
+            ))
         }
-        _ => run_custom_script(rpc, plugin, proxy, proxy_port).await,
+        _ => run_custom_script(rpc, pool, plugin, proxy, proxy_port, custom_store).await,
     }
 }
 
@@ -791,21 +1020,114 @@ pub fn inspect_script(source: &str) -> Result<NodePlugin> {
 
 async fn run_custom_script(
     rpc: &Rpc,
+    pool: Option<&ProbePool>,
     plugin: &NodePlugin,
     proxy: &str,
     proxy_port: Option<u16>,
-) -> Result<NodePluginResult> {
+    custom_store: &CustomServiceStore,
+) -> Result<(NodePluginResult, Option<NodeProbeResult>)> {
     let want_exit = plugin.needs.iter().any(|n| n == "exit")
         || plugin
             .lookup
             .as_ref()
             .is_some_and(|l| l.url.contains("{ip}"));
     let want_services = plugin.needs.iter().any(|n| n == "services");
-    let exit_probe = if want_exit {
-        probe_exit(rpc, proxy).await.ok()
+
+    let mut cached_probe_result: Option<NodeProbeResult> = None;
+    let mut exit_probe: Option<ExitProbe> = None;
+    let mut services_val: Option<Value> = None;
+    let mut google_region: Option<String> = None;
+    let mut google_cn: Option<bool> = None;
+
+    if let Some(pool) = pool
+        && (want_exit || want_services)
+    {
+        let targets = if want_services {
+            let mut list = ServiceId::builtin_services();
+            for spec in custom_store.enabled() {
+                list.push(spec.service_id());
+            }
+            list
+        } else {
+            Vec::new()
+        };
+        if let Ok(res) = pool
+            .probe_node_services(rpc, proxy, &targets, custom_store, want_exit)
+            .await
+        {
+            exit_probe = res
+                .exit
+                .as_ref()
+                .and_then(|r| ExitProbe::from_report(r, proxy.to_owned()));
+            google_region = res.google_region.clone();
+            google_cn = res.google_cn;
+            if want_services {
+                let items: Vec<Value> = targets
+                    .iter()
+                    .filter_map(|id| {
+                        res.services.get(id).map(|report| {
+                            let item = service_item_from_report(id, custom_store, report);
+                            json!({
+                                "id": item.service_id.as_str(),
+                                "name": item.name,
+                                "custom": item.custom,
+                                "status": item.status_code,
+                                "label": item.status_label,
+                                "region": item.region,
+                                "delay": item.delay_ms,
+                                "ip": item.ip,
+                                "detail": item.detail,
+                            })
+                        })
+                    })
+                    .collect();
+                services_val = Some(Value::Array(items));
+            }
+            cached_probe_result = Some(res);
+        }
     } else {
-        None
-    };
+        if want_exit {
+            exit_probe = probe_exit(rpc, proxy).await.ok();
+        }
+        if want_services && let Ok(list) = probe_services(rpc, proxy).await {
+            let items: Vec<NodeServiceItem> = list.iter().map(ServiceProbeItem::to_item).collect();
+            for item in &items {
+                if item.name.eq_ignore_ascii_case("gemini") && !item.region.is_empty() {
+                    google_region = Some(item.region.to_ascii_uppercase());
+                    google_cn = Some(item.region.eq_ignore_ascii_case("CN"));
+                    break;
+                }
+            }
+            if google_region.is_none() {
+                for item in &items {
+                    if item.name.eq_ignore_ascii_case("youtube") && !item.region.is_empty() {
+                        google_region = Some(item.region.to_ascii_uppercase());
+                        google_cn = Some(item.region.eq_ignore_ascii_case("CN"));
+                        break;
+                    }
+                }
+            }
+            services_val = Some(Value::Array(
+                items
+                    .into_iter()
+                    .map(|i| {
+                        json!({
+                            "id": i.service_id.as_str(),
+                            "name": i.name,
+                            "custom": i.custom,
+                            "status": i.status_code,
+                            "label": i.status_label,
+                            "region": i.region,
+                            "delay": i.delay_ms,
+                            "ip": i.ip,
+                            "detail": i.detail,
+                        })
+                    })
+                    .collect(),
+            ));
+        }
+    }
+
     let exit_val = exit_probe.as_ref().map(|e| {
         json!({
             "ip": e.ip,
@@ -839,31 +1161,13 @@ async fn run_custom_script(
     } else {
         None
     };
-    let services_val = if want_services {
-        probe_services(rpc, proxy).await.ok().map(|list| {
-            Value::Array(
-                list.into_iter()
-                    .map(|i| {
-                        json!({
-                            "name": i.name,
-                            "status": i.status_code,
-                            "label": i.status_label,
-                            "region": i.region,
-                            "delay": i.delay_ms,
-                            "ip": i.ip,
-                        })
-                    })
-                    .collect(),
-            )
-        })
-    } else {
-        None
-    };
     let ctx = json!({
         "node": { "name": proxy },
         "exit": exit_val,
         "lookup": lookup_val,
         "services": services_val,
+        "googleRegion": google_region,
+        "googleCn": google_cn,
     });
     let source = plugin.source.clone();
     let out = tokio::task::spawn_blocking(move || eval_plugin_js(&source, Some(&ctx))).await??;
@@ -908,16 +1212,19 @@ async fn run_custom_script(
             Some((k.chars().take(40).collect(), v.chars().take(200).collect()))
         })
         .collect();
-    Ok(NodePluginResult {
-        plugin_id: plugin.id.clone(),
-        plugin_name: plugin.name.clone(),
-        proxy: proxy.to_owned(),
-        title,
-        badges,
-        rows,
-        exit: exit_probe.map(|e| e.to_info()),
-        services: Vec::new(),
-    })
+    Ok((
+        NodePluginResult {
+            plugin_id: plugin.id.clone(),
+            plugin_name: plugin.name.clone(),
+            proxy: proxy.to_owned(),
+            title,
+            badges,
+            rows,
+            exit: exit_probe.map(|e| e.to_info()),
+            services: Vec::new(),
+        },
+        cached_probe_result,
+    ))
 }
 
 fn eval_plugin_js(script: &str, ctx_input: Option<&Value>) -> Result<Value> {
@@ -1060,20 +1367,26 @@ defineNodePlugin({
         };
         let services = vec![
             NodeServiceItem {
+                service_id: ServiceId::Builtin(Target::Gemini),
                 name: "gemini".into(),
+                custom: false,
                 status_code: "unsupported-region".into(),
                 status_label: "已送中".into(),
                 region: "CN".into(),
                 ip: String::new(),
                 delay_ms: 500,
+                detail: "google-cn".into(),
             },
             NodeServiceItem {
+                service_id: ServiceId::Builtin(Target::Google),
                 name: "google".into(),
+                custom: false,
                 status_code: "available".into(),
                 status_label: "可用".into(),
                 region: String::new(),
                 ip: String::new(),
                 delay_ms: 300,
+                detail: String::new(),
             },
         ];
         let (badge, ag) = google_region_and_antigravity(Some(&exit), &services);

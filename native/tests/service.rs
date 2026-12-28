@@ -632,3 +632,657 @@ fn preview_handles_providers_without_loading_remote_data() -> Result<()> {
     assert!(p.proxies["Pending"].pending_members && p.proxies["Pending"].all.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn dynamic_filter_js_ctx_override_plugins_and_probe_pool_isolation() -> Result<()> {
+    use clash_club_native::{
+        config::{Document, OverrideScope, parse},
+        engine::{
+            events::{CustomServiceAction, FilterGroupAction},
+            filter::{
+                FilterGroupRule, FilterGroupRuntimeState, FilterGroupType, FilterStateStore,
+                GroupInsertPosition,
+            },
+            plugins::{BUILTIN_DYNAMIC_FILTER, PluginAction},
+            probe::{
+                NodeProbeCache, ProbePool, Report, Risk, SLOT_COUNT, ServiceId, Support, Target,
+                is_internal_probe_group, is_internal_probe_listener, starter_presets,
+            },
+            profiles::{ExportFormat, Request as ProfileRequest},
+        },
+    };
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let ws = Workspace::open(root.into())?;
+    let catalog = Catalog::load(&ws)?;
+    let mut draft = catalog.draft();
+    draft.catalog.app["autoStartCore"] = json!(false);
+
+    let provider_node = "JP `Pro` [1]+(v2)";
+    let bad_provider_node = "CN `Bad` (0)";
+    let main_profile = r#"
+proxies:
+  - {name: US-Clean, type: ss, server: us.example.invalid, port: 443, cipher: aes-128-gcm, password: p}
+  - {name: HK-CN, type: ss, server: hk.example.invalid, port: 443, cipher: aes-128-gcm, password: p}
+  - {name: JP-Slow, type: ss, server: jp.example.invalid, port: 443, cipher: aes-128-gcm, password: p}
+proxy-providers:
+  sub-nodes:
+    type: inline
+    payload:
+      - {name: "JP `Pro` [1]+(v2)", type: ss, server: jp1.example.invalid, port: 443, cipher: aes-128-gcm, password: p}
+      - {name: "CN `Bad` (0)", type: ss, server: cn1.example.invalid, port: 443, cipher: aes-128-gcm, password: p}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [US-Clean, HK-CN, DIRECT]}
+rules:
+  - MATCH,Proxy
+"#;
+    let main_id = draft.add(Kind::Profile, json!({"name": "Main"}), main_profile.into())?;
+    let other_id = draft.add(
+        Kind::Profile,
+        json!({"name": "Other"}),
+        "proxies: [{name: OtherNode, type: ss, server: o.invalid, port: 443, cipher: aes-128-gcm, password: p}]\nrules: ['MATCH,DIRECT']\n".into(),
+    )?;
+
+    // Global JS override exercising sync read-only main(config, ctx) with ctx.probe.filter + ctx.plugins.
+    let js_override = r#"function main(config, ctx) {
+  if (!ctx || !ctx.probe || typeof ctx.probe.filter !== 'function') {
+    throw new Error('missing ctx.probe.filter');
+  }
+  const matched = ctx.probe.filter({
+    noGoogleCn: true,
+    services: ['gemini', 'chatgpt', 'claude', 'custom:cursor']
+  });
+  config['x-stage-order'] = Array.isArray(config['x-stage-order']) ? config['x-stage-order'] : [];
+  config['x-stage-order'].push('user');
+  config['x-ctx-meta'] = {
+    profileName: ctx.profile.name,
+    dynamicCount: ctx.plugins.dynamicGroups.length,
+    hasCursorService: ctx.probe.services.some(s => s.id === 'custom:cursor')
+  };
+  config['proxy-groups'] = config['proxy-groups'] || [];
+  config['proxy-groups'].push({
+    name: 'JS-AI',
+    type: 'select',
+    proxies: matched
+  });
+  config.rules = ['DOMAIN,ai.example.test,JS-AI'].concat(config.rules || []);
+  return config;
+}
+"#;
+    draft.add(
+        Kind::Override,
+        json!({"name": "JsCtxOverride", "ext": "js", "global": true}),
+        js_override.into(),
+    )?;
+    draft.save_indices(&catalog)?;
+    ws.stage(&draft.changes)?.commit()?;
+
+    // Pre-seed persistent NodeProbeCache and FilterStateStore for Main profile.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut cache = NodeProbeCache::default();
+    let ok_report = |country: &str| Report {
+        support: Support::Available,
+        country: Some(country.into()),
+        delay_ms: Some(45),
+        status_code: Some(200),
+        ..Report::default()
+    };
+    let exit_clean = Report {
+        support: Support::Available,
+        country: Some("US".into()),
+        ip: "198.51.100.10".parse().ok(),
+        risk: Some(Risk::IpPure(10)),
+        ..Report::default()
+    };
+    for node in ["US-Clean", provider_node] {
+        cache.record_exit(&main_id, node, &exit_clean, now_ms);
+        cache.record_delay(&main_id, node, 80, now_ms);
+        cache.record_google_geo(&main_id, node, Some("US".into()), Some(false), now_ms);
+        for sid in [
+            ServiceId::Builtin(Target::Gemini),
+            ServiceId::Builtin(Target::ChatGpt),
+            ServiceId::Builtin(Target::Claude),
+            ServiceId::Custom("cursor".into()),
+        ] {
+            cache.record_service(&main_id, node, sid, &ok_report("US"), now_ms);
+        }
+    }
+    // HK-CN is Google CN ("送中") and must be excluded by noGoogleCn: true.
+    cache.record_exit(&main_id, "HK-CN", &exit_clean, now_ms);
+    cache.record_google_geo(&main_id, "HK-CN", Some("CN".into()), Some(true), now_ms);
+    cache.record_service(
+        &main_id,
+        "HK-CN",
+        ServiceId::Builtin(Target::Gemini),
+        &Report {
+            support: Support::Unsupported,
+            country: Some("CN".into()),
+            ..Report::default()
+        },
+        now_ms,
+    );
+    for sid in [
+        ServiceId::Builtin(Target::ChatGpt),
+        ServiceId::Builtin(Target::Claude),
+        ServiceId::Custom("cursor".into()),
+    ] {
+        cache.record_service(&main_id, "HK-CN", sid, &ok_report("HK"), now_ms);
+    }
+    cache.save(&ws)?;
+
+    let mut filter_states = FilterStateStore::default();
+    let mut provider_nodes = BTreeMap::new();
+    provider_nodes.insert("sub-nodes".into(), vec![provider_node.to_owned()]);
+    filter_states.set(
+        &main_id,
+        "ai-clean",
+        FilterGroupRuntimeState {
+            matched_static: vec!["US-Clean".into()],
+            matched_provider_nodes: provider_nodes,
+            last_run_at: now_ms,
+            last_applied_at: now_ms,
+            last_candidate_count: 5,
+            ..Default::default()
+        },
+    );
+    filter_states.save(&ws)?;
+    drop(ws);
+
+    let (client, mut rx) = Client::start(root.into(), root.join("missing"))?;
+    status(&mut rx).await?;
+
+    // 1. Save custom service "cursor".
+    let cursor = starter_presets()
+        .into_iter()
+        .find(|p| p.id == "cursor")
+        .context("missing cursor preset")?;
+    client.send(Action::custom_service(CustomServiceAction::Save(cursor)))?;
+    loop {
+        match next(&mut rx).await? {
+            Event::CustomServices(list) if list.iter().any(|c| c.id == "cursor") => break,
+            Event::Failure(e) => anyhow::bail!("{e}"),
+            _ => {}
+        }
+    }
+
+    // 2. Save dynamic filter proxy group referencing built-ins + custom:cursor and attaching to Proxy.
+    let mut rule = FilterGroupRule::ai_clean_preset();
+    rule.group_type = FilterGroupType::Select;
+    rule.insert_position = GroupInsertPosition::Top;
+    rule.attach_to_groups = vec!["Proxy".into()];
+    rule.services.push(ServiceId::Custom("cursor".into()));
+    client.send(Action::filter_group(FilterGroupAction::Save(rule)))?;
+    loop {
+        match next(&mut rx).await? {
+            Event::FilterGroups(snap) if snap.rules.iter().any(|r| r.id == "ai-clean") => break,
+            Event::Failure(e) => anyhow::bail!("{e}"),
+            _ => {}
+        }
+    }
+
+    // 3. Import Pre & Post custom JS override plugins (with profile scoping on Post).
+    let pre_path = root.join("pre-stage.js");
+    std::fs::write(
+        &pre_path,
+        r#"defineOverridePlugin({
+  id: 'override.pre-stage',
+  name: '前置标记',
+  stage: 'pre',
+  apply(config) {
+    const groups = Array.isArray(config['proxy-groups']) ? config['proxy-groups'] : [];
+    config['x-pre-saw-dynamic'] = groups.some(g => g && g.name === 'AI 严选');
+    config['x-stage-order'] = ['pre'];
+    return config;
+  }
+});"#,
+    )?;
+    client.send(Action::Plugin(PluginAction::ImportOverridePlugin(pre_path)))?;
+    loop {
+        match next(&mut rx).await? {
+            Event::Plugins(snap)
+                if snap
+                    .override_plugins
+                    .iter()
+                    .any(|p| p.id == "override.pre-stage") =>
+            {
+                break;
+            }
+            Event::Failure(e) => anyhow::bail!("{e}"),
+            _ => {}
+        }
+    }
+
+    let post_path = root.join("post-stage.js");
+    std::fs::write(
+        &post_path,
+        r#"defineOverridePlugin({
+  id: 'override.post-stage',
+  name: '后置标记',
+  stage: 'post',
+  apply(config) {
+    config['x-stage-order'] = Array.isArray(config['x-stage-order']) ? config['x-stage-order'] : [];
+    config['x-stage-order'].push('post');
+    return config;
+  }
+});"#,
+    )?;
+    client.send(Action::Plugin(PluginAction::ImportOverridePlugin(
+        post_path,
+    )))?;
+    loop {
+        match next(&mut rx).await? {
+            Event::Plugins(snap)
+                if snap
+                    .override_plugins
+                    .iter()
+                    .any(|p| p.id == "override.post-stage") =>
+            {
+                break;
+            }
+            Event::Failure(e) => anyhow::bail!("{e}"),
+            _ => {}
+        }
+    }
+
+    // Restrict post-stage plugin to Main profile first.
+    client.send(Action::Plugin(PluginAction::SetOverridePluginScope {
+        id: "override.post-stage".into(),
+        profile: main_id.clone(),
+        scope: OverrideScope::Subscription,
+    }))?;
+    loop {
+        match next(&mut rx).await? {
+            Event::Plugins(snap)
+                if snap
+                    .override_plugins
+                    .iter()
+                    .find(|p| p.id == "override.post-stage")
+                    .is_some_and(|p| !p.global && p.profile_ids == vec![main_id.clone()]) =>
+            {
+                break;
+            }
+            Event::Failure(e) => anyhow::bail!("{e}"),
+            _ => {}
+        }
+    }
+
+    // 4. Preview managed dynamic filter override.
+    client.send(Action::Plugin(PluginAction::PreviewManagedOverride(
+        BUILTIN_DYNAMIC_FILTER.into(),
+    )))?;
+    let preview_text = loop {
+        match next(&mut rx).await? {
+            Event::Detail(_, text) => break text,
+            Event::Failure(e) => anyhow::bail!("{e}"),
+            _ => {}
+        }
+    };
+    assert!(preview_text.contains("AI 严选"), "{preview_text}");
+    assert!(preview_text.contains("US-Clean"), "{preview_text}");
+
+    // 5. Read(Document::Runtime) verifies full Pre -> User(main(config, ctx)) -> Post pipeline
+    //    AND confirms zero ProbePool leakage.
+    async fn read_runtime(client: &Client, rx: &mut Receiver<Event>) -> Result<Value> {
+        client.send(Action::Read(Document::Runtime))?;
+        loop {
+            match next(rx).await? {
+                Event::Editor(ed) if ed.document == Document::Runtime => {
+                    return parse(&ed.text);
+                }
+                Event::Failure(e) => anyhow::bail!("{e}"),
+                _ => {}
+            }
+        }
+    }
+    let mut runtime_cfg = read_runtime(&client, &mut rx).await?;
+    assert_eq!(runtime_cfg["x-pre-saw-dynamic"], json!(true));
+    assert_eq!(runtime_cfg["x-stage-order"], json!(["pre", "user", "post"]));
+    assert_eq!(
+        runtime_cfg["x-ctx-meta"],
+        json!({
+            "profileName": "Main",
+            "dynamicCount": 1,
+            "hasCursorService": true
+        })
+    );
+    let groups = runtime_cfg["proxy-groups"]
+        .as_array()
+        .context("missing proxy-groups")?;
+    let ai_group = groups
+        .iter()
+        .find(|g| g["name"] == "AI 严选")
+        .context("missing AI 严选 group")?;
+    assert_eq!(ai_group["proxies"], json!(["US-Clean"]));
+    assert_eq!(ai_group["use"], json!(["sub-nodes"]));
+    let filter_re = ai_group["filter"]
+        .as_str()
+        .context("missing provider filter regex")?;
+    assert!(
+        filter_re.contains(r"\x60"),
+        "backticks must be hex-escaped for Concord: {filter_re}"
+    );
+    let compiled_re = fancy_regex::Regex::new(filter_re)?;
+    assert!(compiled_re.is_match(provider_node)?);
+    assert!(!compiled_re.is_match(bad_provider_node)?);
+
+    let proxy_group = groups
+        .iter()
+        .find(|g| g["name"] == "Proxy")
+        .context("missing Proxy group")?;
+    assert!(
+        proxy_group["proxies"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("AI 严选")),
+        "expected AI 严选 attached to Proxy: {proxy_group}"
+    );
+
+    let js_group = groups
+        .iter()
+        .find(|g| g["name"] == "JS-AI")
+        .context("missing JS-AI group")?;
+    let js_members: Vec<&str> = js_group["proxies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(js_members.contains(&"US-Clean"), "{js_members:?}");
+    assert!(js_members.contains(&provider_node), "{js_members:?}");
+    assert!(!js_members.contains(&"HK-CN"), "{js_members:?}");
+    assert_eq!(
+        runtime_cfg["rules"][0],
+        json!("DOMAIN,ai.example.test,JS-AI")
+    );
+
+    // Runtime document and CompiledYaml export must NEVER leak internal ProbePool slots/listeners.
+    assert!(
+        groups
+            .iter()
+            .all(|g| !g["name"].as_str().is_some_and(is_internal_probe_group))
+    );
+    assert!(
+        runtime_cfg
+            .get("listeners")
+            .and_then(Value::as_array)
+            .is_none_or(|ls| {
+                ls.iter()
+                    .all(|l| !l["name"].as_str().is_some_and(is_internal_probe_listener))
+            })
+    );
+
+    let export_path = root.join("compiled-export.yaml");
+    client.send(Action::Profile(ProfileRequest::Export {
+        id: main_id.clone(),
+        path: export_path.clone(),
+        format: ExportFormat::CompiledYaml,
+    }))?;
+    loop {
+        match next(&mut rx).await? {
+            Event::Notice(msg) if msg.contains("导出") => break,
+            Event::Failure(e) => anyhow::bail!("{e}"),
+            _ => {}
+        }
+    }
+    let exported_cfg = parse(&std::fs::read_to_string(&export_path)?)?;
+    assert_eq!(
+        exported_cfg["x-stage-order"],
+        json!(["pre", "user", "post"])
+    );
+    let exported_groups = exported_cfg["proxy-groups"]
+        .as_array()
+        .context("missing exported proxy-groups")?;
+    assert!(
+        exported_groups.iter().any(|g| g["name"] == "AI 严选"),
+        "compiled export should include dynamic filter group"
+    );
+    assert!(
+        exported_groups.iter().any(|g| g["name"] == "JS-AI"),
+        "compiled export should include main(config, ctx) JS override group"
+    );
+    assert!(
+        exported_groups
+            .iter()
+            .all(|g| !g["name"].as_str().is_some_and(is_internal_probe_group))
+    );
+    assert!(
+        exported_cfg
+            .get("listeners")
+            .and_then(Value::as_array)
+            .is_none_or(|ls| {
+                ls.iter()
+                    .all(|l| !l["name"].as_str().is_some_and(is_internal_probe_listener))
+            })
+    );
+
+    // 6. Re-scope post-stage plugin to Other only -> Main runtime omits 'post'.
+    client.send(Action::Plugin(PluginAction::SetOverridePluginScope {
+        id: "override.post-stage".into(),
+        profile: main_id.clone(),
+        scope: OverrideScope::None,
+    }))?;
+    client.send(Action::Plugin(PluginAction::SetOverridePluginScope {
+        id: "override.post-stage".into(),
+        profile: other_id.clone(),
+        scope: OverrideScope::Subscription,
+    }))?;
+    loop {
+        match next(&mut rx).await? {
+            Event::Plugins(snap)
+                if snap
+                    .override_plugins
+                    .iter()
+                    .find(|p| p.id == "override.post-stage")
+                    .is_some_and(|p| !p.global && p.profile_ids == vec![other_id.clone()]) =>
+            {
+                break;
+            }
+            Event::Failure(e) => anyhow::bail!("{e}"),
+            _ => {}
+        }
+    }
+    let rescoped = read_runtime(&client, &mut rx).await?;
+    assert_eq!(rescoped["x-stage-order"], json!(["pre", "user"]));
+
+    // 7. ProbePool::inject_into_runtime adds 4 authenticated loopback listeners + 4 hidden select slots.
+    let pool = ProbePool::new()?;
+    pool.inject_into_runtime(&mut runtime_cfg);
+    let injected_groups: Vec<&Value> = runtime_cfg["proxy-groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|g| g["name"].as_str().is_some_and(is_internal_probe_group))
+        .collect();
+    assert_eq!(injected_groups.len(), SLOT_COUNT);
+    for g in injected_groups {
+        assert_eq!(g["type"], json!("select"));
+        assert_eq!(g["hidden"], json!(true));
+        assert_eq!(g["include-all"], json!(true));
+        assert_eq!(g["empty-fallback"], json!("DIRECT"));
+    }
+    let injected_listeners: Vec<&Value> = runtime_cfg["listeners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["name"].as_str().is_some_and(is_internal_probe_listener))
+        .collect();
+    assert_eq!(injected_listeners.len(), SLOT_COUNT);
+    for l in injected_listeners {
+        assert_eq!(l["type"], json!("http"));
+        assert_eq!(l["listen"], json!("127.0.0.1"));
+        assert!(
+            l["users"][0]["username"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(
+            l["users"][0]["password"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
+
+    client.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires bundled Concord"]
+async fn loopback_concord_probe_pool_and_dynamic_filter_group() -> Result<()> {
+    use clash_club_native::engine::{
+        filter::{
+            FilterGroupRule, FilterGroupRuntimeState, FilterGroupStore, FilterStateStore,
+            apply_dynamic_filter_groups,
+        },
+        probe::{NodeProbeCache, ProbePool, is_internal_probe_group},
+        process::{CoreFiles, Process},
+    };
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::open(dir.path().into())?;
+    let catalog = Catalog::load(&ws)?;
+    let files = CoreFiles::locate(&ws, &clash_club_native::storage::assets()?, &catalog)?;
+
+    // Local loopback HTTP proxy server reached via StaticA / provider_node outbounds.
+    let target_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let target_port = target_listener.local_addr()?.port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = target_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                if buf[..n].starts_with(b"CONNECT ") {
+                    if sock
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = sock.read(&mut buf).await;
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nprobe-ok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let provider_node = "Prov `One` [1]";
+    let mut cfg = json!({
+        "mixed-port": 0,
+        "allow-lan": false,
+        "dns": { "enable": false },
+        "tun": { "enable": false },
+        "proxies": [
+            { "name": "StaticA", "type": "http", "server": "127.0.0.1", "port": target_port }
+        ],
+        "proxy-providers": {
+            "inline-prov": {
+                "type": "inline",
+                "payload": [
+                    { "name": provider_node, "type": "http", "server": "127.0.0.1", "port": target_port },
+                    { "name": "IgnoredNode", "type": "http", "server": "127.0.0.1", "port": target_port }
+                ]
+            }
+        },
+        "proxy-groups": [
+            { "name": "Proxy", "type": "select", "proxies": ["StaticA", "DIRECT"] }
+        ],
+        "rules": ["MATCH,DIRECT"]
+    });
+
+    let mut store = FilterGroupStore::default();
+    let mut rule = FilterGroupRule::ai_clean_preset();
+    rule.attach_to_groups = vec!["Proxy".into()];
+    store.upsert(rule)?;
+
+    let mut states = FilterStateStore::default();
+    let mut prov_map = BTreeMap::new();
+    prov_map.insert("inline-prov".into(), vec![provider_node.to_owned()]);
+    states.set(
+        "p1",
+        "ai-clean",
+        FilterGroupRuntimeState {
+            matched_static: vec!["StaticA".into()],
+            matched_provider_nodes: prov_map,
+            ..Default::default()
+        },
+    );
+    apply_dynamic_filter_groups(&mut cfg, "p1", &store, &states, &NodeProbeCache::default())?;
+
+    let pool = ProbePool::new()?;
+    pool.inject_into_runtime(&mut cfg);
+
+    let checked = files.check(&cfg).await?;
+    files.write_config(&checked)?;
+    let core = Process::start(files).await?;
+
+    // 1. Authenticated probe slot routes cleanly via BOTH a static proxy AND a
+    //    proxy-provider node with backticks/regex metacharacters.
+    let slot = &pool.slots()[0];
+    let auth_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(slot.proxy_url())?)
+        .timeout(Duration::from_secs(4))
+        .build()?;
+    for node in ["StaticA", provider_node] {
+        core.api.select(&slot.group, node).await?;
+        let ok_resp = auth_client.get("http://probe.invalid/").send().await?;
+        assert_eq!(ok_resp.status().as_u16(), 200, "node={node}");
+        assert_eq!(ok_resp.text().await?, "probe-ok", "node={node}");
+    }
+
+    // 2. Unauthenticated request against the same probe listener MUST be rejected (407/403).
+    let unauth_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!(
+            "http://127.0.0.1:{}",
+            slot.port
+        ))?)
+        .timeout(Duration::from_secs(4))
+        .build()?;
+    let rejected = unauth_client.get("http://probe.invalid/").send().await;
+    if let Ok(resp) = rejected {
+        assert!(
+            matches!(resp.status().as_u16(), 403 | 407),
+            "expected 407/403 for unauthenticated probe listener, got {}",
+            resp.status()
+        );
+    }
+
+    // 3. Dynamic filter group loaded both StaticA and backtick-escaped provider node,
+    //    and visible_groups hides internal probe slots.
+    let proxies = core.api.proxies().await?;
+    let ai_group = proxies.proxies.get("AI 严选").context("missing AI 严选")?;
+    assert!(
+        ai_group.all.contains(&"StaticA".to_owned()),
+        "{:?}",
+        ai_group.all
+    );
+    assert!(
+        ai_group.all.contains(&provider_node.to_owned()),
+        "{:?}",
+        ai_group.all
+    );
+    assert!(!ai_group.all.contains(&"IgnoredNode".to_owned()));
+    assert!(
+        proxies
+            .visible_groups(true)
+            .iter()
+            .all(|name| !is_internal_probe_group(name))
+    );
+
+    core.stop().await?;
+    server.abort();
+    Ok(())
+}

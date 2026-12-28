@@ -1,7 +1,9 @@
 //! Only small labels/IDs live here. Drafts and the last committed status
 //! stay separate from optimistic state, including during a failed reload.
 use super::*;
-use crate::engine::events::{CoreProgress, LOG_HISTORY, Log};
+use crate::engine::events::{
+    CoreProgress, CustomServiceAction, FilterGroupAction, LOG_HISTORY, Log,
+};
 use std::collections::VecDeque;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -55,6 +57,17 @@ impl Intent {
                 | Change::UserAgentPreset { .. }
                 | Change::WireGuard { .. },
             ) => Self::Save,
+            A::CustomService(action) if matches!(action.as_ref(), CustomServiceAction::Save(_)) => {
+                Self::Save
+            }
+            A::FilterGroup(action)
+                if matches!(
+                    action.as_ref(),
+                    FilterGroupAction::Save(_) | FilterGroupAction::SaveAndRun(_)
+                ) =>
+            {
+                Self::Save
+            }
             A::Change(Change::Settings(p)) if p.get("webdavUrl").is_some() => Self::Save,
             A::Change(Change::Settings(p))
                 if p.get("mcpPort").is_some()
@@ -432,18 +445,31 @@ impl State {
                 self.notice.set(Some((false, "已下载并保存配置".into())));
             }
             Intent::Save | Intent::Download => {
-                if from_form {
+                let returned_to_services = from_form
+                    && matches!(
+                        self.panel.get_untracked(),
+                        Some(Panel::CustomServiceEditor(_) | Panel::Services)
+                    );
+                if returned_to_services {
+                    self.custom_service_test.set(None);
+                    self.feedback.submitting.set(None);
+                    self.feedback.form_notice.set(None);
+                    self.services_tab.set(2);
+                    self.panel.set(Some(Panel::Services));
+                } else if from_form {
                     self.close()
                 }
-                self.notice.set(Some((
-                    false,
-                    if matches!(intent, Intent::Download) {
-                        "已下载并保存配置"
-                    } else {
-                        "已保存"
-                    }
-                    .into(),
-                )));
+                let message = if matches!(intent, Intent::Download) {
+                    "已下载并保存配置"
+                } else {
+                    "已保存"
+                }
+                .into();
+                if returned_to_services {
+                    self.feedback.form_notice.set(Some((false, message)));
+                } else {
+                    self.notice.set(Some((false, message)));
+                }
             }
             Intent::Update(..) => self.notice.set(Some((false, "已更新配置".into()))),
             Intent::Profile(id) => {

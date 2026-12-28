@@ -102,6 +102,10 @@ type ThemeSlot =
   | 'services'
   | 'quota'
   | 'themes'
+/**
+ * 内置服务探测标识。主题仅可指定内置服务的默认展示顺序；
+ * 用户在应用「服务状态」面板中添加的自定义服务会按用户的排序偏好自动呈现。
+ */
 type ThemeService =
   | 'chatgpt'
   | 'claude'
@@ -111,6 +115,7 @@ type ThemeService =
   | 'github'
   | 'youtube'
   | 'gemini'
+  | 'antigravity'
   | 'netflix'
   | 'disney'
   | 'prime'

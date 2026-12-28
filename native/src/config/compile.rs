@@ -1,5 +1,15 @@
-use super::{Document, Draft, Kind, array, parse, string, validate_profile};
-use crate::storage::Workspace;
+use super::{Catalog, Document, Draft, Kind, array, parse, string, validate_profile, yaml};
+use crate::{
+    engine::{
+        filter::{FilterGroupStore, FilterStateStore, apply_dynamic_filter_groups},
+        plugins::{
+            BUILTIN_DYNAMIC_FILTER, OverrideStage, PluginStore,
+            overrides::{JS_CTX_BOOTSTRAP, run_override_plugin},
+        },
+        probe::{CustomServiceStore, NodeProbeCache, Target},
+    },
+    storage::Workspace,
+};
 use anyhow::{Context, Result, ensure};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde_json::{Value, json};
@@ -11,6 +21,113 @@ use std::{
 
 const SMART: &str = "smart-core-override";
 const EXCLUDE: &str = "route-exclude-address";
+
+/// Optional runtime context passed into `Draft::compile_*_with_context` so
+/// managed overrides (Dynamic Filter Proxy Groups, custom JS Override Plugins)
+/// and regular JS overrides (`main(config, ctx)`) can read cached probe/plugin
+/// state synchronously with zero network I/O.
+#[derive(Clone, Copy, Default)]
+pub struct CompileContext<'a> {
+    pub probe_cache: Option<&'a NodeProbeCache>,
+    pub custom_services: Option<&'a CustomServiceStore>,
+    pub filter_groups: Option<&'a FilterGroupStore>,
+    pub filter_states: Option<&'a FilterStateStore>,
+    pub plugins: Option<&'a PluginStore>,
+}
+
+/// Builds the read-only JSON payload passed into `JS_CTX_BOOTSTRAP` for
+/// `main(config, ctx)` and `defineOverridePlugin.apply(config, ctx)`.
+pub fn build_js_context(catalog: &Catalog, profile_id: &str, ctx: &CompileContext<'_>) -> Value {
+    let profile_name = if !profile_id.is_empty() && profile_id != "default" {
+        catalog
+            .item(Kind::Profile, profile_id)
+            .ok()
+            .map(|item| string(item, "name").to_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let custom_list = ctx.custom_services.map(|s| s.list()).unwrap_or(&[]);
+    let probe = match ctx.probe_cache {
+        Some(cache) => cache.to_js_snapshot(profile_id, custom_list),
+        None => {
+            let mut services: Vec<Value> = Target::SERVICES
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id_str(),
+                        "name": t.name(),
+                        "builtin": true,
+                    })
+                })
+                .collect();
+            for spec in custom_list.iter().filter(|s| s.enabled) {
+                services.push(json!({
+                    "id": spec.service_id().as_str(),
+                    "name": spec.name,
+                    "builtin": false,
+                }));
+            }
+            json!({
+                "updatedAt": 0,
+                "nodes": {},
+                "services": services,
+            })
+        }
+    };
+
+    let mut enabled_plugins = Vec::new();
+    if let Some(plugins) = ctx.plugins {
+        if plugins.dynamic_filter_enabled() && ctx.filter_groups.is_none_or(|f| f.enabled) {
+            enabled_plugins.push(BUILTIN_DYNAMIC_FILTER.to_owned());
+        }
+        for op in plugins.override_plugins() {
+            if op.applies_to_profile(profile_id) {
+                enabled_plugins.push(op.id.clone());
+            }
+        }
+        if plugins.mesl_enabled() {
+            enabled_plugins.push(crate::engine::plugins::mesl::BUILTIN_MESL.to_owned());
+        }
+    } else if ctx.filter_groups.is_some_and(|f| f.enabled) {
+        enabled_plugins.push(BUILTIN_DYNAMIC_FILTER.to_owned());
+    }
+
+    let dynamic_groups: Vec<Value> = ctx
+        .filter_groups
+        .map(|fg| {
+            fg.rules
+                .iter()
+                .map(|rule| {
+                    let state = ctx.filter_states.and_then(|s| s.get(profile_id, &rule.id));
+                    let matched = state
+                        .map(|s| s.all_matched_names())
+                        .unwrap_or_default();
+                    json!({
+                        "id": rule.id,
+                        "name": rule.name,
+                        "enabled": fg.enabled && rule.enabled && rule.applies_to_profile(profile_id),
+                        "matched": matched,
+                        "lastRunAt": state.map_or(0, |s| s.last_run_at),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "profile": {
+            "id": profile_id,
+            "name": profile_name,
+        },
+        "probe": probe,
+        "plugins": {
+            "enabled": enabled_plugins,
+            "dynamicGroups": dynamic_groups,
+        },
+    })
+}
 
 pub(crate) fn merge(target: &mut Value, patch: Value, overlay: bool) -> Result<()> {
     let Value::Object(fields) = patch else {
@@ -60,7 +177,7 @@ pub(crate) fn merge(target: &mut Value, patch: Value, overlay: bool) -> Result<(
     Ok(())
 }
 
-fn run_script(script: &str, input: Option<&Value>) -> Result<Value> {
+fn run_script(script: &str, input: Option<&Value>, js_ctx: Option<&Value>) -> Result<Value> {
     ensure!(script.len() <= 2 * 1024 * 1024, "覆写脚本超过 2 MiB");
     let rt = rquickjs::Runtime::new().map_err(|_| anyhow::anyhow!("无法创建脚本环境"))?;
     rt.set_memory_limit(96 * 1024 * 1024);
@@ -68,6 +185,12 @@ fn run_script(script: &str, input: Option<&Value>) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(2);
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() > deadline)));
     let ctx = rquickjs::Context::full(&rt).map_err(|_| anyhow::anyhow!("无法初始化脚本环境"))?;
+    let default_ctx = json!({
+        "profile": {"id": "", "name": ""},
+        "probe": {"updatedAt": 0, "nodes": {}, "services": []},
+        "plugins": {"enabled": [], "dynamicGroups": []},
+    });
+    let raw_ctx = js_ctx.unwrap_or(&default_ctx);
     let text = ctx
         .with(|c| -> rquickjs::Result<String> {
             c.eval::<(), _>(
@@ -77,7 +200,10 @@ fn run_script(script: &str, input: Option<&Value>) -> Result<Value> {
             let main: rquickjs::Function = c.globals().get("main")?;
             if let Some(cfg) = input {
                 let parsed: rquickjs::Value = c.json_parse(cfg.to_string())?;
-                let result: rquickjs::Value = main.call((parsed,))?;
+                let parsed_ctx: rquickjs::Value = c.json_parse(raw_ctx.to_string())?;
+                let prepare_ctx: rquickjs::Function = c.eval(JS_CTX_BOOTSTRAP)?;
+                let frozen_ctx: rquickjs::Value = prepare_ctx.call((parsed_ctx,))?;
+                let result: rquickjs::Value = main.call((parsed, frozen_ctx))?;
                 let Some(encoded) = c.json_stringify(result)? else {
                     return Ok(String::new());
                 };
@@ -93,7 +219,7 @@ fn run_script(script: &str, input: Option<&Value>) -> Result<Value> {
 }
 
 pub(super) fn check_script(script: &str) -> Result<()> {
-    run_script(script, None).map(drop)
+    run_script(script, None, None).map(drop)
 }
 
 pub(super) fn validate_rules(edits: &Value) -> Result<()> {
@@ -750,9 +876,13 @@ impl Draft {
     }
 
     pub(super) fn before_rules(&self, ws: &Workspace, id: &str) -> Result<(Value, bool)> {
+        self.before_rules_with_context(ws, id, &CompileContext::default())
+    }
+
+    fn base_profile_and_guard(&self, ws: &Workspace, id: &str) -> Result<(Value, bool)> {
         let c = &self.catalog;
         c.validate()?;
-        let mut profile = if id.is_empty() || id == "default" {
+        let profile = if id.is_empty() || id == "default" {
             json!({"proxies":[],"proxy-groups":[],"rules":[]})
         } else {
             self.profile(ws, id)?
@@ -773,12 +903,23 @@ impl Draft {
                     _ => false,
                 }
             });
+        Ok((profile, guard))
+    }
+
+    fn apply_user_overrides(
+        &self,
+        ws: &Workspace,
+        id: &str,
+        profile: &mut Value,
+        js_ctx: &Value,
+    ) -> Result<()> {
+        let c = &self.catalog;
         for ov in self.active_overrides(id)? {
             let item = c.item(Kind::Override, ov)?;
             let path = c.path(&Document::Override(ov.to_owned()))?;
             let source = self.file(ws, &path)?.context("覆写文件不存在")?;
             if item["ext"] == "js" {
-                profile = run_script(&source, Some(&profile))?
+                *profile = run_script(&source, Some(profile), Some(js_ctx))?;
             } else {
                 let mut patch = parse(&source)?;
                 patch
@@ -791,9 +932,65 @@ impl Draft {
                 {
                     dns.shift_remove("append-system");
                 }
-                merge(&mut profile, patch, true)?;
+                merge(profile, patch, true)?;
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn before_rules_with_context(
+        &self,
+        ws: &Workspace,
+        id: &str,
+        ctx: &CompileContext<'_>,
+    ) -> Result<(Value, bool)> {
+        let (mut profile, guard) = self.base_profile_and_guard(ws, id)?;
+        let js_ctx = build_js_context(&self.catalog, id, ctx);
+
+        // 1. Pre-stage built-in Dynamic Filter Proxy Groups
+        let dynamic_enabled = ctx.plugins.is_none_or(PluginStore::dynamic_filter_enabled);
+        if dynamic_enabled
+            && let Some(filter_groups) = ctx.filter_groups
+            && filter_groups.enabled
+        {
+            let empty_states = FilterStateStore::default();
+            let empty_cache = NodeProbeCache::default();
+            apply_dynamic_filter_groups(
+                &mut profile,
+                id,
+                filter_groups,
+                ctx.filter_states.unwrap_or(&empty_states),
+                ctx.probe_cache.unwrap_or(&empty_cache),
+            )?;
+        }
+
+        // 2. Pre-stage custom JS Override Plugins
+        if let Some(plugins) = ctx.plugins {
+            for plugin in plugins
+                .override_plugins()
+                .iter()
+                .filter(|p| p.stage == OverrideStage::Pre && p.applies_to_profile(id))
+            {
+                profile = run_override_plugin(&plugin.source, &profile, &js_ctx)
+                    .with_context(|| format!("前置覆写插件「{}」执行失败", plugin.name))?;
+            }
+        }
+
+        // 3. Regular user overrides (YAML merge & JS `main(config, ctx)`)
+        self.apply_user_overrides(ws, id, &mut profile, &js_ctx)?;
+
+        // 4. Post-stage custom JS Override Plugins
+        if let Some(plugins) = ctx.plugins {
+            for plugin in plugins
+                .override_plugins()
+                .iter()
+                .filter(|p| p.stage == OverrideStage::Post && p.applies_to_profile(id))
+            {
+                profile = run_override_plugin(&plugin.source, &profile, &js_ctx)
+                    .with_context(|| format!("后置覆写插件「{}」执行失败", plugin.name))?;
+            }
+        }
+
         Ok((profile, guard))
     }
 
@@ -814,21 +1011,154 @@ impl Draft {
     }
 
     pub(crate) fn compile_status(&self, ws: &Workspace) -> Result<(Value, bool)> {
-        self.compile_runtime(ws, None)
+        self.compile_status_with_context(ws, &CompileContext::default())
     }
 
+    pub fn compile_status_with_context(
+        &self,
+        ws: &Workspace,
+        ctx: &CompileContext<'_>,
+    ) -> Result<(Value, bool)> {
+        self.compile_runtime_with_context(ws, None, ctx)
+    }
+
+    #[cfg(test)]
     pub(crate) fn compile_runtime(
         &self,
         ws: &Workspace,
         tun_override: Option<bool>,
     ) -> Result<(Value, bool)> {
-        self.compile_profile(ws, self.catalog.current(), tun_override, true)
+        self.compile_runtime_with_context(ws, tun_override, &CompileContext::default())
     }
 
+    pub fn compile_runtime_with_context(
+        &self,
+        ws: &Workspace,
+        tun_override: Option<bool>,
+        ctx: &CompileContext<'_>,
+    ) -> Result<(Value, bool)> {
+        self.compile_profile(ws, self.catalog.current(), tun_override, true, ctx)
+    }
+
+    #[cfg(test)]
     pub(crate) fn compile_export(&self, ws: &Workspace, id: &str) -> Result<Value> {
+        self.compile_export_with_context(ws, id, &CompileContext::default())
+    }
+
+    pub fn compile_export_with_context(
+        &self,
+        ws: &Workspace,
+        id: &str,
+        ctx: &CompileContext<'_>,
+    ) -> Result<Value> {
         self.catalog.item(Kind::Profile, id)?;
-        self.compile_profile(ws, id, None, false)
+        self.compile_profile(ws, id, None, false, ctx)
             .map(|(cfg, _)| cfg)
+    }
+
+    /// Generates a readable YAML preview of what a plugin-managed override
+    /// (`builtin:dynamic-filter` or a custom `OverridePlugin`) contributes to the
+    /// active profile, for the Overrides page `[查看生成内容]` modal.
+    pub fn preview_managed_override(
+        &self,
+        ws: &Workspace,
+        override_id: &str,
+        ctx: &CompileContext<'_>,
+    ) -> Result<String> {
+        let id = self.catalog.current();
+        let (base, _) = self.base_profile_and_guard(ws, id)?;
+        let js_ctx = build_js_context(&self.catalog, id, ctx);
+
+        if override_id == BUILTIN_DYNAMIC_FILTER {
+            let Some(filter_groups) = ctx.filter_groups else {
+                return Ok("# 定时筛选代理组\n# 当前尚未配置任何定时筛选规则。\n".into());
+            };
+            let active = filter_groups.active_for_profile(id);
+            let plugin_enabled = ctx.plugins.is_none_or(PluginStore::dynamic_filter_enabled);
+            if !plugin_enabled || !filter_groups.enabled {
+                return Ok(
+                    "# 定时筛选代理组（已停用）\n# 请在「插件 → 覆写与筛选」或「覆写 → 插件托管」中启用。\n"
+                        .into(),
+                );
+            }
+            if active.is_empty() {
+                return Ok("# 定时筛选代理组\n# 当前订阅下没有已启用的筛选规则。\n".into());
+            }
+            let mut preview_cfg = base.clone();
+            let empty_states = FilterStateStore::default();
+            let empty_cache = NodeProbeCache::default();
+            let applied = apply_dynamic_filter_groups(
+                &mut preview_cfg,
+                id,
+                filter_groups,
+                ctx.filter_states.unwrap_or(&empty_states),
+                ctx.probe_cache.unwrap_or(&empty_cache),
+            )?;
+            let applied_set: HashSet<&str> = applied.iter().map(String::as_str).collect();
+            let generated: Vec<Value> = array(&preview_cfg, "proxy-groups")
+                .iter()
+                .filter(|g| applied_set.contains(string(g, "name")))
+                .cloned()
+                .collect();
+            let body = yaml(&json!({ "proxy-groups": generated }))?;
+            return Ok(format!(
+                "# 插件托管覆写：定时筛选代理组\n# 生效规则：{} 条（{}）\n\n{body}",
+                applied.len(),
+                applied.join("、")
+            ));
+        }
+
+        let plugin = ctx
+            .plugins
+            .and_then(|p| p.find_override_plugin(override_id))
+            .context("找不到该覆写插件")?;
+        let mut before = base;
+        if plugin.stage == OverrideStage::Post {
+            self.apply_user_overrides(ws, id, &mut before, &js_ctx)?;
+        }
+        let after = run_override_plugin(&plugin.source, &before, &js_ctx)
+            .with_context(|| format!("预览覆写插件「{}」失败", plugin.name))?;
+        let mut diff_map = serde_json::Map::new();
+        if let (Some(b_obj), Some(a_obj)) = (before.as_object(), after.as_object()) {
+            for (k, v) in a_obj {
+                if b_obj.get(k) != Some(v) {
+                    if k == "proxy-groups"
+                        && let (Some(bg), Some(ag)) =
+                            (b_obj.get(k).and_then(Value::as_array), v.as_array())
+                    {
+                        let changed_groups: Vec<Value> =
+                            ag.iter().filter(|g| !bg.contains(g)).cloned().collect();
+                        if !changed_groups.is_empty() {
+                            diff_map.insert(k.clone(), Value::Array(changed_groups));
+                            continue;
+                        }
+                    }
+                    diff_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if diff_map.is_empty() {
+            return Ok(format!(
+                "# 插件托管覆写：{}（{}）\n# 在当前订阅与探测缓存下未产生配置变更。\n",
+                plugin.name,
+                plugin.stage.label()
+            ));
+        }
+        let mut rendered = yaml(&Value::Object(diff_map))?;
+        const MAX_PREVIEW_CHARS: usize = 48 * 1024;
+        if rendered.len() > MAX_PREVIEW_CHARS {
+            let mut end = MAX_PREVIEW_CHARS;
+            while !rendered.is_char_boundary(end) {
+                end -= 1;
+            }
+            rendered.truncate(end);
+            rendered.push_str("\n# ... 预览内容过长已截断 ...\n");
+        }
+        Ok(format!(
+            "# 插件托管覆写：{}（{}）\n\n{rendered}",
+            plugin.name,
+            plugin.stage.label()
+        ))
     }
 
     fn compile_profile(
@@ -837,9 +1167,10 @@ impl Draft {
         id: &str,
         tun_override: Option<bool>,
         include_device_sections: bool,
+        ctx: &CompileContext<'_>,
     ) -> Result<(Value, bool)> {
         let c = &self.catalog;
-        let (mut profile, guard) = self.before_rules(ws, id)?;
+        let (mut profile, guard) = self.before_rules_with_context(ws, id, ctx)?;
         let rule = if id.is_empty() { "default" } else { id };
         let mut rules = None;
         let global = self.file(ws, &c.path(&Document::GlobalRules)?)?;
@@ -1187,10 +1518,11 @@ mod tests {
         let result = run_script(
             "function main(c){console.log('test'); c.rules.push('MATCH,DIRECT'); return c}",
             Some(&cfg),
+            None,
         )?;
         assert_eq!(result["rules"][0], "MATCH,DIRECT");
-        assert!(run_script("function main(){return null}", Some(&cfg)).is_err());
-        assert!(run_script("function main(c){require('fs');return c}", Some(&cfg)).is_err());
+        assert!(run_script("function main(){return null}", Some(&cfg), None).is_err());
+        assert!(run_script("function main(c){require('fs');return c}", Some(&cfg), None).is_err());
         Ok(())
     }
     #[test]
@@ -1421,6 +1753,207 @@ mod tests {
         assert!(exported.get("mesh").is_none());
         assert!(exported.get("mitm").is_none());
         assert_eq!(d.catalog.current(), active);
+        Ok(())
+    }
+
+    #[test]
+    fn js_override_ctx_probe_filter_and_managed_stages_pipeline() -> Result<()> {
+        use crate::engine::{
+            filter::{FilterGroupRule, FilterGroupRuntimeState},
+            plugins::JS_OVERRIDE_CTX_TEMPLATE,
+            probe::{Network, Report, Risk, ServiceId, Support, starter_presets},
+        };
+
+        check_script(JS_OVERRIDE_CTX_TEMPLATE)?;
+
+        let dir = tempfile::tempdir()?;
+        let ws = Workspace::open(dir.path().into())?;
+        let mut d = Catalog::load(&ws)?.draft();
+        let prof_id = d.add(
+            Kind::Profile,
+            json!({"name": "MainSub"}),
+            r#"
+proxies:
+  - { name: "JP-01", type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }
+  - { name: "US-CN", type: ss, server: 1.1.1.2, port: 443, cipher: aes-128-gcm, password: p }
+  - { name: "SG-01", type: ss, server: 1.1.1.3, port: 443, cipher: aes-128-gcm, password: p }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["JP-01", "US-CN", "SG-01"] }
+rules:
+  - "MATCH,Proxy"
+"#
+            .into(),
+        )?;
+
+        // User JS override inspecting ctx.profile, ctx.probe, ctx.plugins and ordering.
+        d.add(
+            Kind::Override,
+            json!({"name": "ctx-reader", "global": true, "ext": "js"}),
+            r#"
+function main(config, ctx) {
+  if (!Object.isFrozen(ctx) || !Object.isFrozen(ctx.probe)) {
+    throw new Error("ctx must be frozen");
+  }
+  config.__order = (config.__order || []).concat(["user"]);
+  config.__profileName = ctx.profile.name;
+  config.__cleanStrict = ctx.probe.filter({
+    noGoogleCn: true,
+    services: ["gemini", "custom:openai-api"],
+    maxRisk: 30,
+    networks: ["residential"]
+  });
+  config.__chatLoose = ctx.probe.filter({
+    services: ["chatgpt"],
+    strict: false
+  });
+  config.__jp = ctx.probe.get("JP-01")?.country ?? null;
+  config.__missing = ctx.probe.get("NOPE");
+  config.__dynCount = ctx.plugins.dynamicGroups.length;
+  return config;
+}
+"#
+            .into(),
+        )?;
+
+        let mut custom_store = CustomServiceStore::default();
+        let openai_spec = starter_presets().remove(0);
+        let openai_id = openai_spec.service_id();
+        custom_store.upsert(openai_spec)?;
+
+        let now = crate::config::now();
+        let mut cache = NodeProbeCache::default();
+        cache.record_delay(&prof_id, "JP-01", 80, now);
+        cache.record_exit(
+            &prof_id,
+            "JP-01",
+            &Report {
+                support: Support::Available,
+                ip: Some("1.1.1.1".parse().unwrap()),
+                country: Some("JP".into()),
+                network: Some(Network::Residential),
+                risk: Some(Risk::IpPure(12)),
+                ..Report::default()
+            },
+            now,
+        );
+        for sid in [
+            ServiceId::Builtin(Target::Gemini),
+            ServiceId::Builtin(Target::ChatGpt),
+            ServiceId::Builtin(Target::Claude),
+            openai_id.clone(),
+        ] {
+            cache.record_service(
+                &prof_id,
+                "JP-01",
+                sid,
+                &Report {
+                    support: Support::Available,
+                    country: Some("JP".into()),
+                    ..Report::default()
+                },
+                now,
+            );
+        }
+
+        cache.record_delay(&prof_id, "US-CN", 120, now);
+        cache.record_service(
+            &prof_id,
+            "US-CN",
+            ServiceId::Builtin(Target::Gemini),
+            &Report {
+                support: Support::Unsupported,
+                country: Some("CN".into()),
+                ..Report::default()
+            },
+            now,
+        );
+        cache.record_service(
+            &prof_id,
+            "US-CN",
+            openai_id,
+            &Report {
+                support: Support::Available,
+                ..Report::default()
+            },
+            now,
+        );
+
+        cache.record_service(
+            &prof_id,
+            "SG-01",
+            ServiceId::Builtin(Target::ChatGpt),
+            &Report {
+                support: Support::Reachable,
+                country: Some("SG".into()),
+                ..Report::default()
+            },
+            now,
+        );
+
+        let mut filter_groups = FilterGroupStore::default();
+        let ai_rule = filter_groups.upsert(FilterGroupRule::ai_clean_preset())?;
+        let mut filter_states = FilterStateStore::default();
+        filter_states.set(
+            &prof_id,
+            &ai_rule.id,
+            FilterGroupRuntimeState {
+                matched_static: vec!["JP-01".into()],
+                last_run_at: now,
+                ..Default::default()
+            },
+        );
+
+        let mut plugins = PluginStore::default();
+        plugins.import_override_source(
+            r#"defineOverridePlugin({
+                id: 'test.pre',
+                name: 'Pre Stage',
+                stage: 'pre',
+                apply(config, ctx) {
+                    config.__order = (config.__order || []).concat(['pre']);
+                    return config;
+                }
+            });"#,
+        )?;
+        plugins.import_override_source(
+            r#"defineOverridePlugin({
+                id: 'test.post',
+                name: 'Post Stage',
+                stage: 'post',
+                apply(config, ctx) {
+                    config.__order = (config.__order || []).concat(['post']);
+                    return config;
+                }
+            });"#,
+        )?;
+
+        let ctx = CompileContext {
+            probe_cache: Some(&cache),
+            custom_services: Some(&custom_store),
+            filter_groups: Some(&filter_groups),
+            filter_states: Some(&filter_states),
+            plugins: Some(&plugins),
+        };
+        let (compiled, _) = d.compile_status_with_context(&ws, &ctx)?;
+        assert_eq!(compiled["__order"], json!(["pre", "user", "post"]));
+        assert_eq!(compiled["__profileName"], "MainSub");
+        assert_eq!(compiled["__cleanStrict"], json!(["JP-01"]));
+        assert_eq!(compiled["__chatLoose"], json!(["JP-01", "SG-01"]));
+        assert_eq!(compiled["__jp"], "JP");
+        assert!(compiled["__missing"].is_null());
+        assert_eq!(compiled["__dynCount"], 1);
+        assert_eq!(compiled["proxy-groups"][0]["name"], "AI 严选");
+        assert_eq!(compiled["proxy-groups"][0]["proxies"], json!(["JP-01"]));
+
+        // Preview managed overrides.
+        let dyn_preview = d.preview_managed_override(&ws, BUILTIN_DYNAMIC_FILTER, &ctx)?;
+        assert!(dyn_preview.contains("AI 严选"));
+        assert!(dyn_preview.contains("JP-01"));
+        let post_preview = d.preview_managed_override(&ws, "test.post", &ctx)?;
+        assert!(post_preview.contains("__order"));
+
+        // Legacy compile without context remains clean.
+        assert!(d.compile(&ws).is_ok());
         Ok(())
     }
 }

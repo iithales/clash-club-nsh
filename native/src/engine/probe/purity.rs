@@ -3,7 +3,7 @@
 //! QuickJS node plugins (`engine::plugins::node`), never hardcoded here.
 use super::{
     EXIT_BACKUPS, Report, Risk, RiskLevel, Target, lookup_exit_with, parse, parse_exit_response,
-    selected::check_stamp,
+    selected::check_pinned_stamp,
 };
 use crate::{
     config::string,
@@ -83,6 +83,9 @@ impl Measurement {
             abuse: info.abuse,
             listed: info.listed,
             node: None,
+            delay_ms: u32::try_from(info.delay_ms).ok().filter(|&ms| ms > 0),
+            status_code: None,
+            detail: None,
         }))
     }
 }
@@ -208,7 +211,7 @@ async fn observe(rpc: &Rpc, stamp: &Value, name: &str, url: &str) -> Result<Repo
         )
         .await
         .map_err(|_| anyhow::anyhow!("内核探测失败"))?;
-    check_stamp(&reply, stamp)?;
+    check_pinned_stamp(&reply, stamp)?;
     ensure!(reply["error"].is_null(), "节点无法连接检测服务");
     let body = string(&reply, "body");
     ensure!(body.len() <= 65536, "检测响应过大");

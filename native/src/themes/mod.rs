@@ -15,7 +15,7 @@ pub(crate) fn legacy_sunset() -> Plugin {
 pub(crate) use compiler::inspect;
 pub(crate) use presets::BUILTINS;
 
-use crate::engine::probe::Target;
+use crate::engine::probe::{ServiceId, registry::MAX_CUSTOM_SERVICES};
 use crate::storage::{atomic_write, child, read_limited};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -474,7 +474,7 @@ impl Plugin {
 pub struct Preferences {
     pub order: Vec<Destination>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub services: Vec<Target>,
+    pub services: Vec<ServiceId>,
     pub settings: BTreeMap<String, bool>,
 }
 
@@ -637,17 +637,29 @@ impl Store {
         let mut store: Self = serde_json::from_slice(&read_limited(&path, STORE_LIMIT)?)?;
         // Forward-compatible migration: when a new built-in service target is
         // added (e.g. Antigravity), existing saved service orders contain a
-        // valid subset of `Target::SERVICES`. Append new targets before
-        // `validate()` so upgrading does not discard the user's `themes.json`.
+        // valid subset of built-in services (possibly mixed with custom IDs).
+        // Append missing built-ins before `validate()` so upgrading does not
+        // discard the user's `themes.json`.
         for prefs in store.preferences.values_mut() {
-            if !prefs.services.is_empty() && prefs.services.len() < Target::SERVICES.len() {
+            if !prefs.services.is_empty() {
                 let mut seen = std::collections::BTreeSet::new();
-                if prefs
-                    .services
-                    .iter()
-                    .all(|t| Target::SERVICES.contains(t) && seen.insert(*t))
-                {
-                    prefs.services = ServiceLayout::complete_order(&prefs.services);
+                let mut custom_count = 0usize;
+                let valid = prefs.services.iter().all(|id| {
+                    if id.is_exit() || !seen.insert(id) {
+                        return false;
+                    }
+                    if let Some(slug) = id.custom_slug() {
+                        custom_count += 1;
+                        custom_count <= MAX_CUSTOM_SERVICES && ServiceId::is_valid_custom_slug(slug)
+                    } else {
+                        true
+                    }
+                });
+                if valid {
+                    let completed = ServiceLayout::complete_order(&prefs.services);
+                    if completed.len() > prefs.services.len() {
+                        prefs.services = completed;
+                    }
                 }
             }
         }

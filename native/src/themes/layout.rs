@@ -1,5 +1,8 @@
 use super::{Plot, Plugin, valid_label};
-use crate::engine::{events::Page, probe::Target};
+use crate::engine::{
+    events::Page,
+    probe::{ServiceId, Target, registry::MAX_CUSTOM_SERVICES},
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -521,7 +524,7 @@ impl CounterOptions {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServiceLayout {
-    pub items: Vec<Target>,
+    pub items: Vec<ServiceId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u8>,
     pub columns: u8,
@@ -556,7 +559,11 @@ pub struct ServiceLayout {
 impl Default for ServiceLayout {
     fn default() -> Self {
         Self {
-            items: Target::SERVICES[..4].to_vec(),
+            items: Target::SERVICES[..4]
+                .iter()
+                .copied()
+                .map(ServiceId::Builtin)
+                .collect(),
             limit: None,
             columns: 2,
             show_ip: true,
@@ -584,11 +591,27 @@ impl ServiceLayout {
         self.limit.map_or(self.items.len(), usize::from)
     }
 
-    pub(crate) fn complete_order(items: &[Target]) -> Vec<Target> {
-        let mut order = Vec::with_capacity(Target::SERVICES.len());
-        for target in items.iter().copied().chain(Target::SERVICES) {
-            if target != Target::Exit && !order.contains(&target) {
-                order.push(target);
+    pub(crate) fn complete_order(items: &[ServiceId]) -> Vec<ServiceId> {
+        let mut order = Vec::with_capacity(items.len().max(Target::SERVICES.len()));
+        let mut custom_count = 0usize;
+        for id in items.iter().cloned() {
+            let valid = match &id {
+                ServiceId::Builtin(Target::Exit) => false,
+                ServiceId::Builtin(_) => true,
+                ServiceId::Custom(slug) => {
+                    custom_count < MAX_CUSTOM_SERVICES && ServiceId::is_valid_custom_slug(slug)
+                }
+            };
+            if valid && !order.contains(&id) {
+                if id.is_custom() {
+                    custom_count += 1;
+                }
+                order.push(id);
+            }
+        }
+        for builtin in ServiceId::builtin_services() {
+            if !order.contains(&builtin) {
+                order.push(builtin);
             }
         }
         order
@@ -601,7 +624,7 @@ impl ServiceLayout {
                 && self
                     .items
                     .iter()
-                    .all(|t| Target::SERVICES.contains(t) && seen.insert(t)),
+                    .all(|id| id.as_builtin_service().is_some() && seen.insert(id)),
             "服务列表需要 1–{} 个不同的内置服务",
             Target::SERVICES.len()
         );

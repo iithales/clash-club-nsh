@@ -1,8 +1,15 @@
 mod preview;
 use super::{
     api::{Api, Connections, Proxies, ProxyWatch, Rule, Summary},
-    events::{Action, Change, CoreProgress, Editor, Event, Page, Status},
-    probe::purity,
+    events::{
+        Action, Change, CoreProgress, CustomServiceAction, Editor, Event, FilterGroupAction, Page,
+        Status,
+    },
+    filter::{FilterGroupStore, FilterRunProgress, FilterStateStore},
+    probe::{
+        CustomServiceSpec, CustomServiceStore, NodeProbeCache, ProbePool, ServiceId,
+        ServiceRequest, is_internal_probe_group, purity,
+    },
     process::{CoreFiles, Inspector, MixedPort, Process, RuntimeConfig, Signal},
     proxy::Lease,
     streams::{Sample, Streams},
@@ -11,7 +18,9 @@ use super::{
 };
 use crate::{
     config::{
-        CONTROL_FILE, Catalog, Document, Draft, Kind, array, backup, core, local, now, string,
+        CONTROL_FILE, Catalog, Document, Draft, Kind, array, backup,
+        compile::CompileContext,
+        core, local, now, string,
         subscription::{self, Download},
         wireguard, yaml,
     },
@@ -21,7 +30,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -177,6 +186,18 @@ pub(super) struct Service {
     sample_rx: mpsc::Receiver<Sample>,
     pub(super) portrait: super::portrait::Logbook,
     plugins: super::plugins::PluginStore,
+    custom_services: CustomServiceStore,
+    probe_cache: NodeProbeCache,
+    filter_groups: FilterGroupStore,
+    filter_states: FilterStateStore,
+    probe_pool: Arc<ProbePool>,
+    filter_progress: BTreeMap<String, FilterRunProgress>,
+    filter_tasks: HashMap<String, (u64, watch::Sender<bool>, JoinHandle<()>)>,
+    next_filter_run_id: u64,
+    filter_event_tx: mpsc::Sender<FilterEvent>,
+    filter_event_rx: mpsc::Receiver<FilterEvent>,
+    custom_test_task: Option<JoinHandle<()>>,
+    ran_on_start_profile: Option<String>,
     usage: Option<Recorder>,
     last_insights: i64,
     record_from: i64,
@@ -210,6 +231,21 @@ struct Fetched {
     result: Result<Download>,
     automatic: bool,
     ticket: Option<u64>,
+}
+
+enum FilterEvent {
+    Progress {
+        run_id: u64,
+        rule_id: String,
+        progress: FilterRunProgress,
+    },
+    Finished {
+        run_id: u64,
+        rule_id: String,
+        profile_id: String,
+        manual: bool,
+        result: Box<Result<super::filter::runner::FilterRunOutcome>>,
+    },
 }
 
 // Keep the private controller and outbound groups alive without claiming any
@@ -258,6 +294,14 @@ impl Service {
         let (sample_tx, sample_rx) = mpsc::channel(6);
         let (download_tx, download_rx) = mpsc::channel(2);
         let (purity_tx, purity_rx) = mpsc::channel(16);
+        let (filter_event_tx, filter_event_rx) = mpsc::channel(64);
+        let custom_services = CustomServiceStore::load(&ws);
+        let probe_cache = NodeProbeCache::load(&ws);
+        let filter_groups = FilterGroupStore::load(&ws);
+        let filter_states = FilterStateStore::load(&ws);
+        let probe_pool = Arc::new(ProbePool::new()?);
+        let mut purity_store = purity::Store::default();
+        hydrate_purity_store(&probe_cache, catalog.current(), &mut purity_store);
         Ok(Self {
             actions: mpsc::channel(1).1,
             barrier: None,
@@ -269,6 +313,18 @@ impl Service {
             started_at_login: false,
             portrait: super::portrait::Logbook::load(&ws),
             plugins: super::plugins::PluginStore::load(&ws),
+            custom_services,
+            probe_cache,
+            filter_groups,
+            filter_states,
+            probe_pool,
+            filter_progress: BTreeMap::new(),
+            filter_tasks: HashMap::new(),
+            next_filter_run_id: 0,
+            filter_event_tx,
+            filter_event_rx,
+            custom_test_task: None,
+            ran_on_start_profile: None,
             app_update: Updater::new(&ws.root),
             ws,
             assets,
@@ -300,7 +356,7 @@ impl Service {
             report: Default::default(),
             delay: None,
             purity: None,
-            purity_store: purity::Store::default(),
+            purity_store,
             purity_tx,
             purity_rx,
             preview_job: None,
@@ -336,7 +392,9 @@ impl Service {
         }
         self.mcp_init().await;
         let _ = std::fs::remove_file(self.ws.root.join("plugin-keys").join("mesl-logo.png"));
-        let initial_plugins = self.plugins.snapshot(&self.ws);
+        let initial_plugins = self
+            .plugins
+            .snapshot_with_filters(&self.ws, &self.filter_groups);
         let missing_mesl_icons: Vec<(String, PathBuf)> = if initial_plugins.mesl_logged_in {
             self.catalog
                 .items(Kind::Profile)
@@ -356,6 +414,8 @@ impl Service {
             Vec::new()
         };
         self.emit(Event::Plugins(Arc::new(initial_plugins))).await;
+        self.emit_custom_services().await;
+        self.emit_filter_groups().await;
         self.status().await;
         if !missing_mesl_icons.is_empty() {
             let events = self.events.clone();
@@ -479,7 +539,13 @@ impl Service {
                         Ok(_) if job.selection.is_some_and(|seq| self.process.as_ref().is_none_or(|p| p.selection_seq!=seq))=>{
                             Err(anyhow::anyhow!("探测期间已切换代理，请重新探测"))
                         }
-                        Ok(event)=>{
+                        Ok(output)=>{
+                            if let Some((profile_id, probe_res)) = output.node_probe {
+                                self.probe_cache
+                                    .record_probe_result(&profile_id, &probe_res, now());
+                                let _ = self.probe_cache.save(&self.ws);
+                            }
+                            let event = output.event;
                             if let Event::NodePluginResult(res) = &event
                                 && let Some(exit) = &res.exit
                                 && let Some(measured) = purity::Measurement::from_node_exit(exit)
@@ -523,6 +589,14 @@ impl Service {
                     match progress {
                         purity::Progress::Measured(name, result) => {
                             if self.purity.is_some() {
+                                if let Ok(measured) = &result {
+                                    self.probe_cache.sync_from_purity(
+                                        self.catalog.current(),
+                                        &name,
+                                        measured,
+                                        now(),
+                                    );
+                                }
                                 self.purity_store.insert(name.clone(), result.clone());
                                 self.emit(Event::Purity(purity::Update::Measured(name, result)))
                                     .await;
@@ -536,9 +610,13 @@ impl Service {
                         }
                         purity::Progress::Done => {
                             self.purity = None;
+                            let _ = self.probe_cache.save(&self.ws);
                             self.emit(Event::Purity(purity::Update::Done)).await;
                         }
                     }
+                }
+                Some(filter_ev)=self.filter_event_rx.recv()=>{
+                    self.handle_filter_event(filter_ev).await;
                 }
                 _=schedule.tick()=> {
                     if let Some(process) = &mut self.process { process.pages.expire(); }
@@ -547,7 +625,7 @@ impl Service {
                         self.emit(Event::Purity(purity::Update::Expired(expired))).await;
                     }
                     if self.listening() { self.portrait.save(&self.ws); }
-                    self.scheduled();
+                    self.scheduled().await;
                 },
                 _=audit.tick(),if self.live.is_some() || self.process.is_some() || (cfg!(target_os = "macos") && self.proxy.is_some())=>{
                     #[cfg(target_os = "macos")]
@@ -652,6 +730,7 @@ impl Service {
                         isolate(&mut cfg);
                     }
                     let result = process.verify(&cfg, MixedPort::Optional).await;
+                    self.probe_pool.mark_faulty_listeners(&process.faults);
                     self.status().await;
                     result?;
                 }
@@ -663,6 +742,7 @@ impl Service {
                     isolate(&mut cfg);
                 }
                 process.resync(&cfg).await?;
+                self.probe_pool.mark_faulty_listeners(&process.faults);
                 self.status().await;
                 self.refresh_after_change("已重新同步内核状态").await;
             }
@@ -671,10 +751,13 @@ impl Service {
                 let mut missing = false;
                 for (seq, group, name) in &batch.selections {
                     if *seq > process.selection_seq {
+                        process.selection_seq = *seq;
+                        if is_internal_probe_group(group) {
+                            continue;
+                        }
                         if !changed {
                             process.save_selections().await?;
                         }
-                        process.selection_seq = *seq;
                         changed = true;
                         if let Some(watch) = self.proxy_watch.as_mut() {
                             missing |= !watch.selected(group, name, false);
@@ -1079,7 +1162,11 @@ impl Service {
     async fn start_core(&mut self, proxy_only: bool, tun: Option<bool>) -> Result<()> {
         ensure!(self.process.is_none(), "内核已启动");
         ensure!(self.catalog.has_profile(), "请先添加并选中订阅，再启动内核");
-        let (mut cfg, guarded) = self.catalog.draft().compile_runtime(&self.ws, tun)?;
+        let (mut cfg, guarded) = self.catalog.draft().compile_runtime_with_context(
+            &self.ws,
+            tun,
+            &self.compile_context(),
+        )?;
         // A stopped core may still have TUN saved. Keep it inactive until the
         // proxy-only configuration has passed validation and can be committed.
         let standby = proxy_only && cfg["tun"]["enable"] == true;
@@ -1109,22 +1196,24 @@ impl Service {
         };
         if standby {
             isolate(&mut cfg);
+        } else {
+            self.probe_pool.inject_into_runtime(&mut cfg);
         }
         let (files, text) = self.prepare_core(&self.catalog, &cfg).await?;
         files.write_config(&text)?;
         drop(text);
         self.record_from = now();
-        self.process = Some(
-            Process::start_verified(
-                files,
-                RuntimeConfig::Compiled(&cfg),
-                standby,
-                MixedPort::Optional,
-                #[cfg(target_os = "macos")]
-                self.logs.output(&self.catalog, &self.ws.root, &self.events),
-            )
-            .await?,
-        );
+        let started = Process::start_verified(
+            files,
+            RuntimeConfig::Compiled(&cfg),
+            standby,
+            MixedPort::Optional,
+            #[cfg(target_os = "macos")]
+            self.logs.output(&self.catalog, &self.ws.root, &self.events),
+        )
+        .await?;
+        self.probe_pool.mark_faulty_listeners(&started.faults);
+        self.process = Some(started);
         self.tun_override = tun;
         // Drain any stale link-change flag accumulated while the core was stopped.
         let _ = super::network::link_changed();
@@ -1134,6 +1223,9 @@ impl Service {
         self.dns_guarded = guarded;
         self.sync().await;
         self.status().await;
+        if !standby {
+            self.maybe_run_on_start_filters().await;
+        }
         Ok(())
     }
 
@@ -1391,6 +1483,12 @@ impl Service {
         super::network::set_background_active(false);
         self.network_refresh_at = None;
         self.cancel_preview();
+        self.cancel_all_filter_tasks();
+        if let Some(task) = self.custom_test_task.take() {
+            task.abort();
+        }
+        self.ran_on_start_profile = None;
+        self.emit_filter_groups().await;
         self.cancel_tool().await;
         let job = self.geo.take();
         self.cancel_geo(job).await;
@@ -1543,7 +1641,10 @@ impl Service {
         }
         let Some(process) = self.process.as_ref() else {
             if self.page == Some(Page::Proxies) && self.catalog.has_profile() {
-                let config = self.catalog.draft().compile(&self.ws)?;
+                let (config, _) = self
+                    .catalog
+                    .draft()
+                    .compile_status_with_context(&self.ws, &self.compile_context())?;
                 let groups = Proxies::preview(&config)?;
                 self.emit(Event::Proxies(Arc::new(groups))).await;
             }
@@ -1639,29 +1740,81 @@ impl Service {
         api.close_group(group).await
     }
 
-    fn scheduled(&mut self) {
-        if self.updating.len() >= 2 {
-            return;
+    async fn scheduled(&mut self) {
+        let now_ms = now();
+        if self.updating.len() < 2 {
+            let due = [Kind::Profile, Kind::Override]
+                .into_iter()
+                .flat_map(|kind| {
+                    self.catalog
+                        .items(kind)
+                        .iter()
+                        .map(move |item| (kind, item))
+                })
+                .find(|(_, i)| {
+                    let id = string(i, "id");
+                    (i["useProxy"] != true || self.mixed_available())
+                        && !self.updating.contains(id)
+                        && self.retry_at.get(id).copied().unwrap_or_default() <= now_ms
+                        && subscription::schedule(i).is_some_and(|t| t <= now_ms)
+                })
+                .map(|(k, i)| (k, i.clone()));
+            if let Some((kind, item)) = due {
+                let _ = self.fetch(kind, item, true, None);
+            }
         }
-        let now = now();
-        let due = [Kind::Profile, Kind::Override]
-            .into_iter()
-            .flat_map(|kind| {
-                self.catalog
-                    .items(kind)
-                    .iter()
-                    .map(move |item| (kind, item))
-            })
-            .find(|(_, i)| {
-                let id = string(i, "id");
-                (i["useProxy"] != true || self.mixed_available())
-                    && !self.updating.contains(id)
-                    && self.retry_at.get(id).copied().unwrap_or_default() <= now
-                    && subscription::schedule(i).is_some_and(|t| t <= now)
-            })
-            .map(|(k, i)| (k, i.clone()));
-        if let Some((kind, item)) = due {
-            let _ = self.fetch(kind, item, true, None);
+        // Scheduled Dynamic Filter Proxy Groups:
+        // 1) Flush any debounced membership updates whose min_apply_interval_secs has elapsed.
+        // 2) Launch at most 1 due rule per 60s tick to avoid thundering-herd probe bursts.
+        if self.listening()
+            && self.plugins.dynamic_filter_enabled()
+            && self.filter_groups.enabled
+            && self.catalog.has_profile()
+        {
+            let profile_id = self.catalog.current().to_owned();
+            let due_apply = self.filter_states.due_pending_apply_rules(
+                &profile_id,
+                &self.filter_groups,
+                now_ms,
+            );
+            if !due_apply.is_empty() {
+                match self.reload_managed_override().await {
+                    Ok(()) => {
+                        self.filter_states.mark_pending_applied(
+                            &profile_id,
+                            &self.filter_groups,
+                            None,
+                            now(),
+                        );
+                        let _ = self.filter_states.save(&self.ws);
+                        self.emit_filter_groups().await;
+                        self.emit_plugins().await;
+                    }
+                    Err(err) => {
+                        self.emit(Event::Failure(format!("应用定时筛选代理组失败：{err:#}")))
+                            .await;
+                    }
+                }
+            }
+            let due_rule_id = self
+                .filter_groups
+                .active_for_profile(&profile_id)
+                .into_iter()
+                .find(|rule| {
+                    if rule.interval_minutes == 0 || self.filter_tasks.contains_key(&rule.id) {
+                        return false;
+                    }
+                    let interval_ms = i64::from(rule.interval_minutes).saturating_mul(60_000);
+                    let last_run = self
+                        .filter_states
+                        .get(&profile_id, &rule.id)
+                        .map_or(0, |s| s.last_run_at);
+                    now_ms.saturating_sub(last_run) >= interval_ms
+                })
+                .map(|r| r.id.clone());
+            if let Some(rule_id) = due_rule_id {
+                let _ = self.start_filter_run(&rule_id, false).await;
+            }
         }
     }
 
@@ -1805,9 +1958,100 @@ impl Service {
             .await
     }
 
+    pub(super) fn compile_context(&self) -> CompileContext<'_> {
+        CompileContext {
+            probe_cache: Some(&self.probe_cache),
+            custom_services: Some(&self.custom_services),
+            filter_groups: Some(&self.filter_groups),
+            filter_states: Some(&self.filter_states),
+            plugins: Some(&self.plugins),
+        }
+    }
+
     async fn emit_plugins(&self) {
-        self.emit(Event::Plugins(Arc::new(self.plugins.snapshot(&self.ws))))
-            .await;
+        self.emit(Event::Plugins(Arc::new(
+            self.plugins
+                .snapshot_with_filters(&self.ws, &self.filter_groups),
+        )))
+        .await;
+    }
+
+    async fn emit_custom_services(&self) {
+        self.emit(Event::CustomServices(Arc::new(
+            self.custom_services.list().to_vec(),
+        )))
+        .await;
+    }
+
+    async fn emit_filter_groups(&self) {
+        let snap = self.filter_states.snapshot(
+            self.catalog.current(),
+            &self.filter_groups,
+            &self.filter_progress,
+        );
+        self.emit(Event::FilterGroups(Arc::new(snap))).await;
+    }
+
+    /// Hot-reloads only the runtime config after a managed override (Dynamic Filter
+    /// Proxy Groups or Override Plugin) changes, keeping `invalidate_probes = false`
+    /// so `NodeProbeCache`, `purity_store`, and Overview service cards stay intact.
+    async fn reload_managed_override(&mut self) -> Result<()> {
+        if self.process.is_none() || !self.catalog.has_profile() {
+            self.refresh_preview().await;
+            return Ok(());
+        }
+        let (mut cfg, guarded) = self.catalog.draft().compile_runtime_with_context(
+            &self.ws,
+            self.tun_override,
+            &self.compile_context(),
+        )?;
+        let standby = self.standby();
+        if standby {
+            isolate(&mut cfg);
+        } else {
+            self.probe_pool.inject_into_runtime(&mut cfg);
+        }
+        let (files, text) = self.prepare_core(&self.catalog, &cfg).await?;
+        let previous_yaml = std::fs::read(files.config()).ok();
+        let mixed = if self.proxy.is_some() {
+            MixedPort::Required
+        } else {
+            MixedPort::Optional
+        };
+        let process = self.process.as_mut().unwrap();
+        process.save_selections().await?;
+        files.write_config(&text)?;
+        let previous_files = std::mem::replace(&mut process.files, files);
+        if let Err(err) = process
+            .reload_verified(RuntimeConfig::Compiled(&cfg), mixed)
+            .await
+        {
+            process.files = previous_files;
+            if let Some(bytes) = previous_yaml {
+                let _ = storage::atomic_write(&process.files.config(), &bytes);
+            }
+            let mut old = effective_control(&self.catalog.control, self.tun_override).into_owned();
+            if standby {
+                isolate(&mut old);
+            }
+            if let Err(rb_err) = process
+                .reload_verified(RuntimeConfig::Restored(&old), mixed)
+                .await
+            {
+                process.mixed_ready = false;
+                let _ = self.release().await;
+                self.status().await;
+                return Err(rb_err.context("托管覆写热重载失败且回滚异常，请重启内核"));
+            }
+            return Err(err.context("托管覆写热重载失败，已恢复旧配置"));
+        }
+        self.probe_pool.mark_faulty_listeners(&process.faults);
+        self.preview_config(&cfg);
+        self.dns_guarded = guarded;
+        self.revision += 1;
+        self.status().await;
+        let _ = self.refresh().await;
+        Ok(())
     }
 
     async fn apply_mesl_profile(
@@ -2003,13 +2247,116 @@ impl Service {
                     current: self.catalog.current().to_owned(),
                     local_scripts: Value::Null,
                 };
+                let probe_pool = self.listening().then(|| Arc::clone(&self.probe_pool));
+                let custom_services = self.custom_services.clone();
                 let request = super::tools::Tool::NodePlugin { plugin, proxy };
                 self.tool = Some(super::tools::Job {
                     origin: self.page,
                     ticket,
                     selection: None,
-                    task: tokio::spawn(request.run(session)),
+                    task: tokio::spawn(request.run(session, probe_pool, custom_services)),
                 });
+            }
+            ImportOverridePlugin(path) => {
+                let plugin = self.plugins.import_override_plugin(&path)?;
+                self.plugins.save(&self.ws)?;
+                self.emit_plugins().await;
+                self.reload_managed_override()
+                    .await
+                    .with_context(|| format!("已导入覆写插件「{}」，但热重载失败", plugin.name))?;
+                self.emit(Event::Notice(format!("已导入覆写插件「{}」", plugin.name)))
+                    .await;
+            }
+            ImportJsPlugin(path) => {
+                let meta = std::fs::metadata(&path).context("无法读取插件脚本文件")?;
+                ensure!(
+                    meta.len() <= super::plugins::overrides::MAX_OVERRIDE_PLUGIN_BYTES as u64,
+                    "插件脚本文件不能超过 512 KiB"
+                );
+                let source = std::fs::read_to_string(&path).context("无法读取插件脚本内容")?;
+                match super::plugins::detect_js_plugin_kind(&source) {
+                    super::plugins::JsPluginKind::Override => {
+                        let plugin = self.plugins.import_override_source(&source)?;
+                        self.plugins.save(&self.ws)?;
+                        self.emit_plugins().await;
+                        self.reload_managed_override().await.with_context(|| {
+                            format!("已导入覆写插件「{}」，但热重载失败", plugin.name)
+                        })?;
+                        self.emit(Event::Notice(format!("已导入覆写插件「{}」", plugin.name)))
+                            .await;
+                    }
+                    super::plugins::JsPluginKind::Node => {
+                        let plugin = self.plugins.import_node_plugin(&path)?;
+                        self.plugins.save(&self.ws)?;
+                        self.emit_plugins().await;
+                        self.emit(Event::Notice(format!("已导入节点插件「{}」", plugin.name)))
+                            .await;
+                    }
+                    super::plugins::JsPluginKind::Unknown => {
+                        anyhow::bail!(
+                            "无法识别该 JS 插件类型，请使用 defineNodePlugin 或 defineOverridePlugin"
+                        );
+                    }
+                }
+            }
+            RemoveOverridePlugin(id) => {
+                self.plugins.remove_override_plugin(&id)?;
+                self.plugins.save(&self.ws)?;
+                self.emit_plugins().await;
+                self.reload_managed_override()
+                    .await
+                    .context("已移除覆写插件，但热重载失败")?;
+                self.emit(Event::Notice("已移除覆写插件".into())).await;
+            }
+            ToggleOverridePlugin(id, enabled) => {
+                self.plugins.toggle_override_plugin(&id, enabled)?;
+                if id == super::plugins::BUILTIN_DYNAMIC_FILTER {
+                    self.filter_groups.toggle_global(enabled);
+                    self.filter_groups.save(&self.ws)?;
+                    self.emit_filter_groups().await;
+                }
+                self.plugins.save(&self.ws)?;
+                self.emit_plugins().await;
+                self.reload_managed_override().await?;
+            }
+            SetOverridePluginScope { id, profile, scope } => {
+                self.plugins
+                    .set_override_plugin_scope(&id, &profile, scope)?;
+                if id == super::plugins::BUILTIN_DYNAMIC_FILTER {
+                    let enabled = self.plugins.dynamic_filter_enabled();
+                    self.filter_groups.toggle_global(enabled);
+                    self.filter_groups.save(&self.ws)?;
+                    self.emit_filter_groups().await;
+                }
+                self.plugins.save(&self.ws)?;
+                self.emit_plugins().await;
+                self.reload_managed_override().await?;
+            }
+            ToggleDynamicFilter(enabled) => {
+                self.plugins.toggle_dynamic_filter(enabled);
+                self.filter_groups.toggle_global(enabled);
+                self.plugins.save(&self.ws)?;
+                self.filter_groups.save(&self.ws)?;
+                self.emit_filter_groups().await;
+                self.emit_plugins().await;
+                self.reload_managed_override().await?;
+            }
+            PreviewManagedOverride(id) => {
+                let title = if id == super::plugins::BUILTIN_DYNAMIC_FILTER {
+                    "定时筛选代理组".to_owned()
+                } else {
+                    self.plugins
+                        .find_override_plugin(&id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| id.clone())
+                };
+                let preview = self.catalog.draft().preview_managed_override(
+                    &self.ws,
+                    &id,
+                    &self.compile_context(),
+                )?;
+                self.emit(Event::Detail(format!("插件托管覆写 · {title}"), preview))
+                    .await;
             }
             ImportProvider(path) => {
                 let plugin = self.plugins.import_provider(&path)?;
@@ -2319,16 +2666,23 @@ impl Service {
                         == draft.catalog.app["sysProxy"]["enable"]),
             "请先关闭系统代理，再修改代理配置"
         );
+        let prev_profile = self.catalog.current().to_owned();
         if self.process.is_some() && reload {
             ensure!(
                 draft.catalog.has_profile(),
                 "请先停止内核，再移除最后一个订阅"
             );
-            let (mut cfg, guarded) = draft.compile_runtime(&self.ws, tun_override)?;
+            let (mut cfg, guarded) = draft.compile_runtime_with_context(
+                &self.ws,
+                tun_override,
+                &self.compile_context(),
+            )?;
             let was_standby = self.standby();
             let standby = was_standby && !activate;
             if standby {
                 isolate(&mut cfg);
+            } else {
+                self.probe_pool.inject_into_runtime(&mut cfg);
             }
             let patch = if !(activate && was_standby)
                 && draft.changes.len() == 1
@@ -2413,7 +2767,10 @@ impl Service {
                 )
                 .await
                 {
-                    Ok(core) => self.process = Some(core),
+                    Ok(core) => {
+                        self.probe_pool.mark_faulty_listeners(&core.faults);
+                        self.process = Some(core);
+                    }
                     Err(e) => {
                         if let Err(rb) = tx.rollback() {
                             let _ = self.release().await;
@@ -2480,6 +2837,7 @@ impl Service {
                     return Err(e.context("热重载失败，已恢复旧配置"));
                 }
                 process.standby = standby;
+                self.probe_pool.mark_faulty_listeners(&process.faults);
             }
             tx.commit()?;
             if invalidate_probes {
@@ -2491,7 +2849,7 @@ impl Service {
             self.dns_guarded = guarded;
         } else {
             if reload {
-                draft.compile(&self.ws)?;
+                draft.compile_status_with_context(&self.ws, &self.compile_context())?;
             }
             if replace {
                 #[cfg(target_os = "macos")]
@@ -2506,6 +2864,18 @@ impl Service {
             self.record_from = now();
         }
         self.catalog = draft.catalog;
+        let profile_switched = prev_profile != self.catalog.current();
+        if profile_switched {
+            self.cancel_all_filter_tasks();
+            self.ran_on_start_profile = None;
+            hydrate_purity_store(
+                &self.probe_cache,
+                self.catalog.current(),
+                &mut self.purity_store,
+            );
+            self.emit_filter_groups().await;
+            self.emit_plugins().await;
+        }
         if !runtime_only {
             self.revision += 1;
             self.removal = None;
@@ -2516,6 +2886,9 @@ impl Service {
         }
         self.sync().await;
         self.status().await;
+        if profile_switched && self.listening() {
+            self.maybe_run_on_start_filters().await;
+        }
         Ok(())
     }
 
@@ -2847,6 +3220,8 @@ impl Service {
             }
             Profile(request) => self.profile_request(request).await?,
             Plugin(action) => self.handle_plugin(action, ticket).await?,
+            CustomService(action) => self.handle_custom_service(*action).await?,
+            FilterGroup(action) => self.handle_filter_group(*action).await?,
             Maintain(action) => self.maintain(action).await?,
             LocalHttp(command) => {
                 use super::mitm::capture::{Command, Recorder};
@@ -2889,16 +3264,21 @@ impl Service {
                     assets: self.assets.clone(),
                     current: self.catalog.current().to_owned(),
                 };
+                let probe_pool = self.listening().then(|| Arc::clone(&self.probe_pool));
+                let custom_services = self.custom_services.clone();
                 self.tool = Some(super::tools::Job {
                     origin: self.page,
                     ticket,
                     selection,
-                    task: tokio::spawn(request.run(session)),
+                    task: tokio::spawn(request.run(session, probe_pool, custom_services)),
                 });
             }
             Check => {
                 ensure!(self.catalog.has_profile(), "请先添加并选中订阅，再检查配置");
-                let cfg = self.catalog.draft().compile(&self.ws)?;
+                let (cfg, _) = self
+                    .catalog
+                    .draft()
+                    .compile_status_with_context(&self.ws, &self.compile_context())?;
                 let files = CoreFiles::locate(&self.ws, &self.assets, &self.catalog)?;
                 let inspector = files.inspector(self.process.as_ref()).await?;
                 let report = inspector.preflight(&cfg).await?;
@@ -2959,35 +3339,7 @@ impl Service {
                     self.emit(self.portrait_event()).await;
                 }
             }
-            Probe(request) => {
-                let runtime = self.process.as_ref().and_then(|process| {
-                    let port = u16::try_from(self.catalog.control["mixed-port"].as_u64()?).ok()?;
-                    (port != 0
-                        && self.show_routes
-                        && self.mixed_available()
-                        && *self.views.borrow() == Some(Page::Overview)
-                        && process.id() == Some(request.pid)
-                        && self.revision == request.revision)
-                        .then(|| (process.api.clone(), port))
-                });
-                if self.live.is_none()
-                    && let Some(rpc) = runtime
-                        .as_ref()
-                        .and_then(|(api, _)| api.rpc.clone())
-                        .filter(|r| r.supports("connection.watch"))
-                    && self.catalog.app["enableTrafficLogger"] != true
-                {
-                    self.live = super::live::Live::start(rpc, None, false).await.ok();
-                }
-                let routes = self.live.as_ref().map(|live| {
-                    if live.routes.receiver_count() == 0 {
-                        live.routes.send_replace(Default::default());
-                    }
-                    live.routes.subscribe()
-                });
-                self.probes
-                    .start(request, runtime, self.events.clone(), routes);
-            }
+            Probe(request) => self.start_service_probes(request).await,
             Refresh => self.refresh().await?,
             BrowseLocal(id, section) => {
                 let list = local::List::read(&self.catalog, &self.ws, id, section)?;
@@ -3002,7 +3354,10 @@ impl Service {
                 self.emit(Event::Notice("已保存本地订阅".into())).await;
             }
             MeshTargets => {
-                let cfg = self.catalog.draft().compile(&self.ws)?;
+                let (cfg, _) = self
+                    .catalog
+                    .draft()
+                    .compile_status_with_context(&self.ws, &self.compile_context())?;
                 let targets = crate::config::mesh::targets(&cfg);
                 self.emit(Event::MeshTargets(self.revision, targets.into()))
                     .await;
@@ -3031,7 +3386,15 @@ impl Service {
                     .await;
             }
             Read(document) => {
-                let text = self.catalog.read(&self.ws, &document)?;
+                let text = if document == Document::Runtime {
+                    let (cfg, _) = self
+                        .catalog
+                        .draft()
+                        .compile_status_with_context(&self.ws, &self.compile_context())?;
+                    yaml(&cfg)?
+                } else {
+                    self.catalog.read(&self.ws, &document)?
+                };
                 self.emit(Event::Editor(Editor {
                     document,
                     text,
@@ -3218,7 +3581,7 @@ impl Service {
         ensure!(self.updating.is_empty(), "请等待订阅下载完成");
         draft.migrate_subscription_rules(&self.ws)?;
         draft.refresh_override_kinds(&self.ws);
-        draft.compile(&self.ws)?;
+        draft.compile_status_with_context(&self.ws, &self.compile_context())?;
         let saved = backup::export(&self.ws, &self.catalog)?;
         storage::atomic_write(
             &self
@@ -3336,6 +3699,546 @@ impl Service {
             let _ = tx.send(Event::DelaysDone(serial)).await;
         }));
         Ok(())
+    }
+
+    pub(super) fn custom_service_map(&self) -> Arc<BTreeMap<ServiceId, CustomServiceSpec>> {
+        Arc::new(
+            self.custom_services
+                .list()
+                .iter()
+                .map(|spec| (spec.service_id(), spec.clone()))
+                .collect(),
+        )
+    }
+
+    /// Unified `ServiceId`-based Overview probe entrypoint supporting both the
+    /// 14 built-in services and user-defined custom services.
+    pub(super) async fn start_service_probes(&mut self, request: ServiceRequest) {
+        let runtime = self.process.as_ref().and_then(|process| {
+            let port = u16::try_from(self.catalog.control["mixed-port"].as_u64()?).ok()?;
+            (port != 0
+                && self.show_routes
+                && self.mixed_available()
+                && *self.views.borrow() == Some(Page::Overview)
+                && process.id() == Some(request.pid)
+                && self.revision == request.revision)
+                .then(|| (process.api.clone(), port))
+        });
+        if self.live.is_none()
+            && let Some(rpc) = runtime
+                .as_ref()
+                .and_then(|(api, _)| api.rpc.clone())
+                .filter(|r| r.supports("connection.watch"))
+            && self.catalog.app["enableTrafficLogger"] != true
+        {
+            self.live = super::live::Live::start(rpc, None, false).await.ok();
+        }
+        let routes = self.live.as_ref().map(|live| {
+            if live.routes.receiver_count() == 0 {
+                live.routes.send_replace(Default::default());
+            }
+            live.routes.subscribe()
+        });
+        let custom_map = self.custom_service_map();
+        self.probes
+            .start_services(request, runtime, custom_map, self.events.clone(), routes);
+    }
+
+    async fn handle_custom_service(&mut self, action: CustomServiceAction) -> Result<()> {
+        match action {
+            CustomServiceAction::Save(spec) => {
+                let saved = self.custom_services.upsert(spec)?;
+                self.custom_services.save(&self.ws)?;
+                self.emit_custom_services().await;
+                self.emit(Event::Notice(format!("已保存自定义服务「{}」", saved.name)))
+                    .await;
+            }
+            CustomServiceAction::Remove(slug) => {
+                let removed = self.custom_services.remove(&slug)?;
+                self.custom_services.save(&self.ws)?;
+                self.emit_custom_services().await;
+                self.emit(Event::Notice(format!(
+                    "已移除自定义服务「{}」",
+                    removed.name
+                )))
+                .await;
+            }
+            CustomServiceAction::Toggle(slug, enabled) => {
+                self.custom_services.toggle(&slug, enabled)?;
+                self.custom_services.save(&self.ws)?;
+                self.emit_custom_services().await;
+            }
+            CustomServiceAction::Test {
+                ticket,
+                spec,
+                proxy,
+            } => {
+                if let Some(prev) = self.custom_test_task.take() {
+                    prev.abort();
+                }
+                let normalized = spec.normalize();
+                if let Err(err) = normalized.validate() {
+                    self.emit(Event::CustomServiceTestResult(
+                        ticket,
+                        Err(format!("{err:#}")),
+                    ))
+                    .await;
+                    return Ok(());
+                }
+                if !self.listening() {
+                    self.emit(Event::CustomServiceTestResult(
+                        ticket,
+                        Err("请先启动内核后再测试自定义服务".into()),
+                    ))
+                    .await;
+                    return Ok(());
+                }
+                let target_proxy = proxy.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+                let rpc = self.process.as_ref().and_then(|p| p.api.rpc.clone());
+                let pool = Arc::clone(&self.probe_pool);
+                let mixed_port = self.active_mixed_port();
+                let events = self.events.clone();
+                self.custom_test_task = Some(tokio::spawn(async move {
+                    let result = async move {
+                        if let Some(node) = target_proxy {
+                            let rpc = rpc.context("内核私有接口不可用")?;
+                            let lease = pool.acquire_for_node(&rpc, &node).await?;
+                            let client =
+                                if !normalized.follow_redirects || !normalized.headers.is_empty() {
+                                    lease.no_redirect_client()
+                                } else {
+                                    lease.client()
+                                };
+                            Ok::<_, anyhow::Error>(
+                                super::probe::executor::probe_custom_service(client, &normalized)
+                                    .await,
+                            )
+                        } else {
+                            let port = mixed_port.context("本地代理端口未就绪，请检查混合端口")?;
+                            let proxy_url = format!("http://127.0.0.1:{port}");
+                            let timeout = Duration::from_millis(
+                                u64::from(normalized.timeout_ms).saturating_add(2_000),
+                            );
+                            let follow =
+                                normalized.follow_redirects && normalized.headers.is_empty();
+                            let client = tokio::task::spawn_blocking(move || {
+                                super::probe::executor::build_proxy_client(
+                                    &proxy_url, timeout, follow,
+                                )
+                            })
+                            .await
+                            .context("探测客户端初始化中断")??;
+                            Ok(
+                                super::probe::executor::probe_custom_service(&client, &normalized)
+                                    .await,
+                            )
+                        }
+                    }
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                    let _ = events
+                        .send(Event::CustomServiceTestResult(ticket, result))
+                        .await;
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_filter_group(&mut self, action: FilterGroupAction) -> Result<()> {
+        match action {
+            FilterGroupAction::Save(rule) => {
+                let saved = self.filter_groups.upsert(rule)?;
+                self.filter_groups.save(&self.ws)?;
+                self.emit_filter_groups().await;
+                self.emit_plugins().await;
+                self.reload_managed_override().await?;
+                self.emit(Event::Notice(format!(
+                    "已保存定时筛选代理组「{}」",
+                    saved.name
+                )))
+                .await;
+            }
+            FilterGroupAction::SaveAndRun(rule) => {
+                let saved = self.filter_groups.upsert(rule)?;
+                self.filter_groups.save(&self.ws)?;
+                self.emit_filter_groups().await;
+                self.emit_plugins().await;
+                self.reload_managed_override().await?;
+                if self.listening() {
+                    self.start_filter_run(&saved.id, true).await?;
+                }
+                self.emit(Event::Notice(format!(
+                    "已保存定时筛选代理组「{}」并开始筛选",
+                    saved.name
+                )))
+                .await;
+            }
+            FilterGroupAction::Remove(id) => {
+                self.cancel_filter_task(&id);
+                let removed = self.filter_groups.remove(&id)?;
+                self.filter_states.remove_rule(&id);
+                self.filter_groups.save(&self.ws)?;
+                self.filter_states.save(&self.ws)?;
+                self.emit_filter_groups().await;
+                self.emit_plugins().await;
+                self.reload_managed_override().await?;
+                self.emit(Event::Notice(format!(
+                    "已删除定时筛选代理组「{}」",
+                    removed.name
+                )))
+                .await;
+            }
+            FilterGroupAction::Toggle(id, enabled) => {
+                if !enabled {
+                    self.cancel_filter_task(&id);
+                }
+                self.filter_groups.toggle_rule(&id, enabled)?;
+                self.filter_groups.save(&self.ws)?;
+                self.emit_filter_groups().await;
+                self.emit_plugins().await;
+                self.reload_managed_override().await?;
+            }
+            FilterGroupAction::ToggleGlobal(enabled) => {
+                if !enabled {
+                    self.cancel_all_filter_tasks();
+                }
+                self.filter_groups.toggle_global(enabled);
+                self.plugins.toggle_dynamic_filter(enabled);
+                self.filter_groups.save(&self.ws)?;
+                self.plugins.save(&self.ws)?;
+                self.emit_filter_groups().await;
+                self.emit_plugins().await;
+                self.reload_managed_override().await?;
+            }
+            FilterGroupAction::Run(id) => {
+                self.start_filter_run(&id, true).await?;
+            }
+            FilterGroupAction::RunAll => {
+                ensure!(self.listening(), "请先启动内核后再执行筛选");
+                let ids: Vec<String> = self
+                    .filter_groups
+                    .active_for_profile(self.catalog.current())
+                    .into_iter()
+                    .map(|r| r.id.clone())
+                    .collect();
+                ensure!(!ids.is_empty(), "当前订阅没有已启用的定时筛选代理组");
+                for id in ids {
+                    self.start_filter_run(&id, true).await?;
+                }
+            }
+            FilterGroupAction::Cancel(opt_id) => {
+                match opt_id {
+                    Some(id) => self.cancel_filter_task(&id),
+                    None => self.cancel_all_filter_tasks(),
+                }
+                self.emit_filter_groups().await;
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel_filter_task(&mut self, rule_id: &str) {
+        if let Some((_, cancel_tx, handle)) = self.filter_tasks.remove(rule_id) {
+            let _ = cancel_tx.send(true);
+            handle.abort();
+        }
+        self.filter_progress.remove(rule_id);
+    }
+
+    fn cancel_all_filter_tasks(&mut self) {
+        for (_, (_, cancel_tx, handle)) in self.filter_tasks.drain() {
+            let _ = cancel_tx.send(true);
+            handle.abort();
+        }
+        self.filter_progress.clear();
+    }
+
+    async fn maybe_run_on_start_filters(&mut self) {
+        if !self.listening()
+            || !self.plugins.dynamic_filter_enabled()
+            || !self.filter_groups.enabled
+            || !self.catalog.has_profile()
+        {
+            return;
+        }
+        let profile_id = self.catalog.current().to_owned();
+        if self.ran_on_start_profile.as_deref() == Some(profile_id.as_str()) {
+            return;
+        }
+        self.ran_on_start_profile = Some(profile_id.clone());
+        let ids: Vec<String> = self
+            .filter_groups
+            .active_for_profile(&profile_id)
+            .into_iter()
+            .filter(|r| r.run_on_start)
+            .map(|r| r.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.start_filter_run(&id, false).await;
+        }
+    }
+
+    async fn start_filter_run(&mut self, rule_id: &str, manual: bool) -> Result<()> {
+        ensure!(self.listening(), "请先启动内核后再执行节点筛选");
+        ensure!(self.catalog.has_profile(), "请先选择订阅");
+        let process = self.process.as_ref().context("内核未运行")?;
+        let api = process.api.clone();
+        let rpc = api.ipc()?.clone();
+        let rule = self
+            .filter_groups
+            .rule(rule_id)
+            .context("找不到该定时筛选规则")?
+            .clone();
+        self.cancel_filter_task(rule_id);
+        self.next_filter_run_id = self.next_filter_run_id.wrapping_add(1).max(1);
+        let run_id = self.next_filter_run_id;
+
+        let profile_id = self.catalog.current().to_owned();
+        let pool = Arc::clone(&self.probe_pool);
+        let custom_services = self.custom_services.clone();
+        let cache_snapshot = self.probe_cache.clone();
+        let prev_state = self.filter_states.get(&profile_id, rule_id).cloned();
+        let event_tx = self.filter_event_tx.clone();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let rule_id_owned = rule.id.clone();
+
+        self.filter_progress.insert(
+            rule_id_owned.clone(),
+            FilterRunProgress {
+                running: true,
+                completed: 0,
+                total: 0,
+            },
+        );
+        self.emit_filter_groups().await;
+
+        let handle = tokio::spawn(async move {
+            let result = async {
+                let groups_raw = rpc.call("proxy.groups", json!({})).await?;
+                let mut provider_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for node in array(&groups_raw, "nodes") {
+                    if let Some(prov) = node["provider"].as_str().filter(|s| !s.is_empty()) {
+                        let name = string(node, "name");
+                        if !name.is_empty() && !is_internal_probe_group(name) {
+                            provider_members
+                                .entry(prov.to_owned())
+                                .or_default()
+                                .push(name.to_owned());
+                        }
+                    }
+                }
+                let topology = api.topology().await?;
+                let candidates =
+                    super::filter::runner::collect_candidates(&rule, &topology, &provider_members);
+                let (prog_tx, mut prog_rx) = mpsc::channel(32);
+                let bridge_tx = event_tx.clone();
+                let bridge_rule_id = rule.id.clone();
+                let bridge = tokio::spawn(async move {
+                    while let Some(progress) = prog_rx.recv().await {
+                        let _ = bridge_tx
+                            .send(FilterEvent::Progress {
+                                run_id,
+                                rule_id: bridge_rule_id.clone(),
+                                progress,
+                            })
+                            .await;
+                    }
+                });
+                let outcome = super::filter::runner::run_filter_rule(
+                    &rpc,
+                    &pool,
+                    &rule,
+                    &profile_id,
+                    candidates,
+                    &custom_services,
+                    &cache_snapshot,
+                    prev_state.as_ref(),
+                    manual,
+                    Some(prog_tx),
+                    Some(cancel_rx),
+                )
+                .await;
+                let _ = bridge.await;
+                outcome
+            }
+            .await;
+
+            let _ = event_tx
+                .send(FilterEvent::Finished {
+                    run_id,
+                    rule_id: rule_id_owned,
+                    profile_id,
+                    manual,
+                    result: Box::new(result),
+                })
+                .await;
+        });
+
+        self.filter_tasks
+            .insert(rule_id.to_owned(), (run_id, cancel_tx, handle));
+        Ok(())
+    }
+
+    async fn handle_filter_event(&mut self, event: FilterEvent) {
+        match event {
+            FilterEvent::Progress {
+                run_id,
+                rule_id,
+                progress,
+            } => {
+                if self
+                    .filter_tasks
+                    .get(&rule_id)
+                    .is_some_and(|(active_id, _, _)| *active_id == run_id)
+                {
+                    self.filter_progress.insert(rule_id, progress);
+                    self.emit_filter_groups().await;
+                }
+            }
+            FilterEvent::Finished {
+                run_id,
+                rule_id,
+                profile_id,
+                manual,
+                result,
+            } => {
+                if !self
+                    .filter_tasks
+                    .get(&rule_id)
+                    .is_some_and(|(active_id, _, _)| *active_id == run_id)
+                {
+                    return;
+                }
+                self.filter_tasks.remove(&rule_id);
+                self.filter_progress.remove(&rule_id);
+                match *result {
+                    Ok(outcome) => {
+                        let ts = now();
+                        for (node, ms) in &outcome.delays {
+                            self.probe_cache
+                                .record_delay(&outcome.profile_id, node, *ms, ts);
+                        }
+                        let current_matches = outcome.profile_id == self.catalog.current();
+                        for res in &outcome.probe_results {
+                            self.probe_cache
+                                .record_probe_result(&outcome.profile_id, res, ts);
+                            if current_matches
+                                && let Some(exit) = &res.exit
+                                && exit.ip.is_some()
+                            {
+                                let measured =
+                                    Box::new(purity::Measurement::from_report(exit.clone()));
+                                self.purity_store
+                                    .insert(res.node.clone(), Ok(measured.clone()));
+                                self.emit(Event::Purity(purity::Update::Measured(
+                                    res.node.clone(),
+                                    Ok(measured),
+                                )))
+                                .await;
+                            }
+                        }
+                        let _ = self.probe_cache.save(&self.ws);
+
+                        let matched_count = outcome.next_state.matched_count();
+                        let total_candidates = outcome.next_state.last_candidate_count;
+                        let live_prev = self
+                            .filter_states
+                            .get(&outcome.profile_id, &outcome.rule_id);
+                        let last_applied = live_prev
+                            .map_or(0, |s| s.last_applied_at)
+                            .max(outcome.next_state.last_applied_at);
+                        let had_pending = live_prev.is_some_and(|s| s.pending_apply);
+                        let mut next_state = outcome.next_state;
+                        next_state.last_applied_at = last_applied;
+                        next_state.pending_apply = had_pending || outcome.membership_changed;
+                        let needs_apply = next_state.pending_apply;
+                        self.filter_states
+                            .set(&outcome.profile_id, &outcome.rule_id, next_state);
+                        let _ = self.filter_states.save(&self.ws);
+
+                        let active_rule = self
+                            .filter_groups
+                            .rule(&rule_id)
+                            .filter(|r| {
+                                self.plugins.dynamic_filter_enabled()
+                                    && self.filter_groups.enabled
+                                    && r.enabled
+                                    && r.applies_to_profile(&outcome.profile_id)
+                            })
+                            .cloned();
+
+                        if let Some(rule) = active_rule {
+                            let debounce_ms =
+                                i64::from(rule.min_apply_interval_secs).saturating_mul(1000);
+                            let debounce_ok =
+                                manual || ts.saturating_sub(last_applied) >= debounce_ms;
+                            if current_matches && self.listening() && needs_apply && debounce_ok {
+                                match self.reload_managed_override().await {
+                                    Ok(()) => {
+                                        self.filter_states.mark_pending_applied(
+                                            &outcome.profile_id,
+                                            &self.filter_groups,
+                                            Some(&rule_id),
+                                            now(),
+                                        );
+                                        let _ = self.filter_states.save(&self.ws);
+                                    }
+                                    Err(err) => {
+                                        self.emit(Event::Failure(format!(
+                                            "应用定时筛选代理组失败：{err:#}"
+                                        )))
+                                        .await;
+                                    }
+                                }
+                            }
+                            if manual {
+                                self.emit(Event::Notice(format!(
+                                    "「{}」筛选完成，匹配 {matched_count} / {total_candidates} 个节点",
+                                    rule.name
+                                )))
+                                .await;
+                            }
+                        }
+                        self.emit_filter_groups().await;
+                        self.emit_plugins().await;
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        if !msg.contains("已取消") {
+                            let mut state = self
+                                .filter_states
+                                .get(&profile_id, &rule_id)
+                                .cloned()
+                                .unwrap_or_default();
+                            state.last_run_at = now();
+                            state.last_error = Some(msg.clone());
+                            self.filter_states.set(&profile_id, &rule_id, state);
+                            let _ = self.filter_states.save(&self.ws);
+                            if manual {
+                                self.emit(Event::Failure(format!("定时筛选失败：{msg}")))
+                                    .await;
+                            }
+                        }
+                        self.emit_filter_groups().await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn hydrate_purity_store(cache: &NodeProbeCache, profile_id: &str, store: &mut purity::Store) {
+    store.clear();
+    let Some(records) = cache.profile_records(profile_id) else {
+        return;
+    };
+    let now_ms = now();
+    const PURITY_TTL_MS: i64 = 30 * 60 * 1000;
+    for name in records.keys() {
+        if let Some(m) = cache.to_purity_measurement(profile_id, name, PURITY_TTL_MS, now_ms) {
+            store.insert(name.clone(), Ok(Box::new(m)));
+        }
     }
 }
 
@@ -4651,6 +5554,326 @@ mod tests {
         let item = service.catalog.item(Kind::Profile, &created_id)?;
         assert_eq!(item["name"], "MESL");
         assert_eq!(item["url"], updated_url);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn custom_service_filter_group_and_override_plugin_actions_round_trip() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ws = Workspace::open(tmp.path().into())?;
+        let (tx, mut events) = mpsc::channel(128);
+        let (client, _commands) = Client::capture();
+        let mut service = Service::new(ws, tmp.path().into(), tx, client.views.subscribe())?;
+
+        // 1. Add a profile
+        service
+            .change(Change::Add(
+                Kind::Profile,
+                json!({"name": "Sub1"}),
+                r#"
+proxies:
+  - { name: "JP-01", type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }
+proxy-groups:
+  - { name: "Proxy", type: select, proxies: ["JP-01"] }
+rules:
+  - "MATCH,Proxy"
+"#
+                .into(),
+            ))
+            .await?;
+        let prof_id = service.catalog.current().to_owned();
+
+        // 2. Custom service CRUD
+        let spec = super::super::probe::starter_presets().remove(0);
+        let slug = spec.id.clone();
+        service
+            .handle(Action::custom_service(CustomServiceAction::Save(spec)))
+            .await?;
+        assert_eq!(CustomServiceStore::load(&service.ws).list().len(), 1);
+        service
+            .handle(Action::custom_service(CustomServiceAction::Toggle(
+                slug.clone(),
+                false,
+            )))
+            .await?;
+        assert!(CustomServiceStore::load(&service.ws).enabled().is_empty());
+
+        // 3. Filter group CRUD + global toggle sync with PluginStore
+        let rule = super::super::filter::FilterGroupRule::ai_clean_preset();
+        let rule_id = rule.id.clone();
+        service
+            .handle(Action::filter_group(FilterGroupAction::Save(rule)))
+            .await?;
+        assert_eq!(FilterGroupStore::load(&service.ws).rules.len(), 1);
+
+        // Read(Document::Runtime) includes generated dynamic filter group and NEVER leaks probe slots.
+        while events.try_recv().is_ok() {}
+        service.handle(Action::Read(Document::Runtime)).await?;
+        let mut saw_runtime = false;
+        while let Ok(ev) = events.try_recv() {
+            if let Event::Editor(ed) = ev {
+                assert_eq!(ed.document, Document::Runtime);
+                assert!(ed.text.contains("AI 严选"));
+                assert!(!ed.text.contains("__club_probe_slot_"));
+                assert!(!ed.text.contains("__club_probe_in_"));
+                saw_runtime = true;
+            }
+        }
+        assert!(saw_runtime);
+
+        // Preview managed override emits Event::Detail
+        service
+            .handle(Action::Plugin(
+                super::super::plugins::PluginAction::PreviewManagedOverride(
+                    super::super::plugins::BUILTIN_DYNAMIC_FILTER.into(),
+                ),
+            ))
+            .await?;
+        let mut saw_detail = false;
+        while let Ok(ev) = events.try_recv() {
+            if let Event::Detail(title, text) = ev {
+                assert!(title.contains("定时筛选代理组"));
+                assert!(text.contains("AI 严选"));
+                saw_detail = true;
+            }
+        }
+        assert!(saw_detail);
+
+        // 4. ImportJsPlugin auto-detects override plugin vs node plugin
+        let ov_path = tmp.path().join("my-override.js");
+        std::fs::write(&ov_path, super::super::plugins::OVERRIDE_PLUGIN_TEMPLATE)?;
+        service
+            .handle(Action::Plugin(
+                super::super::plugins::PluginAction::ImportJsPlugin(ov_path),
+            ))
+            .await?;
+        assert_eq!(service.plugins.override_plugins().len(), 1);
+        let ov_id = service.plugins.override_plugins()[0].id.clone();
+
+        service
+            .handle(Action::Plugin(
+                super::super::plugins::PluginAction::SetOverridePluginScope {
+                    id: ov_id.clone(),
+                    profile: prof_id.clone(),
+                    scope: crate::config::OverrideScope::Subscription,
+                },
+            ))
+            .await?;
+        assert_eq!(
+            service
+                .plugins
+                .find_override_plugin(&ov_id)
+                .unwrap()
+                .profile_ids,
+            vec![prof_id]
+        );
+
+        service
+            .handle(Action::Plugin(
+                super::super::plugins::PluginAction::ToggleDynamicFilter(false),
+            ))
+            .await?;
+        assert!(!service.plugins.dynamic_filter_enabled());
+        assert!(!service.filter_groups.enabled);
+
+        service
+            .handle(Action::Plugin(
+                super::super::plugins::PluginAction::RemoveOverridePlugin(ov_id),
+            ))
+            .await?;
+        assert!(service.plugins.override_plugins().is_empty());
+
+        service
+            .handle(Action::filter_group(FilterGroupAction::Remove(rule_id)))
+            .await?;
+        assert!(service.filter_groups.rules.is_empty());
+
+        service
+            .handle(Action::custom_service(CustomServiceAction::Remove(slug)))
+            .await?;
+        assert!(service.custom_services.list().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn internal_probe_groups_are_hidden_from_proxies_views_and_selection_hash() {
+        let mut proxies = Proxies::default();
+        proxies.proxies.insert(
+            "GLOBAL".into(),
+            super::super::api::Proxy {
+                kind: "Selector".into(),
+                now: "Proxy".into(),
+                all: vec!["Proxy".into(), "__club_probe_slot_0".into()],
+                ..Default::default()
+            },
+        );
+        proxies.proxies.insert(
+            "Proxy".into(),
+            super::super::api::Proxy {
+                kind: "Selector".into(),
+                now: "JP-01".into(),
+                all: vec!["JP-01".into(), "__club_probe_slot_0".into()],
+                ..Default::default()
+            },
+        );
+        proxies.proxies.insert(
+            "__club_probe_slot_0".into(),
+            super::super::api::Proxy {
+                kind: "Selector".into(),
+                now: "JP-01".into(),
+                all: vec!["JP-01".into(), "US-01".into()],
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let visible = proxies.visible_groups(true);
+        assert!(visible.contains(&"Proxy".to_owned()));
+        assert!(!visible.contains(&"__club_probe_slot_0".to_owned()));
+        let in_mode = proxies.visible_groups_in_mode(true, "rule");
+        assert!(in_mode.contains(&"Proxy".to_owned()));
+        assert!(!in_mode.contains(&"__club_probe_slot_0".to_owned()));
+        let sel1 = proxies.selection();
+        proxies.proxies.get_mut("__club_probe_slot_0").unwrap().now = "US-01".into();
+        assert_eq!(proxies.selection(), sel1);
+    }
+
+    #[tokio::test]
+    async fn filter_event_run_id_ignores_stale_events_from_aborted_run() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ws = Workspace::open(tmp.path().into())?;
+        let (tx, _events) = mpsc::channel(64);
+        let (client, _commands) = Client::capture();
+        let mut service = Service::new(ws, tmp.path().into(), tx, client.views.subscribe())?;
+
+        service
+            .change(Change::Add(
+                Kind::Profile,
+                json!({"name": "Sub1"}),
+                "proxies:\n  - { name: \"JP-01\", type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nrules:\n  - \"MATCH,DIRECT\"\n".into(),
+            ))
+            .await?;
+        let prof_id = service.catalog.current().to_owned();
+        let rule = super::super::filter::FilterGroupRule::ai_clean_preset();
+        let rule_id = rule.id.clone();
+        service
+            .handle(Action::filter_group(FilterGroupAction::Save(rule)))
+            .await?;
+
+        // Simulate run_id=2 currently active for rule_id (after run_id=1 was cancelled/restarted).
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let handle = tokio::spawn(async {});
+        service
+            .filter_tasks
+            .insert(rule_id.clone(), (2, cancel_tx, handle));
+        service.filter_progress.insert(
+            rule_id.clone(),
+            FilterRunProgress {
+                running: true,
+                completed: 3,
+                total: 10,
+            },
+        );
+
+        // Stale Progress from run_id=1 must be ignored.
+        service
+            .handle_filter_event(FilterEvent::Progress {
+                run_id: 1,
+                rule_id: rule_id.clone(),
+                progress: FilterRunProgress {
+                    running: true,
+                    completed: 9,
+                    total: 10,
+                },
+            })
+            .await;
+        assert_eq!(service.filter_progress.get(&rule_id).unwrap().completed, 3);
+
+        // Stale Finished from run_id=1 must NOT detach run_id=2 or overwrite state.
+        service
+            .handle_filter_event(FilterEvent::Finished {
+                run_id: 1,
+                rule_id: rule_id.clone(),
+                profile_id: prof_id.clone(),
+                manual: false,
+                result: Box::new(Ok(super::super::filter::runner::FilterRunOutcome {
+                    rule_id: rule_id.clone(),
+                    profile_id: prof_id.clone(),
+                    delays: BTreeMap::new(),
+                    probe_results: Vec::new(),
+                    next_state: super::super::filter::FilterGroupRuntimeState {
+                        matched_static: vec!["STALE-NODE".into()],
+                        last_candidate_count: 1,
+                        ..Default::default()
+                    },
+                    membership_changed: true,
+                })),
+            })
+            .await;
+        assert!(
+            service
+                .filter_tasks
+                .get(&rule_id)
+                .is_some_and(|(id, _, _)| *id == 2)
+        );
+        assert!(service.filter_states.get(&prof_id, &rule_id).is_none());
+
+        // Matching Finished for run_id=2 completes and persists state cleanly.
+        service
+            .handle_filter_event(FilterEvent::Finished {
+                run_id: 2,
+                rule_id: rule_id.clone(),
+                profile_id: prof_id.clone(),
+                manual: false,
+                result: Box::new(Ok(super::super::filter::runner::FilterRunOutcome {
+                    rule_id: rule_id.clone(),
+                    profile_id: prof_id.clone(),
+                    delays: BTreeMap::new(),
+                    probe_results: Vec::new(),
+                    next_state: super::super::filter::FilterGroupRuntimeState {
+                        matched_static: vec!["JP-01".into()],
+                        last_candidate_count: 1,
+                        ..Default::default()
+                    },
+                    membership_changed: true,
+                })),
+            })
+            .await;
+        assert!(!service.filter_tasks.contains_key(&rule_id));
+        assert!(!service.filter_progress.contains_key(&rule_id));
+        let st = service.filter_states.get(&prof_id, &rule_id).unwrap();
+        assert_eq!(st.matched_static, vec!["JP-01"]);
+        assert!(st.pending_apply);
+
+        // A subsequent run with membership_changed=false must keep pending_apply=true
+        // because the previous change was never applied (e.g. debounced or offline).
+        let (cancel_tx3, _cancel_rx3) = watch::channel(false);
+        let handle3 = tokio::spawn(async {});
+        service
+            .filter_tasks
+            .insert(rule_id.clone(), (3, cancel_tx3, handle3));
+        service
+            .handle_filter_event(FilterEvent::Finished {
+                run_id: 3,
+                rule_id: rule_id.clone(),
+                profile_id: prof_id.clone(),
+                manual: false,
+                result: Box::new(Ok(super::super::filter::runner::FilterRunOutcome {
+                    rule_id: rule_id.clone(),
+                    profile_id: prof_id.clone(),
+                    delays: BTreeMap::new(),
+                    probe_results: Vec::new(),
+                    next_state: super::super::filter::FilterGroupRuntimeState {
+                        matched_static: vec!["JP-01".into()],
+                        last_candidate_count: 1,
+                        pending_apply: false,
+                        ..Default::default()
+                    },
+                    membership_changed: false,
+                })),
+            })
+            .await;
+        let st2 = service.filter_states.get(&prof_id, &rule_id).unwrap();
+        assert!(st2.pending_apply);
         Ok(())
     }
 }

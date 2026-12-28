@@ -24,7 +24,7 @@ fn pick_file(
     });
 }
 
-fn badge_view(label_text: String, tone: BadgeTone) -> View {
+pub(super) fn badge_view(label_text: String, tone: BadgeTone) -> View {
     let fg_color = match tone {
         BadgeTone::Good => good(),
         BadgeTone::Warn => accent(),
@@ -522,6 +522,18 @@ pub(super) fn page(s: State) -> View {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || if tab.get() == 1 { ink() } else { muted() }),
                 ),
+        )
+        .child(
+            control("覆写插件", move || tab.set(2))
+                .px(px(12.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(move || if tab.get() == 2 { surface() } else { inset() })
+                .child(
+                    label("覆写插件")
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || if tab.get() == 2 { ink() } else { muted() }),
+                ),
         );
 
     let drop_banner = dynamic(move || {
@@ -536,7 +548,7 @@ pub(super) fn page(s: State) -> View {
             .border_1()
             .border_color(accent())
             .child(
-                label("松开鼠标以导入插件（自动识别 .js 节点插件 / .cpx 机场插件）")
+                label("松开鼠标以导入插件（自动识别 .js 节点/覆写插件、.cpx 机场插件）")
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(accent()),
             )
@@ -561,8 +573,7 @@ pub(super) fn page(s: State) -> View {
                     .map(str::to_ascii_lowercase);
                 match ext.as_deref() {
                     Some("js") => {
-                        tab.set(0);
-                        s.send(Action::Plugin(PluginAction::ImportNodePlugin(path)));
+                        s.send(Action::Plugin(PluginAction::ImportJsPlugin(path)));
                         imported += 1;
                     }
                     Some("cpx") => {
@@ -574,7 +585,7 @@ pub(super) fn page(s: State) -> View {
                 }
             }
             if imported == 0 {
-                s.error("仅支持拖入 .js 节点插件或 .cpx 机场插件文件".into());
+                s.error("仅支持拖入 .js 节点/覆写插件或 .cpx 机场插件文件".into());
             }
         })
         .child(scrolled(
@@ -583,12 +594,10 @@ pub(super) fn page(s: State) -> View {
                 .gap(px(14.))
                 .child(row().child(switcher).child(spacer()))
                 .child(drop_banner)
-                .child(dynamic(move || {
-                    if tab.get() == 0 {
-                        node_plugins_tab(s)
-                    } else {
-                        provider_plugins_tab(s)
-                    }
+                .child(dynamic(move || match tab.get() {
+                    0 => node_plugins_tab(s),
+                    1 => provider_plugins_tab(s),
+                    _ => filter_groups::plugins_tab(s),
                 })),
         ))
 }
@@ -601,7 +610,7 @@ pub(super) fn loading_panel(
 ) -> View {
     let actions = button("检测中…", || {}).disabled(true);
     let body = if plugin_id == crate::engine::plugins::node::BUILTIN_FULL {
-        themes::node_service_loading_table()
+        themes::node_service_loading_table(s)
     } else {
         view()
             .flex_1()
@@ -620,7 +629,7 @@ pub(super) fn result_panel(s: State, result: Arc<NodePluginResult>) -> View {
     let rerun_name = result.plugin_name.clone();
     let rerun_proxy = result.proxy.clone();
 
-    let actions = button("重新探测", move || {
+    let rerun = button("重新探测", move || {
         s.panel.set(Some(Panel::NodePluginLoading {
             plugin_id: rerun_id.clone(),
             plugin_name: rerun_name.clone(),
@@ -632,6 +641,17 @@ pub(super) fn result_panel(s: State, result: Arc<NodePluginResult>) -> View {
         }));
     })
     .disabled(move || s.busy.get());
+    let actions = if result.plugin_id == crate::engine::plugins::node::BUILTIN_FULL {
+        row()
+            .gap(px(8.))
+            .child(button("自定义服务", move || {
+                s.services_tab.set(2);
+                s.panel.set(Some(Panel::Services));
+            }))
+            .child(rerun)
+    } else {
+        rerun
+    };
 
     let mut section = view().flex_1().min_h(px(0.)).gap(px(10.));
     if let Some(exit) = &result.exit {
@@ -646,6 +666,7 @@ pub(super) fn result_panel(s: State, result: Arc<NodePluginResult>) -> View {
     }
     let body = if !result.services.is_empty() {
         section.child(themes::node_service_table(
+            s,
             &result.services,
             result.exit.as_ref().map(|e| e.ip.as_str()),
         ))

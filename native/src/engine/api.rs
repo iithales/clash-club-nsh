@@ -168,7 +168,7 @@ impl Proxies {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
         for (key, proxy) in &self.proxies {
-            if !proxy.all.is_empty() {
+            if !proxy.all.is_empty() && !super::probe::is_internal_probe_group(key) {
                 (key, &proxy.now, &proxy.fixed).hash(&mut h);
             }
         }
@@ -177,11 +177,12 @@ impl Proxies {
 
     fn route_choices(&self, mode: &str) -> Option<(&str, Vec<&String>)> {
         let selectable = |name: &str| {
-            self.proxies.get(name).is_some_and(|p| {
-                (!p.hidden || name == "GLOBAL")
-                    && p.kind.eq_ignore_ascii_case("Selector")
-                    && !p.all.is_empty()
-            })
+            !super::probe::is_internal_probe_group(name)
+                && self.proxies.get(name).is_some_and(|p| {
+                    (!p.hidden || name == "GLOBAL")
+                        && p.kind.eq_ignore_ascii_case("Selector")
+                        && !p.all.is_empty()
+                })
         };
         let name = match mode {
             "direct" => return None,
@@ -198,7 +199,8 @@ impl Proxies {
         let group = &self.proxies[name];
         let mut choices = Vec::with_capacity(3);
         for node in &group.all {
-            if choices.contains(&node)
+            if super::probe::is_internal_probe_group(node)
+                || choices.contains(&node)
                 || self
                     .proxies
                     .get(node)
@@ -248,7 +250,10 @@ impl Proxies {
         if let Some(order) = &self.preview_order {
             return order
                 .iter()
-                .filter(|name| show_hidden || !self.proxies[*name].hidden)
+                .filter(|name| {
+                    !super::probe::is_internal_probe_group(name)
+                        && (show_hidden || !self.proxies[*name].hidden)
+                })
                 .cloned()
                 .collect();
         }
@@ -256,10 +261,11 @@ impl Proxies {
         let mut seen = std::collections::HashSet::new();
         if let Some(root) = self.proxies.get("GLOBAL") {
             for name in &root.all {
-                if self
-                    .proxies
-                    .get(name)
-                    .is_some_and(|p| !p.all.is_empty() && (show_hidden || !p.hidden))
+                if !super::probe::is_internal_probe_group(name)
+                    && self
+                        .proxies
+                        .get(name)
+                        .is_some_and(|p| !p.all.is_empty() && (show_hidden || !p.hidden))
                     && seen.insert(name.as_str())
                 {
                     groups.push(name.clone())
@@ -267,7 +273,11 @@ impl Proxies {
             }
         }
         for (name, p) in &self.proxies {
-            if (show_hidden || !p.hidden) && !p.all.is_empty() && seen.insert(name.as_str()) {
+            if !super::probe::is_internal_probe_group(name)
+                && (show_hidden || !p.hidden)
+                && !p.all.is_empty()
+                && seen.insert(name.as_str())
+            {
                 groups.push(name.clone());
             }
         }

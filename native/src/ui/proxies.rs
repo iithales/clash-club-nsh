@@ -127,6 +127,7 @@ pub(super) fn options(s: State) -> View {
                         move || s.running() && !s.groups.with(|model| model.is_preview()),
                         move || purity::toolbar(s),
                     ))
+                    .child(filter_groups::toolbar(s))
                     .child(icon_button(
                         "搜索全部节点",
                         SEARCH_ICON,
@@ -468,6 +469,8 @@ fn header(layout: Layout, name: String, live: bool) -> View {
     let test = name.clone();
     let clear = name.clone();
     let pinned = name.clone();
+    let filter_check = name.clone();
+    let filter_name = name.clone();
     let text = move || {
         if let Some(preview) = s.feedback.find(|intent| match intent {
             feedback::Intent::Proxy(group, node) if group == &info => {
@@ -608,7 +611,19 @@ fn header(layout: Layout, name: String, live: bool) -> View {
                     },
                 ))
             }),
-        );
+        )
+        .child(when(
+            move || {
+                s.filter_groups
+                    .with(|fg| fg.status_by_group_name(&filter_check).is_some())
+            },
+            move || {
+                let name = filter_name.clone();
+                dynamic_view(move || {
+                    filter_groups::group_header_extras(s, &name).unwrap_or_else(view)
+                })
+            },
+        ));
     if !live {
         return header;
     }

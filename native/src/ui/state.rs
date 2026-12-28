@@ -77,6 +77,8 @@ pub(super) enum Panel {
         Arc<activity::ConnectionDetail>,
     ),
     Services,
+    CustomServiceEditor(Option<String>),
+    FilterGroupEditor(Option<String>),
     AppUpdate,
     Provider(Provider),
     RuleTools,
@@ -86,6 +88,9 @@ pub(super) enum Panel {
     MeshField(u64, crate::config::mesh::Field),
     MeshProxy(u64, Arc<[crate::config::mesh::Target]>),
 }
+
+pub(crate) type CustomServiceTestOutcome = Result<crate::engine::probe::Report, String>;
+pub(crate) type CustomServiceTestState = (u64, Option<CustomServiceTestOutcome>);
 
 #[derive(Clone, Copy)]
 pub(crate) struct State {
@@ -119,6 +124,10 @@ pub(crate) struct State {
     pub diagnostics: Signal<Vec<String>>,
     pub plugins: Signal<Arc<crate::engine::plugins::PluginSnapshot>>,
     pub plugins_tab: Signal<u8>,
+    pub custom_services: Signal<Arc<Vec<crate::engine::probe::CustomServiceSpec>>>,
+    pub custom_service_test: Signal<Option<CustomServiceTestState>>,
+    pub filter_groups: Signal<Arc<crate::engine::filter::FilterGroupsSnapshot>>,
+    pub services_tab: Signal<u8>,
     pub mesl_challenge: Signal<Option<crate::engine::plugins::mesl::MeslChallenge>>,
     pub node_menu: Signal<Option<(String, Point<Points>)>>,
     pub mesh: Signal<crate::engine::mesh::Status>,
@@ -203,9 +212,14 @@ impl State {
             plugins: signal(Arc::new(crate::engine::plugins::PluginSnapshot {
                 node_plugins: crate::engine::plugins::node::builtins(),
                 mesl_enabled: true,
+                dynamic_filter_enabled: true,
                 ..Default::default()
             })),
             plugins_tab: signal(0),
+            custom_services: signal(Arc::default()),
+            custom_service_test: signal(None),
+            filter_groups: signal(Arc::default()),
+            services_tab: signal(0),
             mesl_challenge: signal(None),
             node_menu: signal(None),
             mesh: signal(Default::default()),
@@ -558,6 +572,8 @@ impl State {
     pub fn close(self) {
         self.reset_preview();
         self.mesl_challenge.set(None);
+        self.custom_service_test.set(None);
+        self.services_tab.set(0);
         self.feedback.submitting.set(None);
         self.feedback.form_notice.set(None);
         self.panel.set(None);
@@ -965,6 +981,23 @@ impl State {
                     }
                 }
             }
+            Event::CustomServices(services) => {
+                let prev = self.custom_services.get_untracked();
+                self.probes
+                    .update(|results| results.sync_custom_services(&prev, &services));
+                self.custom_services.set(services);
+                if self.viewing(Page::Overview) && self.needs_routes() {
+                    untracked(|| self.check_services(false));
+                }
+            }
+            Event::CustomServiceTestResult(ticket, result) => {
+                self.custom_service_test.update(|state| {
+                    if state.as_ref().is_some_and(|(id, _)| *id == ticket) {
+                        *state = Some((ticket, Some(result)));
+                    }
+                });
+            }
+            Event::FilterGroups(snapshot) => self.filter_groups.set(snapshot),
             Event::Proxies(groups) => {
                 if self
                     .delays
@@ -1136,6 +1169,7 @@ impl State {
             }
             Event::Exited => {
                 self.purity.reset();
+                self.custom_service_test.set(None);
                 self.client.replace(None);
                 self.feedback.reset();
                 self.palette.set(false);

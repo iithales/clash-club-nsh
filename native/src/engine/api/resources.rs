@@ -9,6 +9,20 @@ use serde_json::json;
 
 const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
+fn count_default_provider_proxies(groups: &serde_json::Value) -> usize {
+    array(groups, "nodes")
+        .iter()
+        .filter(|n| n["provider"].is_null())
+        .count()
+        + array(groups, "groups")
+            .iter()
+            .filter(|g| {
+                let name = string(g, "name");
+                name != "GLOBAL" && !crate::engine::probe::is_internal_probe_group(name)
+            })
+            .count()
+}
+
 impl Api {
     pub async fn update_geo(&self) -> Result<()> {
         let rpc = self.ipc()?;
@@ -104,16 +118,9 @@ impl Api {
         }
         providers.sort_by_key(|p| p.kind == "rules");
         if include_default {
-            // The controller synthesizes default from local nodes and non-GLOBAL groups.
+            // The controller synthesizes default from local nodes and non-GLOBAL, non-internal groups.
             let groups = rpc.call("proxy.groups", json!({})).await?;
-            let count = array(&groups, "nodes")
-                .iter()
-                .filter(|n| n["provider"].is_null())
-                .count()
-                + array(&groups, "groups")
-                    .iter()
-                    .filter(|g| g["name"] != "GLOBAL")
-                    .count();
+            let count = count_default_provider_proxies(&groups);
             let index = providers.partition_point(|p| p.kind == "proxies");
             providers.insert(
                 index,
@@ -266,5 +273,24 @@ mod tests {
         api.toggle_rule(0, true).await?;
         assert!(api.rules().await?[0].is_disabled());
         core.stop().await
+    }
+
+    #[test]
+    fn default_provider_count_excludes_global_and_internal_probe_groups() {
+        let groups = json!({
+            "nodes": [
+                {"name": "JP-01", "provider": null},
+                {"name": "Prov-01", "provider": "AirportA"}
+            ],
+            "groups": [
+                {"name": "GLOBAL"},
+                {"name": "Proxy"},
+                {"name": "__club_probe_slot_0"},
+                {"name": "__club_probe_slot_1"},
+                {"name": "__club_probe_slot_2"},
+                {"name": "__club_probe_slot_3"}
+            ]
+        });
+        assert_eq!(count_default_provider_proxies(&groups), 2);
     }
 }

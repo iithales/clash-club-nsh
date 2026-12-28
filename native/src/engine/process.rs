@@ -137,17 +137,18 @@ impl CoreFiles {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
             saved.retain(|name, node| {
-                name == "GLOBAL"
-                    || crate::config::array(cfg, "proxy-groups").iter().any(|g| {
-                        g["name"] == *name
-                            && (g["include-all"] == true
-                                || g["include-all-proxies"] == true
-                                || g["include-all-providers"] == true
-                                || !crate::config::array(g, "use").is_empty()
-                                || crate::config::array(g, "proxies")
-                                    .iter()
-                                    .any(|p| p == node.as_str()))
-                    })
+                !super::probe::is_internal_probe_group(name)
+                    && (name == "GLOBAL"
+                        || crate::config::array(cfg, "proxy-groups").iter().any(|g| {
+                            g["name"] == *name
+                                && (g["include-all"] == true
+                                    || g["include-all-proxies"] == true
+                                    || g["include-all-providers"] == true
+                                    || !crate::config::array(g, "use").is_empty()
+                                    || crate::config::array(g, "proxies")
+                                        .iter()
+                                        .any(|p| p == node.as_str()))
+                        }))
             });
             whole["selection"] = Value::Object(
                 saved
@@ -240,9 +241,10 @@ impl Process {
     pub(super) async fn save_selections(&mut self) -> Result<()> {
         if let Some(path) = &self.files.selections {
             let general = self.rpc.call("config.general", json!({})).await?;
-            let selected = &general["selections"];
-            ensure!(selected.is_object(), "无法读取内核选点");
-            let data = serde_json::to_vec(selected)?;
+            let mut selected = general["selections"].clone();
+            let map = selected.as_object_mut().context("无法读取内核选点")?;
+            map.retain(|k, _| !super::probe::is_internal_probe_group(k));
+            let data = serde_json::to_vec(&selected)?;
             if fs::read(path).ok().as_ref() != Some(&data) {
                 atomic_write(path, &data)?;
             }

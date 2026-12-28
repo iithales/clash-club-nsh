@@ -38,24 +38,31 @@ async fn probes_only_use_the_core_and_cancel_stale_batches() -> Result<()> {
     let port = listener.local_addr()?.port();
     let api = Api::new("missing-private-socket".into());
     let (events, mut rx) = mpsc::channel(8);
-    let request = |id| Request {
+    let request = |id| ServiceRequest {
         id,
-        targets: vec![Target::ChatGpt],
+        targets: vec![ServiceId::Builtin(Target::ChatGpt)],
         pid: 1,
         revision: 1,
     };
+    let custom = Arc::new(BTreeMap::new());
     let mut worker = Worker::default();
-    worker.start(request(10), Some((api, port)), events.clone(), None);
+    worker.start_services(
+        request(10),
+        Some((api, port)),
+        Arc::clone(&custom),
+        events.clone(),
+        None,
+    );
     let (socket, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
     let mut peer = BufReader::new(socket);
     let mut line = String::new();
     peer.read_line(&mut line).await?;
     assert_eq!(line, "CONNECT chat.openai.com:443 HTTP/1.1\r\n");
-    worker.start(request(11), None, events, None);
+    worker.start_services(request(11), None, custom, events, None);
     let _ = peer
         .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
         .await;
-    let Some(Event::Probe(11, Target::ChatGpt, report)) =
+    let Some(Event::Probe(11, ServiceId::Builtin(Target::ChatGpt), report)) =
         timeout(Duration::from_secs(2), rx.recv()).await?
     else {
         panic!("expected only the latest request")
@@ -75,16 +82,18 @@ async fn expanding_the_dashboard_shares_four_probe_slots() -> Result<()> {
         listener.local_addr()?.port(),
     ));
     let (events, _rx) = mpsc::channel(8);
-    let batch = |items: &[Target]| Request {
+    let batch = |items: &[Target]| ServiceRequest {
         id: 10,
-        targets: items.to_vec(),
+        targets: items.iter().copied().map(ServiceId::Builtin).collect(),
         pid: 1,
         revision: 1,
     };
+    let custom = Arc::new(BTreeMap::new());
     let mut worker = Worker::default();
-    worker.start(
+    worker.start_services(
         batch(&Target::SERVICES[..4]),
         runtime.clone(),
+        Arc::clone(&custom),
         events.clone(),
         None,
     );
@@ -92,7 +101,7 @@ async fn expanding_the_dashboard_shares_four_probe_slots() -> Result<()> {
     for _ in 0..4 {
         sockets.push(timeout(Duration::from_secs(5), listener.accept()).await??.0);
     }
-    worker.start(batch(&Target::SERVICES[4..]), runtime, events, None);
+    worker.start_services(batch(&Target::SERVICES[4..]), runtime, custom, events, None);
     assert!(
         timeout(Duration::from_millis(120), listener.accept())
             .await
@@ -131,18 +140,19 @@ async fn isolated_service_routes() -> Result<()> {
     let core = Process::start(files).await?;
     let (events, mut results) = mpsc::channel(20);
     let mut worker = Worker::default();
-    let targets: Vec<_> = std::iter::once(Target::Exit)
-        .chain(Target::SERVICES)
+    let targets: Vec<_> = std::iter::once(ServiceId::EXIT)
+        .chain(ServiceId::builtin_services())
         .collect();
     let count = targets.len();
-    worker.start(
-        Request {
+    worker.start_services(
+        ServiceRequest {
             id: 1,
             targets,
             pid: core.id().unwrap(),
             revision: 1,
         },
         Some((core.api.clone(), port)),
+        Arc::new(BTreeMap::new()),
         events,
         None,
     );
@@ -456,4 +466,569 @@ async fn only_ipv6_is_still_usable_and_same_ip_votes_never_change_ippure_risk() 
     assert_eq!(combined.node, None);
     assert_eq!(combined.city.as_deref(), Some("Shenzhen"));
     assert_eq!(combined.secondary_ipv6, None);
+}
+
+#[test]
+fn service_id_preserves_legacy_json_and_validates_custom_slugs() {
+    let expected = [
+        (Target::GitHub, "github"),
+        (Target::ChatGpt, "chatgpt"),
+        (Target::Gemini, "gemini"),
+        (Target::Claude, "claude"),
+        (Target::Antigravity, "antigravity"),
+        (Target::Google, "google"),
+        (Target::Bilibili, "bilibili"),
+        (Target::Spotify, "spotify"),
+        (Target::YouTube, "youtube"),
+        (Target::TikTok, "tiktok"),
+        (Target::Discord, "discord"),
+        (Target::Netflix, "netflix"),
+        (Target::Disney, "disney"),
+        (Target::Prime, "prime"),
+    ];
+    assert_eq!(expected.len(), Target::SERVICES.len());
+    for (target, legacy) in expected {
+        let id = ServiceId::Builtin(target);
+        let serialized = serde_json::to_string(&id).unwrap();
+        assert_eq!(serialized, format!(r#""{legacy}""#));
+        let parsed: ServiceId = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed, id);
+        assert_eq!(id.as_str(), legacy);
+    }
+
+    assert!(serde_json::to_string(&ServiceId::EXIT).is_err());
+    assert!(serde_json::from_str::<ServiceId>(r#""exit""#).is_err());
+    assert!(serde_json::from_str::<ServiceId>(r#""unknown""#).is_err());
+
+    let custom = ServiceId::custom("openai_api-v2").unwrap();
+    assert_eq!(
+        serde_json::to_string(&custom).unwrap(),
+        r#""custom:openai_api-v2""#
+    );
+    assert_eq!(
+        serde_json::from_str::<ServiceId>(r#""custom:openai_api-v2""#).unwrap(),
+        custom
+    );
+    for bad in [
+        "",
+        "exit",
+        "github",
+        "MyApp",
+        "bad:slug",
+        "bad/slug",
+        &"a".repeat(49),
+    ] {
+        assert!(!ServiceId::is_valid_custom_slug(bad), "should reject {bad}");
+        assert!(ServiceId::custom(bad).is_err());
+        assert!(serde_json::from_str::<ServiceId>(&format!(r#""custom:{bad}""#)).is_err());
+    }
+
+    assert_eq!(
+        ServiceId::parse_lenient("ChatGPT"),
+        Some(ServiceId::Builtin(Target::ChatGpt))
+    );
+    assert_eq!(
+        ServiceId::parse_lenient("disney-plus"),
+        Some(ServiceId::Builtin(Target::Disney))
+    );
+    assert_eq!(
+        ServiceId::parse_lenient("prime-video"),
+        Some(ServiceId::Builtin(Target::Prime))
+    );
+    assert_eq!(
+        ServiceId::parse_lenient("custom:my-app"),
+        Some(ServiceId::Custom("my-app".into()))
+    );
+}
+
+#[test]
+fn custom_service_validation_enforces_ssrf_and_budget_guardrails() {
+    for preset in registry::starter_presets() {
+        preset
+            .validate()
+            .unwrap_or_else(|e| panic!("preset {} invalid: {e}", preset.id));
+    }
+    let mut base = registry::starter_presets().remove(0);
+
+    for bad_url in [
+        "http://api.openai.com/",
+        "https://localhost/test",
+        "https://api.localhost/test",
+        "https://127.0.0.1/test",
+        "https://10.0.0.1/test",
+        "https://172.16.0.1/test",
+        "https://192.168.1.1/test",
+        "https://100.64.0.1/test",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/test",
+        "https://[fc00::1]/test",
+        "https://[fe80::1]/test",
+        "https://user:pass@api.openai.com/",
+        "https://api.openai.com/#frag",
+        "https://printer.local/",
+        "https://metadata.internal/",
+    ] {
+        base.url = bad_url.into();
+        assert!(
+            base.validate().is_err(),
+            "expected SSRF rejection for {bad_url}"
+        );
+    }
+    base.url = "https://api.openai.com/v1/models".into();
+
+    for bad_header in [
+        "Host",
+        "Proxy-Authorization",
+        "Connection",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Upgrade",
+    ] {
+        base.headers.clear();
+        base.headers.insert(bad_header.into(), "evil".into());
+        assert!(
+            base.validate().is_err(),
+            "expected header rejection for {bad_header}"
+        );
+    }
+    base.headers.clear();
+
+    base.body = Some("{}".into());
+    base.method = HttpMethod::Get;
+    assert!(base.validate().is_err());
+    base.method = HttpMethod::Post;
+    assert!(base.validate().is_ok());
+    base.body = None;
+    base.method = HttpMethod::Get;
+
+    base.timeout_ms = 500;
+    assert!(base.validate().is_err());
+    base.timeout_ms = 20_000;
+    assert!(base.validate().is_err());
+    base.timeout_ms = 6_000;
+
+    base.max_body_kb = 1024;
+    assert!(base.validate().is_err());
+    base.max_body_kb = 64;
+
+    base.rules.available_regex = Some("[unclosed".into());
+    assert!(base.validate().is_err());
+    base.rules.available_regex = None;
+
+    base.parser_js = Some("const x = 1;".into());
+    assert!(base.validate().is_err());
+    base.parser_js = Some("function parse(res) { return { support: 'available' }; }".into());
+    assert!(base.validate().is_ok());
+}
+
+#[test]
+fn custom_service_store_persists_crud_and_descriptors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(registry::CUSTOM_SERVICES_FILE);
+    let mut store = CustomServiceStore::default();
+    let preset = registry::starter_presets().remove(0);
+    let saved = store.upsert(preset.clone())?;
+    assert_eq!(saved.id, "openai-api");
+    store.save_path(&path)?;
+
+    let mut reloaded = CustomServiceStore::load_path(&path);
+    assert_eq!(reloaded.list().len(), 1);
+    assert!(
+        reloaded
+            .find(&ServiceId::Custom("openai-api".into()))
+            .is_some()
+    );
+    assert!(reloaded.find_by_slug("custom:openai-api").is_some());
+
+    let descriptors = registry::all_descriptors(&reloaded);
+    assert_eq!(descriptors.len(), Target::SERVICES.len() + 1);
+    assert_eq!(
+        descriptors.last().unwrap().id,
+        ServiceId::Custom("openai-api".into())
+    );
+
+    reloaded.toggle("custom:openai-api", false)?;
+    assert!(reloaded.enabled().is_empty());
+    reloaded.remove("openai-api")?;
+    assert!(reloaded.list().is_empty());
+    Ok(())
+}
+
+#[test]
+fn custom_service_declarative_evaluator_matches_rules_and_regions() {
+    let mut spec = registry::starter_presets()
+        .into_iter()
+        .find(|p| p.id == "perplexity")
+        .unwrap();
+    let headers = BTreeMap::new();
+
+    let ok = executor::evaluate_custom_response(
+        &spec,
+        200,
+        &spec.url,
+        &headers,
+        "h=www.perplexity.ai\nip=1.1.1.1\nloc=JP\n",
+        42,
+    );
+    assert_eq!(ok.support, Support::Available);
+    assert_eq!(ok.country.as_deref(), Some("JP"));
+    assert_eq!(ok.ip.unwrap().to_string(), "1.1.1.1");
+    assert_eq!(ok.delay_ms, Some(42));
+    assert_eq!(ok.status_code, Some(200));
+
+    let blocked = executor::evaluate_custom_response(
+        &spec,
+        200,
+        &spec.url,
+        &headers,
+        "h=www.perplexity.ai\nip=127.0.0.1\nloc=HK\n",
+        55,
+    );
+    assert_eq!(blocked.support, Support::Unsupported);
+    assert_eq!(blocked.country.as_deref(), Some("HK"));
+    assert_eq!(blocked.ip, None);
+
+    spec.rules.region_regex = None;
+    spec.rules.region_header = Some("cf-ipcountry".into());
+    spec.rules.available_not_contains = vec!["captcha".into()];
+    spec.rules.restricted_contains = vec!["captcha".into()];
+    let mut hdrs = BTreeMap::new();
+    hdrs.insert("cf-ipcountry".into(), "SG".into());
+    let waf = executor::evaluate_custom_response(&spec, 200, &spec.url, &hdrs, "solve CAPTCHA", 19);
+    assert_eq!(waf.support, Support::Restricted);
+    assert_eq!(waf.country.as_deref(), Some("SG"));
+}
+
+#[test]
+fn custom_service_quickjs_parser_sandbox_and_timeout() {
+    let mut spec = registry::starter_presets().remove(0);
+    spec.parser_js = Some(
+        r#"function parse(res) {
+            if (!Object.isFrozen(res) || !Object.isFrozen(res.headers)) {
+                return { support: "failed", detail: "not-frozen" };
+            }
+            try { res.status = 999; } catch (_) {}
+            if (res.status !== 200) return { support: "failed", detail: "mutated" };
+            return {
+                support: "available",
+                region: "jp",
+                ip: "1.1.1.1",
+                detail: "via-js"
+            };
+        }"#
+        .into(),
+    );
+    spec.validate().unwrap();
+    let headers = BTreeMap::new();
+    let report = executor::evaluate_custom_response(&spec, 200, &spec.url, &headers, "ok", 31);
+    assert_eq!(report.support, Support::Available);
+    assert_eq!(report.country.as_deref(), Some("JP"));
+    assert_eq!(report.ip.unwrap().to_string(), "1.1.1.1");
+    assert_eq!(report.detail.as_deref(), Some("via-js"));
+    assert_eq!(report.status_code, Some(200));
+    assert_eq!(report.delay_ms, Some(31));
+
+    // Private IPs returned by JS parser must be dropped.
+    spec.parser_js =
+        Some(r#"function parse(res) { return { support: "available", ip: "127.0.0.1" }; }"#.into());
+    let filtered = executor::evaluate_custom_response(&spec, 200, &spec.url, &headers, "", 10);
+    assert_eq!(filtered.support, Support::Available);
+    assert_eq!(filtered.ip, None);
+
+    // Infinite loops must be aborted by QuickJS interrupt handler.
+    spec.parser_js = Some("function parse(res) { while (true) {} }".into());
+    let started = std::time::Instant::now();
+    let timed_out = executor::evaluate_custom_response(&spec, 200, &spec.url, &headers, "", 10);
+    assert_eq!(timed_out.support, Support::Failed);
+    assert_eq!(timed_out.detail.as_deref(), Some("parser-error"));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn custom_service_quickjs_parser_deep_freezes_res_json() {
+    let mut spec = registry::starter_presets().remove(0);
+    spec.parser_js = Some(
+        r#"function parse(res) {
+            "use strict";
+            if (!Object.isFrozen(res)
+                || !Object.isFrozen(res.headers)
+                || !Object.isFrozen(res.json)
+                || !Object.isFrozen(res.json.nested)
+                || !Object.isFrozen(res.json.nested.items)
+                || !Object.isFrozen(res.json.nested.items[1])) {
+                return { support: "failed", detail: "not-deep-frozen" };
+            }
+            let threw = 0;
+            try { res.json.nested.flag = false; } catch (_) { threw++; }
+            try { res.json.nested.items.push(99); } catch (_) { threw++; }
+            try { res.json.nested.items[1].region = "CN"; } catch (_) { threw++; }
+            if (threw !== 3 || res.json.nested.flag !== true || res.json.nested.items.length !== 2 || res.json.nested.items[1].region !== "JP") {
+                return { support: "failed", detail: "mutated" };
+            }
+            return {
+                support: "available",
+                region: res.json.nested.items[1].region,
+                detail: "deep-frozen-ok"
+            };
+        }"#
+        .into(),
+    );
+    spec.validate().unwrap();
+    let headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
+    let body = r#"{"nested":{"flag":true,"items":[1,{"region":"JP"}]}}"#;
+    let report = executor::evaluate_custom_response(&spec, 200, &spec.url, &headers, body, 15);
+    assert_eq!(report.support, Support::Available);
+    assert_eq!(report.country.as_deref(), Some("JP"));
+    assert_eq!(report.detail.as_deref(), Some("deep-frozen-ok"));
+}
+
+#[test]
+fn google_cn_derivation_antigravity_override_and_blocked_regions() {
+    let gem_cn = parse::response(Target::Gemini, 200, r#"prefix,2,1,200,"CHN",suffix"#);
+    let gem_hk = parse::response(Target::Gemini, 200, r#"prefix,2,1,200,"HKG",suffix"#);
+    let gem_jp = parse::response(Target::Gemini, 200, r#"prefix,2,1,200,"JPN",suffix"#);
+    assert_eq!(gem_hk.country.as_deref(), Some("HK"));
+    assert_eq!(gem_hk.support, Support::Unsupported);
+    assert_eq!(
+        parse::response(Target::ChatGpt, 200, "loc=CN\nip=1.1.1.1").support,
+        Support::Unsupported
+    );
+    assert_eq!(
+        parse::response(Target::ChatGpt, 200, "loc=HK\nip=1.1.1.1").support,
+        Support::Unsupported
+    );
+
+    let yt_cn = Report {
+        support: Support::Unsupported,
+        country: Some("CN".into()),
+        ..Report::default()
+    };
+    assert_eq!(
+        executor::derive_google_cn(Some(&gem_cn), None),
+        (Some("CN".into()), Some(true))
+    );
+    assert_eq!(
+        executor::derive_google_cn(None, Some(&yt_cn)),
+        (Some("CN".into()), Some(true))
+    );
+    assert_eq!(
+        executor::derive_google_cn(Some(&gem_jp), Some(&yt_cn)),
+        (Some("JP".into()), Some(false))
+    );
+
+    let mut ag = Report {
+        support: Support::Reachable,
+        ..Report::default()
+    };
+    executor::apply_google_geo_to_antigravity(&mut ag, Some("CN"), Some(true));
+    assert_eq!(ag.support, Support::Unsupported);
+    assert_eq!(ag.country.as_deref(), Some("CN"));
+    assert_eq!(ag.detail.as_deref(), Some("google-cn"));
+
+    let mut ag_ok = Report {
+        support: Support::Reachable,
+        ..Report::default()
+    };
+    executor::apply_google_geo_to_antigravity(&mut ag_ok, Some("JP"), Some(false));
+    assert_eq!(ag_ok.support, Support::Available);
+    assert_eq!(ag_ok.country.as_deref(), Some("JP"));
+}
+
+#[test]
+fn probe_pool_injects_four_hidden_slots_and_authenticated_listeners() -> Result<()> {
+    let pool = ProbePool::new()?;
+    assert_eq!(pool.slots().len(), pool::SLOT_COUNT);
+    let ports: std::collections::HashSet<u16> = pool.slots().iter().map(|s| s.port).collect();
+    assert_eq!(ports.len(), pool::SLOT_COUNT);
+    for spec in pool.slots() {
+        assert!(pool::is_internal_probe_group(&spec.group));
+        assert!(pool::is_internal_probe_listener(&spec.listener));
+        assert!(spec.proxy_url().starts_with("http://club-probe-"));
+    }
+    assert!(!pool::is_internal_probe_group("Proxy"));
+    assert!(!pool::is_internal_probe_listener("mixed"));
+
+    let mut cfg = json!({
+        "proxy-groups": [{"name": "Proxy", "type": "select", "proxies": ["NodeA"]}],
+        "listeners": [{"name": "user-in", "type": "http", "port": 9999}]
+    });
+    pool.inject_into_runtime(&mut cfg);
+    pool.inject_into_runtime(&mut cfg);
+
+    let groups = cfg["proxy-groups"].as_array().unwrap();
+    let listeners = cfg["listeners"].as_array().unwrap();
+    assert_eq!(groups.len(), 1 + pool::SLOT_COUNT);
+    assert_eq!(listeners.len(), 1 + pool::SLOT_COUNT);
+    for i in 0..pool::SLOT_COUNT {
+        let g = &groups[1 + i];
+        assert_eq!(g["hidden"], json!(true));
+        assert_eq!(g["include-all"], json!(true));
+        assert_eq!(g["empty-fallback"], json!("DIRECT"));
+        let l = &listeners[1 + i];
+        assert_eq!(l["listen"], json!("127.0.0.1"));
+        assert_eq!(l["proxy"], g["name"]);
+        assert_eq!(l["users"].as_array().unwrap().len(), 1);
+    }
+
+    pool.mark_faulty_listeners(&[json!({"service": pool.slots()[0].listener})]);
+    Ok(())
+}
+
+#[test]
+fn node_probe_cache_persists_evaluates_filters_and_snapshots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(cache::PROBE_CACHE_FILE);
+    let mut store = NodeProbeCache::default();
+    let now = 1_700_000_000_000i64;
+    let custom_id = ServiceId::Custom("openai-api".into());
+
+    store.record_delay("prof1", "JP-01", 85, now);
+    store.record_exit(
+        "prof1",
+        "JP-01",
+        &Report {
+            support: Support::Available,
+            ip: Some("1.1.1.1".parse().unwrap()),
+            country: Some("JP".into()),
+            network: Some(Network::Residential),
+            risk: Some(Risk::IpPure(15)),
+            ..Report::default()
+        },
+        now,
+    );
+    store.record_service(
+        "prof1",
+        "JP-01",
+        ServiceId::Builtin(Target::Gemini),
+        &Report {
+            support: Support::Available,
+            country: Some("JP".into()),
+            ..Report::default()
+        },
+        now,
+    );
+    store.record_service(
+        "prof1",
+        "JP-01",
+        ServiceId::Builtin(Target::ChatGpt),
+        &Report {
+            support: Support::Available,
+            country: Some("JP".into()),
+            ..Report::default()
+        },
+        now,
+    );
+    store.record_service(
+        "prof1",
+        "JP-01",
+        custom_id.clone(),
+        &Report {
+            support: Support::Available,
+            ..Report::default()
+        },
+        now,
+    );
+
+    // CN-routed node ("送中")
+    store.record_delay("prof1", "US-CN", 120, now);
+    store.record_service(
+        "prof1",
+        "US-CN",
+        ServiceId::Builtin(Target::Gemini),
+        &Report {
+            support: Support::Unsupported,
+            country: Some("CN".into()),
+            ..Report::default()
+        },
+        now,
+    );
+    store.record_service(
+        "prof1",
+        "US-CN",
+        ServiceId::Builtin(Target::ChatGpt),
+        &Report {
+            support: Support::Available,
+            country: Some("US".into()),
+            ..Report::default()
+        },
+        now,
+    );
+    store.record_service(
+        "prof1",
+        "US-CN",
+        custom_id.clone(),
+        &Report {
+            support: Support::Available,
+            ..Report::default()
+        },
+        now,
+    );
+
+    store.save_path(&path)?;
+    let mut reloaded = NodeProbeCache::load_path(&path);
+
+    let criteria = NodeFilterCriteria {
+        no_google_cn: true,
+        services: vec![
+            ServiceId::Builtin(Target::Gemini),
+            ServiceId::Builtin(Target::ChatGpt),
+            custom_id.clone(),
+        ],
+        max_risk: Some(30),
+        max_delay_ms: Some(200),
+        allowed_networks: vec![Network::Residential],
+        max_age_sec: Some(600),
+        ..Default::default()
+    };
+    assert_eq!(
+        reloaded.evaluate("prof1", "JP-01", &criteria, now + 10_000),
+        Some(true)
+    );
+    assert_eq!(
+        reloaded.evaluate("prof1", "US-CN", &criteria, now + 10_000),
+        Some(false)
+    );
+    assert_eq!(
+        reloaded.evaluate("prof1", "MISSING", &criteria, now + 10_000),
+        None
+    );
+    // Expired beyond max_age_sec -> None (needs re-probe)
+    assert_eq!(
+        reloaded.evaluate("prof1", "JP-01", &criteria, now + 700_000),
+        None
+    );
+
+    let candidates = vec!["US-CN".into(), "JP-01".into(), "MISSING".into()];
+    assert_eq!(
+        reloaded.filter_nodes("prof1", &candidates, &criteria, now + 10_000),
+        vec!["JP-01".to_owned()]
+    );
+
+    let purity_m = reloaded.to_purity_measurement("prof1", "JP-01", 60_000, now + 10_000);
+    assert!(purity_m.is_some());
+    assert_eq!(purity_m.unwrap().exit.risk, Some(Risk::IpPure(15)));
+
+    let presets = registry::starter_presets();
+    let snap = reloaded.to_js_snapshot("prof1", &presets);
+    assert_eq!(snap["nodes"]["JP-01"]["googleCn"], json!(false));
+    assert_eq!(snap["nodes"]["US-CN"]["googleCn"], json!(true));
+    assert_eq!(
+        snap["nodes"]["JP-01"]["services"]["custom:openai-api"]["support"],
+        json!("available")
+    );
+
+    assert_eq!(reloaded.prune_older_than(500, now + 1_000), 2);
+    assert!(reloaded.get("prof1", "JP-01").is_none());
+    Ok(())
+}
+
+#[test]
+fn pinned_stamp_ignores_route_version_changes_on_same_epoch() {
+    let stamp = json!({"running": true, "epoch": 7, "version": 10});
+    let same_epoch = json!({"running": true, "epoch": 7, "version": 42});
+    let diff_epoch = json!({"running": true, "epoch": 8, "version": 42});
+    let stopped = json!({"running": false, "epoch": 7, "version": 42});
+    assert!(selected::check_pinned_stamp(&same_epoch, &stamp).is_ok());
+    assert!(selected::check_pinned_stamp(&diff_epoch, &stamp).is_err());
+    assert!(selected::check_pinned_stamp(&same_epoch, &stopped).is_err());
 }

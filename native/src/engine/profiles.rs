@@ -584,7 +584,11 @@ impl Service {
             }
             Request::Export { id, path, format } => match format {
                 ExportFormat::CompiledYaml => {
-                    let cfg = self.catalog.draft().compile_export(&self.ws, &id)?;
+                    let cfg = self.catalog.draft().compile_export_with_context(
+                        &self.ws,
+                        &id,
+                        &self.compile_context(),
+                    )?;
                     let body = yaml(&cfg)?;
                     check_size(&body)?;
                     export_new(&path, body.as_bytes())?;

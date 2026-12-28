@@ -11,6 +11,26 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
     let (title, width, height) = match &value {
         Panel::Confirm { title, .. } => (title.clone(), 500., 268.),
         Panel::Services => ("服务状态".into(), 740., 716.),
+        Panel::CustomServiceEditor(id) => (
+            if id.is_some() {
+                "编辑自定义服务"
+            } else {
+                "新增自定义服务"
+            }
+            .into(),
+            740.,
+            740.,
+        ),
+        Panel::FilterGroupEditor(id) => (
+            if id.is_some() {
+                "编辑定时筛选代理组"
+            } else {
+                "新建定时筛选代理组"
+            }
+            .into(),
+            740.,
+            720.,
+        ),
         Panel::Provider(p) => (p.name.clone(), 590., 368.),
         Panel::RuleTools => ("规则集工具".into(), 590., 350.),
         Panel::Detail(title, ..) => (title.clone(), 720., 510.),
@@ -255,6 +275,14 @@ fn panel(s: State, panel: Panel, preferred_height: Signal<f32>) -> View {
             if editor.document == Document::Runtime {
                 return detail(s, title.into(), s.draft.get_untracked(), view());
             }
+            let is_js_override = matches!(
+                &editor.document,
+                Document::Override(id)
+                    if s.config().is_some_and(|c| {
+                        c.item(Kind::Override, id)
+                            .is_ok_and(|item| item["ext"] == "js")
+                    })
+            );
             let hint = match &editor.document {
                 Document::Control => {
                     "组网 mesh 和 HTTPS 诊断 mitm 仅从本机内核配置读取，不随备份同步。保存前请检查授权、域名和脚本来源。"
@@ -265,17 +293,17 @@ fn panel(s: State, panel: Panel, preferred_height: Signal<f32>) -> View {
                 Document::Profile(_) => {
                     "编辑本地 YAML。远程订阅更新会覆盖此文件，长期修改建议使用覆写。"
                 }
+                Document::Override(_) if is_js_override => {
+                    "JavaScript 覆写支持 main(config, ctx)，可通过只读 ctx.probe（节点探测缓存）和 ctx.plugins 动态筛选与编排代理组。"
+                }
                 Document::Override(_) => {
-                    "YAML 支持 +rules、proxies+、dns! 和绑定订阅的 rule-overrides。JavaScript 需要提供 main(config)。"
+                    "YAML 支持 +rules、proxies+、dns! 和绑定订阅的 rule-overrides。JavaScript 需要提供 main(config, ctx)。"
                 }
                 _ => "保存时将检查 YAML 格式。正在运行的内核会先校验，再应用新配置。",
             };
             let mut actions = row();
-            if let Document::Override(id) = &editor.document {
-                let filename = if s.config().is_some_and(|c| {
-                    c.item(Kind::Override, id)
-                        .is_ok_and(|item| item["ext"] == "js")
-                }) {
+            if matches!(&editor.document, Document::Override(_)) {
+                let filename = if is_js_override {
                     "override.js"
                 } else {
                     "override.yaml"
@@ -290,6 +318,76 @@ fn panel(s: State, panel: Panel, preferred_height: Signal<f32>) -> View {
                     });
                 }));
             }
+            let ctx_help = is_js_override.then(|| {
+                let expanded = signal(false);
+                let api_summary = "ctx.profile: { id, name }\nctx.probe: { updatedAt, nodes, services, get(name), filter({ noGoogleCn, services, anyServices, maxRisk, minPurity, maxDelayMs, countries, googleRegions }) }\nctx.plugins: { enabled, dynamicGroups }";
+                view()
+                    .rounded(px(10.))
+                    .bg(surface())
+                    .border_1()
+                    .border_color(border())
+                    .overflow_hidden()
+                    .child(
+                        row()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .gap(px(8.))
+                            .child(
+                                disclosure(
+                                    "ctx API 参考与代码片段",
+                                    move || expanded.get(),
+                                    move || expanded.update(|v| *v = !*v),
+                                )
+                                .min_h(px(28.)),
+                            )
+                            .child(spacer())
+                            .child(
+                                button("插入 AI 筛选组模板", move || {
+                                    s.draft.set(
+                                        crate::engine::plugins::JS_OVERRIDE_CTX_TEMPLATE.to_owned(),
+                                    );
+                                    s.notify("已插入 main(config, ctx) 模板");
+                                })
+                                .min_h(px(28.))
+                                .py(px(3.)),
+                            )
+                            .child(
+                                button("复制 API 说明", move || {
+                                    spawn(async move {
+                                        match set_clipboard_text(api_summary.to_owned()).await {
+                                            ClipboardWrite::Failed => {
+                                                s.error("无法写入剪贴板，请稍后重试。".into())
+                                            }
+                                            _ => s.notify("已复制 ctx API 说明"),
+                                        }
+                                    });
+                                })
+                                .min_h(px(28.))
+                                .py(px(3.)),
+                            ),
+                    )
+                    .child(when(
+                        move || expanded.get(),
+                        move || {
+                            view()
+                                .px(px(12.))
+                                .pb(px(10.))
+                                .pt(px(8.))
+                                .border_t_1()
+                                .border_color(border())
+                                .gap(px(4.))
+                                .child(secondary(
+                                    "• ctx.probe.nodes / ctx.probe.get(name)：同步只读节点探测缓存（含 exit、googleCn、services、risk、delayMs）",
+                                ))
+                                .child(secondary(
+                                    "• ctx.probe.filter({ noGoogleCn: true, services: ['gemini', 'chatgpt', 'claude'], maxRisk: 40 })：返回匹配节点名数组",
+                                ))
+                                .child(secondary(
+                                    "• ctx.plugins / ctx.profile：读取已启用插件、定时筛选组状态与当前订阅信息（同步执行，无网络 IO，限时 2 秒）",
+                                ))
+                        },
+                    ))
+            });
             content(
                 s,
                 title,
@@ -302,7 +400,12 @@ fn panel(s: State, panel: Panel, preferred_height: Signal<f32>) -> View {
                     .flex_1()
                     .gap_3()
                     .child(secondary(hint))
-                    .child(area(title, "YAML", s.draft)),
+                    .children(ctx_help)
+                    .child(area(
+                        title,
+                        if is_js_override { "JavaScript" } else { "YAML" },
+                        s.draft,
+                    )),
             )
         }
         Panel::Source(kind, id) => source(s, kind, id),
@@ -420,6 +523,8 @@ fn panel(s: State, panel: Panel, preferred_height: Signal<f32>) -> View {
             rule_edits::connection_panel(s, book, connection)
         }
         Panel::Services => themes::service_panel(s),
+        Panel::CustomServiceEditor(id) => custom_services::editor_panel(s, id),
+        Panel::FilterGroupEditor(id) => filter_groups::editor_panel(s, id),
         Panel::AppUpdate => settings::update_modal(s),
         Panel::Provider(p) => activity::provider(s, p),
         Panel::RuleTools => activity::rule_tools(s),
@@ -1303,6 +1408,19 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, preferred_height: Signal<f32
                                                 key: identity.get_untracked(),
                                             },
                                         ))
+                                    })
+                                    .min_h(px(28.))
+                                    .py(px(3.))
+                                },
+                            ))
+                            .child(when(
+                                move || !profile && script.get(),
+                                move || {
+                                    button("插入 ctx 模板", move || {
+                                        local.set(
+                                            crate::engine::plugins::JS_OVERRIDE_CTX_TEMPLATE
+                                                .to_owned(),
+                                        );
                                     })
                                     .min_h(px(28.))
                                     .py(px(3.))

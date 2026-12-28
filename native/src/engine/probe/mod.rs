@@ -1,19 +1,38 @@
-//! Read-only dashboard probes. Only fixed public HTTPS destinations, through
-//! the running core's HTTP listener. Never retry via the OS default route.
+//! Read-only dashboard probes and unified per-node service probe engine.
+//! Only public HTTPS destinations, routed strictly through the running core's
+//! proxy listeners. Never retry via the OS default route.
+pub mod cache;
+pub mod executor;
 pub(crate) mod parse;
+pub mod pool;
 pub mod purity;
+pub mod registry;
 mod selected;
+pub mod service_id;
+
+pub use cache::{
+    ExitProbeRecord, NodeFilterCriteria, NodeProbeCache, NodeProbeRecord, ServiceProbeRecord,
+};
+pub use pool::{
+    NodeProbeResult, PROBE_LISTENER_PREFIX, PROBE_SLOT_PREFIX, ProbePool, ProbeSlotSpec,
+    SLOT_COUNT, SlotLease, is_internal_probe_group, is_internal_probe_listener,
+};
+pub use registry::{
+    CUSTOM_SERVICE_ICONS, CustomServiceSpec, CustomServiceStore, DeclarativeMatchRules, HttpMethod,
+    ServiceDescriptor, all_descriptors, starter_presets, validate_public_https_url,
+};
+pub use service_id::ServiceId;
+
 use super::{
     api::{Api, Connections},
     events::Event,
 };
 use futures_util::{StreamExt, stream};
-use hyper_util::client::legacy::connect::HttpInfo;
-use reqwest::{Client, Proxy, redirect::Policy};
 pub(super) use selected::selected;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     net::{IpAddr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -23,7 +42,7 @@ use tokio::{
 };
 
 #[derive(
-    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Target {
@@ -62,6 +81,46 @@ impl Target {
         Self::Disney,
         Self::Prime,
     ];
+
+    pub const fn id_str(self) -> &'static str {
+        match self {
+            Self::Exit => "exit",
+            Self::ChatGpt => "chatgpt",
+            Self::Claude => "claude",
+            Self::Discord => "discord",
+            Self::Bilibili => "bilibili",
+            Self::Google => "google",
+            Self::GitHub => "github",
+            Self::YouTube => "youtube",
+            Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
+            Self::Netflix => "netflix",
+            Self::Disney => "disney",
+            Self::Prime => "prime",
+            Self::Spotify => "spotify",
+            Self::TikTok => "tiktok",
+        }
+    }
+
+    pub fn from_id_str(raw: &str) -> Option<Self> {
+        match raw {
+            "chatgpt" => Some(Self::ChatGpt),
+            "claude" => Some(Self::Claude),
+            "discord" => Some(Self::Discord),
+            "bilibili" => Some(Self::Bilibili),
+            "google" => Some(Self::Google),
+            "github" => Some(Self::GitHub),
+            "youtube" => Some(Self::YouTube),
+            "gemini" => Some(Self::Gemini),
+            "antigravity" => Some(Self::Antigravity),
+            "netflix" => Some(Self::Netflix),
+            "disney" => Some(Self::Disney),
+            "prime" => Some(Self::Prime),
+            "spotify" => Some(Self::Spotify),
+            "tiktok" => Some(Self::TikTok),
+            _ => None,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -105,7 +164,7 @@ impl Target {
         }
     }
 
-    fn limit(self) -> usize {
+    pub(super) fn limit(self) -> usize {
         match self {
             Self::Google | Self::GitHub | Self::Antigravity => 0,
             Self::Exit
@@ -121,7 +180,7 @@ impl Target {
         }
     }
 
-    fn stop_marker(self) -> Option<&'static [u8]> {
+    pub(super) fn stop_marker(self) -> Option<&'static [u8]> {
         match self {
             Self::Gemini => Some(b",2,1,200,\""),
             Self::Prime => Some(b"\"currentTerritory\":\""),
@@ -130,7 +189,8 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Support {
     Available,
     Reachable,
@@ -141,7 +201,8 @@ pub enum Support {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Network {
     Business,
     Hosting,
@@ -241,12 +302,15 @@ pub struct Report {
     pub abuse: Option<bool>,
     pub listed: Option<bool>,
     pub node: Option<String>,
+    pub delay_ms: Option<u32>,
+    pub status_code: Option<u16>,
+    pub detail: Option<String>,
 }
 
 #[derive(Clone)]
-pub struct Request {
+pub struct ServiceRequest {
     pub id: u64,
-    pub targets: Vec<Target>,
+    pub targets: Vec<ServiceId>,
     pub pid: u32,
     pub revision: u64,
 }
@@ -255,7 +319,7 @@ pub struct Request {
 // probes dial as INNER, which can select a different route for the same host.
 #[derive(Default)]
 pub(super) struct Routes(VecDeque<(SocketAddr, String, String)>);
-type Lookup = watch::Receiver<Routes>;
+pub(super) type Lookup = watch::Receiver<Routes>;
 impl Routes {
     pub fn clear(&mut self) {
         self.0.clear();
@@ -287,7 +351,7 @@ impl Routes {
             .push_back((SocketAddr::new(ip, port), m.host.clone(), node.clone()));
         true
     }
-    async fn lookup(mut rx: Lookup, source: SocketAddr, host: &str) -> Option<String> {
+    pub(super) async fn lookup(mut rx: Lookup, source: SocketAddr, host: &str) -> Option<String> {
         loop {
             if let Some((_, _, node)) = rx
                 .borrow_and_update()
@@ -305,7 +369,7 @@ impl Routes {
 #[derive(Default)]
 pub(super) struct Worker {
     id: u64,
-    queue: Option<mpsc::UnboundedSender<(Target, Option<Lookup>)>>,
+    queue: Option<mpsc::UnboundedSender<(ServiceId, Option<Lookup>)>>,
     tasks: JoinSet<()>,
     last_path: Option<std::time::Instant>,
 }
@@ -330,14 +394,18 @@ impl Worker {
         self.tasks.abort_all();
     }
 
-    pub fn start(
+    /// Extensible `ServiceId`-based probe worker supporting both the 14 built-in
+    /// services and user-defined custom services through the running core's
+    /// mixed listener.
+    pub fn start_services(
         &mut self,
-        request: Request,
+        request: ServiceRequest,
         runtime: Option<(Api, u16)>,
+        custom_services: Arc<BTreeMap<ServiceId, CustomServiceSpec>>,
         events: mpsc::Sender<Event>,
         routes: Option<Lookup>,
     ) {
-        let Request { id, targets, .. } = request;
+        let ServiceRequest { id, targets, .. } = request;
         // Expanding the sheet while the first cards are still loading adds
         // work to the same four slots and shares one native TLS root store.
         if runtime.is_some()
@@ -362,28 +430,54 @@ impl Worker {
             // Reading native certificate roots can block. Never do that on
             // the single service thread that also handles network switches.
             let ctx = if let Some((api, port)) = runtime {
-                tokio::task::spawn_blocking(move || client(port))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .map(|client| (client, api))
+                tokio::task::spawn_blocking(move || {
+                    let proxy_url = format!("http://127.0.0.1:{port}");
+                    let follow =
+                        executor::build_proxy_client(&proxy_url, Duration::from_secs(8), true)?;
+                    let no_redir =
+                        executor::build_proxy_client(&proxy_url, Duration::from_secs(8), false)?;
+                    Ok::<_, reqwest::Error>((follow, no_redir))
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|(follow, no_redir)| (follow, no_redir, api))
             } else {
                 None
             };
             let mut results = stream::poll_fn(move |cx| rx.poll_recv(cx))
-                .map(|(target, lookup)| {
+                .map(|(service_id, lookup)| {
                     let ctx = ctx.as_ref();
+                    let custom_services = Arc::clone(&custom_services);
                     async move {
                         let report = match ctx {
-                            Some((client, api)) => check(client, api, target, lookup).await,
+                            Some((follow, no_redir, api)) => {
+                                let spec = custom_services.get(&service_id);
+                                let chosen = match spec {
+                                    Some(s) if !s.follow_redirects || !s.headers.is_empty() => {
+                                        no_redir
+                                    }
+                                    _ => follow,
+                                };
+                                let route = executor::RouteAttribution {
+                                    api: Some(api.clone()),
+                                    lookup,
+                                };
+                                executor::probe_service(chosen, &service_id, spec, Some(&route))
+                                    .await
+                            }
                             None => Report::default(),
                         };
-                        (target, report)
+                        (service_id, report)
                     }
                 })
                 .buffer_unordered(4);
-            while let Some((target, report)) = results.next().await {
-                if events.send(Event::Probe(id, target, report)).await.is_err() {
+            while let Some((service_id, report)) = results.next().await {
+                if events
+                    .send(Event::Probe(id, service_id, report))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -391,35 +485,13 @@ impl Worker {
     }
 }
 
-fn client(port: u16) -> reqwest::Result<Client> {
-    Client::builder()
-        .no_proxy()
-        .proxy(Proxy::all(format!("http://127.0.0.1:{port}"))?)
-        .https_only(true)
-        .redirect(Policy::custom(|attempt| {
-            let url = attempt.url();
-            if attempt.previous().len() <= 3
-                && url.scheme() == "https"
-                && url.port().is_none()
-                && attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|first| first.host() == url.host())
-            {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(7))
-        .user_agent(concat!("ClashPartyNative/", env!("CLASH_CLUB_VERSION")))
-        .build()
-}
-
 // Match our exact CONNECT socket, not another user's connection to the same
 // site. The destination IP in /connections is the server, never the exit IP.
-fn node(connections: &Connections, source: std::net::SocketAddr, host: &str) -> Option<String> {
+pub(super) fn node(
+    connections: &Connections,
+    source: std::net::SocketAddr,
+    host: &str,
+) -> Option<String> {
     connections
         .connections
         .iter()
@@ -436,75 +508,6 @@ fn node(connections: &Connections, source: std::net::SocketAddr, host: &str) -> 
         .first()
         .filter(|v| !v.is_empty())
         .cloned()
-}
-
-async fn request(
-    client: &Client,
-    api: &Api,
-    target: Target,
-    url: &'static str,
-    lookup: Option<Lookup>,
-) -> reqwest::Result<Report> {
-    let mut response = client.get(url).send().await?;
-    let status = response.status().as_u16();
-    let source = response
-        .extensions()
-        .get::<HttpInfo>()
-        .map(HttpInfo::local_addr);
-    let outbound = if let Some(source) = source.filter(|addr| addr.ip().is_loopback()) {
-        let host = response.url().host_str().unwrap_or_default().to_owned();
-        timeout(Duration::from_millis(450), async {
-            if let Some(rx) = lookup {
-                return Routes::lookup(rx, source, &host).await;
-            }
-            // The private controller may return thousands of connections. Do
-            // not deserialize that list on the single network-switch thread.
-            let bytes = api
-                .request(hyper::Method::GET, "/connections", None)
-                .await
-                .ok()?;
-            tokio::task::spawn_blocking(move || {
-                let connections = serde_json::from_slice(&bytes).ok()?;
-                node(&connections, source, &host)
-            })
-            .await
-            .ok()?
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
-    let mut data = Vec::new();
-    let limit = target.limit();
-    let marker = target.stop_marker();
-    while data.len() < limit {
-        let Some(chunk) = response.chunk().await? else {
-            break;
-        };
-        let prev = data.len();
-        data.extend_from_slice(&chunk[..chunk.len().min(limit - prev)]);
-        if let Some(needle) = marker {
-            let start = prev.saturating_sub(needle.len() + 16);
-            if let Some(pos) = data[start..]
-                .windows(needle.len())
-                .position(|w| w == needle)
-                && data.len() >= start + pos + needle.len() + 16
-            {
-                break;
-            }
-        }
-    }
-    let body = String::from_utf8_lossy(&data);
-    let mut report =
-        if target == Target::Exit && url == target.url() && (200..300).contains(&status) {
-            parse::ippure(&body).unwrap_or_default()
-        } else {
-            parse::response(target, status, &body)
-        };
-    report.node = outbound;
-    Ok(report)
 }
 
 pub(in crate::engine) fn parse_exit_response(url: &str, body: &str) -> Option<Report> {
@@ -563,33 +566,6 @@ pub(in crate::engine) async fn lookup_exit_with<F: Future<Output = Report>>(
         {
             observations.push(extra);
             result = parse::combine(&observations);
-        }
-    }
-    result
-}
-
-async fn check(client: &Client, api: &Api, target: Target, lookup: Option<Lookup>) -> Report {
-    let query = |url| {
-        let lookup = lookup.clone();
-        async move {
-            match request(client, api, target, url, lookup).await {
-                Ok(report) => report,
-                Err(e) if e.is_timeout() => Report {
-                    support: Support::Timeout,
-                    ..Report::default()
-                },
-                Err(_) => Report::default(),
-            }
-        }
-    };
-    if target == Target::Exit {
-        return lookup_exit(query).await;
-    }
-    let mut result = query(target.url()).await;
-    if target == Target::ChatGpt && matches!(result.support, Support::Failed | Support::Timeout) {
-        let alternate = query("https://chatgpt.com/cdn-cgi/trace").await;
-        if alternate.support != Support::Failed {
-            result = alternate;
         }
     }
     result

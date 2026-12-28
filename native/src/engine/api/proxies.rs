@@ -54,22 +54,37 @@ impl States {
 }
 
 impl Proxies {
-    fn merge(&mut self, value: Value, mut changed: Option<&mut Vec<String>>) -> Result<()> {
+    fn merge(&mut self, value: Value, mut changed: Option<&mut Vec<String>>) -> Result<bool> {
         let delta: Changes = serde_json::from_value(value)?;
+        let mut touched = false;
         for key in delta.removed {
-            self.proxies.remove(&key);
+            if crate::engine::probe::is_internal_probe_group(&key) {
+                continue;
+            }
+            if self.proxies.remove(&key).is_some() {
+                touched = true;
+            }
         }
         for mut item in delta.nodes.into_iter().chain(delta.groups) {
             let Value::String(name) = item["name"].take() else {
                 anyhow::bail!("缺少代理名称")
             };
+            if crate::engine::probe::is_internal_probe_group(&name) {
+                continue;
+            }
+            let mut proxy = serde_json::from_value::<Proxy>(item)?;
+            if !proxy.all.is_empty() {
+                proxy
+                    .all
+                    .retain(|m| !crate::engine::probe::is_internal_probe_group(m));
+            }
             if let Some(names) = changed.as_mut() {
                 names.push(name.clone());
             }
-            self.proxies
-                .insert(name, serde_json::from_value::<Proxy>(item)?);
+            self.proxies.insert(name, proxy);
+            touched = true;
         }
-        Ok(())
+        Ok(touched)
     }
 
     async fn route_states(&mut self, rpc: &Rpc, mode: &str) -> Result<()> {
@@ -218,6 +233,7 @@ impl ProxyWatch {
                 continue;
             }
             if let (Some(value), Value::String(name)) = (row["value"].as_i64(), row["name"].take())
+                && !crate::engine::probe::is_internal_probe_group(&name)
                 && self.current.proxies.contains_key(&name)
                 && visible
                     .as_ref()
@@ -241,8 +257,12 @@ impl ProxyWatch {
         };
         let current = Arc::make_mut(&mut self.current);
         let mut changed = Vec::new();
+        let mut touched = false;
         for row in rows {
-            current.merge(row, Some(&mut changed))?;
+            touched |= current.merge(row, Some(&mut changed))?;
+        }
+        if !touched {
+            return Ok(Some(HashMap::new()));
         }
         for group in &changed {
             if let Some((expected, _)) = self.awaiting.get(group)

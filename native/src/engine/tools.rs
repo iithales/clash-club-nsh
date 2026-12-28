@@ -4,10 +4,11 @@
 use super::{
     api::Api,
     events::{Event, Page},
+    probe::{CustomServiceStore, NodeProbeResult, ProbePool},
     process::CoreFiles,
 };
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use tokio::task::JoinHandle;
 
 #[derive(Clone)]
@@ -46,29 +47,61 @@ impl Session {
     }
 }
 
+pub(super) struct Output {
+    pub event: Event,
+    pub node_probe: Option<(String, NodeProbeResult)>,
+}
+
+impl Output {
+    fn event(event: Event) -> Self {
+        Self {
+            event,
+            node_probe: None,
+        }
+    }
+}
+
 impl Tool {
-    pub(super) async fn run(self, session: Session) -> Result<Event> {
+    pub(super) async fn run(
+        self,
+        session: Session,
+        probe_pool: Option<Arc<ProbePool>>,
+        custom_services: CustomServiceStore,
+    ) -> Result<Output> {
         match self {
-            Self::Mesh(request) => request.run(session.live()?.0.ipc()?).await,
-            Self::Mitm(request) => request.run(&session).await,
-            Self::Rules(request) => request.run(&session).await,
+            Self::Mesh(request) => request
+                .run(session.live()?.0.ipc()?)
+                .await
+                .map(Output::event),
+            Self::Mitm(request) => request.run(&session).await.map(Output::event),
+            Self::Rules(request) => request.run(&session).await.map(Output::event),
             Self::Provider { profile, request } => {
                 anyhow::ensure!(profile == session.current, "订阅已切换，请重新选择集合");
                 let (api, files) = session.live()?;
-                request.run(api, files.dir.clone(), profile).await
+                request
+                    .run(api, files.dir.clone(), profile)
+                    .await
+                    .map(Output::event)
             }
             Self::Probe { proxy, services } => {
-                super::probe::selected(session.live()?.0.ipc()?, proxy, services).await
+                super::probe::selected(session.live()?.0.ipc()?, proxy, services)
+                    .await
+                    .map(Output::event)
             }
             Self::NodePlugin { plugin, proxy } => {
-                let result = super::plugins::node::run(
+                let (result, probe_result) = super::plugins::node::run_with_context(
                     session.live()?.0.ipc()?,
+                    probe_pool.as_deref(),
                     &plugin,
                     &proxy,
                     session.proxy_port,
+                    &custom_services,
                 )
                 .await?;
-                Ok(Event::NodePluginResult(std::sync::Arc::new(result)))
+                Ok(Output {
+                    event: Event::NodePluginResult(Arc::new(result)),
+                    node_probe: probe_result.map(|res| (session.current, res)),
+                })
             }
         }
     }
@@ -78,7 +111,7 @@ pub(super) struct Job {
     pub ticket: Option<u64>,
     pub origin: Option<Page>,
     pub selection: Option<u64>,
-    pub task: JoinHandle<Result<Event>>,
+    pub task: JoinHandle<Result<Output>>,
 }
 
 impl Drop for Job {

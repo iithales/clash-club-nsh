@@ -1,6 +1,10 @@
 mod preview;
 use super::*;
-use crate::{config::aggregate::is_aggregate, storage};
+use crate::{
+    config::{OverrideScope, aggregate::is_aggregate},
+    engine::plugins::{BUILTIN_DYNAMIC_FILTER, ManagedOverrideInfo, OverrideStage, PluginAction},
+    storage,
+};
 pub(super) use preview::Preview;
 use std::{
     cell::RefCell,
@@ -1045,7 +1049,6 @@ fn override_entry(s: State, c: &Catalog, position: usize, managed: &str) -> View
     }
     let mut bound_editor = None;
     {
-        use crate::config::OverrideScope;
         let profile = c.item(Kind::Profile, managed).ok();
         let global = item["global"] == true;
         let has_profile = profile.is_some();
@@ -1150,6 +1153,184 @@ fn override_entry(s: State, c: &Catalog, position: usize, managed: &str) -> View
         .child(actions)
 }
 
+fn override_pill(text: &'static str, fg: AdaptiveColor, bg: AdaptiveColor) -> View {
+    view()
+        .flex_shrink_0()
+        .px(px(7.))
+        .py(px(2.))
+        .rounded(px(999.))
+        .bg(bg)
+        .child(
+            label(text)
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg),
+        )
+}
+
+fn managed_override_entry(
+    s: State,
+    item: &ManagedOverrideInfo,
+    managed: &str,
+    has_profile: bool,
+) -> View {
+    let id = item.id.clone();
+    let name = item.name.clone();
+    let enabled = item.enabled;
+    let is_dynamic_filter = id == BUILTIN_DYNAMIC_FILTER;
+    let stage_label = match item.stage {
+        OverrideStage::Pre => "前置",
+        OverrideStage::Post => "后置",
+    };
+
+    let mut title_row = row()
+        .gap(px(6.))
+        .flex_wrap()
+        .child(heading(name.clone()).truncate().min_w(px(0.)))
+        .child(override_pill("插件托管", accent(), tint()))
+        .child(if item.builtin {
+            override_pill("内置", muted(), inset())
+        } else {
+            override_pill("自定义 JS", good(), ok_bg())
+        })
+        .child(override_pill(stage_label, muted(), inset()));
+    if !enabled {
+        title_row = title_row.child(override_pill("已停用", muted(), inset()));
+    }
+
+    let mut info = view().min_w(px(0.)).flex_1().gap(px(4.)).child(title_row);
+    if !item.description.is_empty() {
+        info = info.child(secondary(item.description.clone()).truncate());
+    }
+    if !item.summary.is_empty() {
+        info = info.child(
+            secondary(item.summary.clone())
+                .text_size(px(11.5))
+                .truncate(),
+        );
+    }
+
+    let mut actions = row().gap(px(7.)).flex_wrap();
+    if is_dynamic_filter {
+        let toggle_name = name.clone();
+        actions = actions
+            .child(
+                toggle(
+                    "切换动态筛选",
+                    move || enabled,
+                    move || s.send(Action::Plugin(PluginAction::ToggleDynamicFilter(!enabled))),
+                )
+                .label(format!("切换 {toggle_name}"))
+                .disabled(move || s.busy.get()),
+            )
+            .child(spacer())
+            .child({
+                let preview_id = id.clone();
+                button("查看生成", move || {
+                    s.send(Action::Plugin(PluginAction::PreviewManagedOverride(
+                        preview_id.clone(),
+                    )))
+                })
+                .disabled(move || s.busy.get())
+            })
+            .child(button("管理筛选组", move || {
+                s.plugins_tab.set(2);
+                s.goto(Page::Plugins);
+            }));
+    } else {
+        let global = item.global;
+        let attached = has_profile && item.profile_ids.iter().any(|p| p == managed);
+        let id_global = id.clone();
+        let id_scope = id.clone();
+        let id_toggle = id.clone();
+        let preview_id = id.clone();
+        let pid = managed.to_owned();
+        let toggle_name = name.clone();
+        actions = actions
+            .child(
+                labeled_toggle(
+                    "全局",
+                    move || global,
+                    move || {
+                        s.send(Action::Plugin(PluginAction::SetOverridePluginScope {
+                            id: id_global.clone(),
+                            profile: String::new(),
+                            scope: if global {
+                                OverrideScope::None
+                            } else {
+                                OverrideScope::Global
+                            },
+                        }));
+                    },
+                )
+                .disabled(move || s.busy.get()),
+            )
+            .child(
+                button(
+                    if global || attached {
+                        "已应用"
+                    } else {
+                        "应用"
+                    },
+                    move || {
+                        s.send(Action::Plugin(PluginAction::SetOverridePluginScope {
+                            id: id_scope.clone(),
+                            profile: pid.clone(),
+                            scope: if attached {
+                                OverrideScope::None
+                            } else {
+                                OverrideScope::Subscription
+                            },
+                        }));
+                    },
+                )
+                .opacity(if attached && !global { 0.50 } else { 1.0 })
+                .disabled(move || global || !has_profile || s.busy.get()),
+            )
+            .child(
+                toggle(
+                    "切换覆写插件",
+                    move || enabled,
+                    move || {
+                        s.send(Action::Plugin(PluginAction::ToggleOverridePlugin(
+                            id_toggle.clone(),
+                            !enabled,
+                        )))
+                    },
+                )
+                .label(format!("切换 {toggle_name}"))
+                .disabled(move || s.busy.get()),
+            )
+            .child(spacer())
+            .child(
+                button("查看生成", move || {
+                    s.send(Action::Plugin(PluginAction::PreviewManagedOverride(
+                        preview_id.clone(),
+                    )))
+                })
+                .disabled(move || s.busy.get()),
+            )
+            .child(button("管理插件", move || {
+                s.plugins_tab.set(2);
+                s.goto(Page::Plugins);
+            }));
+    }
+
+    card()
+        .key(format!("managed:{id}"))
+        .transition_colors()
+        .duration(transitions::RESPONSE)
+        .p(px(14.))
+        .gap(px(12.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(emblem(Page::Plugins.path(), enabled))
+                .child(info),
+        )
+        .child(actions)
+}
+
 fn add_subscription(s: State, address: &str) {
     let url = address.trim();
     if crate::config::subscription::parse_url(url).is_err() {
@@ -1212,22 +1393,14 @@ pub(super) fn library(s: State, kind: Kind) -> View {
             let c = s.config().unwrap();
             let items = c.items(kind);
             let profile = managed.get();
-            if items.is_empty() {
-                return empty(
-                    if profiles {
-                        "还没有订阅"
-                    } else {
-                        "还没有文件覆写"
-                    },
-                    if profiles {
-                        "添加远程地址、本地 YAML、MESL 登录，或导入已有配置。"
-                    } else {
-                        "使用 YAML、JavaScript 或 WireGuard 调整订阅配置。"
-                    },
-                );
-            }
             let q = s.filter.get().trim().to_lowercase();
             if profiles {
+                if items.is_empty() {
+                    return empty(
+                        "还没有订阅",
+                        "添加远程地址、本地 YAML、MESL 登录，或导入已有配置。",
+                    );
+                }
                 let rows: Vec<_> = items
                     .iter()
                     .enumerate()
@@ -1239,7 +1412,25 @@ pub(super) fn library(s: State, kind: Kind) -> View {
                 }
                 return stack().gap(px(10.)).children(rows);
             }
+            let plugins = s.plugins.get();
+            let managed_all = &plugins.managed_overrides;
+            if items.is_empty() && managed_all.is_empty() {
+                return empty(
+                    "还没有文件覆写",
+                    "使用 YAML、JavaScript 或 WireGuard 调整订阅配置。",
+                );
+            }
             let profile_item = c.item(Kind::Profile, &profile).ok();
+            let managed_cards: Vec<_> = managed_all
+                .iter()
+                .filter(|item| {
+                    q.is_empty()
+                        || activity::matches_filter(&q, &item.name)
+                        || activity::matches_filter(&q, &item.description)
+                        || activity::matches_filter(&q, &item.summary)
+                })
+                .map(|item| managed_override_entry(s, item, &profile, profile_item.is_some()))
+                .collect();
             let mut enabled = Vec::new();
             let mut disabled = Vec::new();
             for (i, item) in items.iter().enumerate() {
@@ -1256,16 +1447,8 @@ pub(super) fn library(s: State, kind: Kind) -> View {
                     disabled.push(card);
                 }
             }
-            if enabled.is_empty() && disabled.is_empty() {
+            if enabled.is_empty() && disabled.is_empty() && managed_cards.is_empty() {
                 return activity::clear_filter(s, what);
-            }
-            if enabled.is_empty() || disabled.is_empty() {
-                let rows = if enabled.is_empty() {
-                    disabled
-                } else {
-                    enabled
-                };
-                return stack().gap(px(10.)).children(rows);
             }
             let separator = |label: &'static str| {
                 row()
@@ -1273,12 +1456,46 @@ pub(super) fn library(s: State, kind: Kind) -> View {
                     .child(secondary(label))
                     .child(view().h(px(1.)).flex_1().bg(border()))
             };
-            stack()
-                .gap(px(10.))
-                .child(separator("已启用"))
-                .children(enabled)
-                .child(separator("未启用").pt(px(4.)))
-                .children(disabled)
+            if managed_cards.is_empty() {
+                if enabled.is_empty() || disabled.is_empty() {
+                    let rows = if enabled.is_empty() {
+                        disabled
+                    } else {
+                        enabled
+                    };
+                    return stack().gap(px(10.)).children(rows);
+                }
+                return stack()
+                    .gap(px(10.))
+                    .child(separator("已启用"))
+                    .children(enabled)
+                    .child(separator("未启用").pt(px(4.)))
+                    .children(disabled);
+            }
+            let mut list = stack().gap(px(10.));
+            let mut has_section = false;
+            if !enabled.is_empty() {
+                list = list.child(separator("已启用")).children(enabled);
+                has_section = true;
+            }
+            list = list
+                .child(if has_section {
+                    separator("插件托管").pt(px(4.))
+                } else {
+                    separator("插件托管")
+                })
+                .children(managed_cards);
+            if !disabled.is_empty() {
+                list = list
+                    .child(separator("未启用").pt(px(4.)))
+                    .children(disabled);
+            } else if items.is_empty() && q.is_empty() {
+                list = list.child(separator("文件覆写").pt(px(4.))).child(empty(
+                    "还没有文件覆写",
+                    "使用 YAML、JavaScript 或 WireGuard 调整订阅配置。",
+                ));
+            }
+            list
         })));
     view()
         .flex_1()

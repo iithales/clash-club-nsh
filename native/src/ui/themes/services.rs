@@ -1,6 +1,8 @@
 use super::{displays::scaled, *};
 use crate::{
-    engine::probe::{Network, Report, Request, Risk, Support, Target},
+    engine::probe::{
+        CustomServiceSpec, Network, Report, Risk, ServiceId, ServiceRequest, Support, Target,
+    },
     themes::ServiceLayout,
 };
 use nsh_core::element::ImageSrc;
@@ -12,7 +14,7 @@ use std::{
 pub(super) static DEFAULT_LAYOUT: std::sync::LazyLock<ServiceLayout> =
     std::sync::LazyLock::new(ServiceLayout::default);
 
-fn service_icon(target: Target) -> Svg {
+fn builtin_service_icon(target: Target) -> Svg {
     use Target::*;
     let (markup, color) = match target {
         ChatGpt => (
@@ -83,19 +85,55 @@ fn service_icon(target: Target) -> Svg {
         .flex_shrink_0()
 }
 
+fn service_icon(s: State, target: &ServiceId, size: impl Fn() -> Points + Copy + 'static) -> View {
+    match target {
+        ServiceId::Builtin(builtin) => view()
+            .flex_shrink_0()
+            .size(size)
+            .items_center()
+            .justify_center()
+            .child(builtin_service_icon(*builtin).size(size)),
+        ServiceId::Custom(slug) => {
+            let spec = s
+                .custom_services
+                .with_untracked(|list| list.iter().find(|c| c.id == *slug).cloned());
+            if let Some(spec) = spec {
+                custom_services::service_icon_view(&spec, size)
+            } else {
+                view()
+                    .flex_shrink_0()
+                    .size(size)
+                    .items_center()
+                    .justify_center()
+                    .child(icon(Page::Proxies.path(), 18., muted()).size(size))
+            }
+        }
+    }
+}
+
+fn service_name(s: State, target: &ServiceId) -> String {
+    match target {
+        ServiceId::Builtin(builtin) => builtin.name().to_owned(),
+        ServiceId::Custom(slug) => s
+            .custom_services
+            .with_untracked(|list| list.iter().find(|c| c.id == *slug).map(|c| c.name.clone()))
+            .unwrap_or_else(|| slug.clone()),
+    }
+}
+
 #[derive(Default, PartialEq, Clone)]
 pub(in crate::ui) struct Results {
     id: u64,
     selection: u64,
-    retry_at: BTreeMap<Target, Instant>,
-    pending: BTreeSet<Target>,
-    reports: BTreeMap<Target, Report>,
+    retry_at: BTreeMap<ServiceId, Instant>,
+    pending: BTreeSet<ServiceId>,
+    reports: BTreeMap<ServiceId, Report>,
 }
 
 impl Results {
     fn plan(
         &self,
-        targets: &mut Vec<Target>,
+        targets: &mut Vec<ServiceId>,
         selection: u64,
         refresh: bool,
         now: Instant,
@@ -115,16 +153,53 @@ impl Results {
     }
 
     pub(super) fn exit_node(&self) -> Option<String> {
-        self.get(Target::Exit)?.node.clone()
+        self.get(&ServiceId::EXIT)?.node.clone()
     }
 
-    fn get(&self, target: Target) -> Option<&Report> {
+    fn get(&self, target: &ServiceId) -> Option<&Report> {
         // After returning from the proxy picker, wait for the current route
         // snapshot before showing any addresses cached for the previous one.
         if self.id == 0 {
             return None;
         }
-        self.reports.get(&target)
+        self.reports.get(target)
+    }
+
+    pub fn sync_custom_services(&mut self, prev: &[CustomServiceSpec], next: &[CustomServiceSpec]) {
+        let next_map: BTreeMap<ServiceId, &CustomServiceSpec> =
+            next.iter().map(|spec| (spec.service_id(), spec)).collect();
+        let drop_ids: Vec<ServiceId> = self
+            .reports
+            .keys()
+            .chain(self.pending.iter())
+            .chain(self.retry_at.keys())
+            .filter(|id| {
+                id.is_custom()
+                    && !next_map.get(*id).is_some_and(|spec| {
+                        spec.enabled
+                            && prev
+                                .iter()
+                                .find(|old| old.id == spec.id)
+                                .is_some_and(|old| {
+                                    old.url == spec.url
+                                        && old.method == spec.method
+                                        && old.headers == spec.headers
+                                        && old.body == spec.body
+                                        && old.timeout_ms == spec.timeout_ms
+                                        && old.max_body_kb == spec.max_body_kb
+                                        && old.follow_redirects == spec.follow_redirects
+                                        && old.rules == spec.rules
+                                        && old.parser_js == spec.parser_js
+                                })
+                    })
+            })
+            .cloned()
+            .collect();
+        for id in drop_ids {
+            self.reports.remove(&id);
+            self.pending.remove(&id);
+            self.retry_at.remove(&id);
+        }
     }
 
     fn exit_location(&self, exit: &Report) -> String {
@@ -136,7 +211,7 @@ impl Results {
                     .is_none_or(|value| locality(value) == locality(name))
             })
         };
-        if let Some(zone) = self.get(Target::Bilibili)
+        if let Some(zone) = self.get(&ServiceId::Builtin(Target::Bilibili))
             && exit.ip.is_some()
             && zone.ip == exit.ip
             && zone.country.as_deref() == Some("CN")
@@ -155,20 +230,21 @@ impl Results {
         self.pending.clear();
     }
 
-    pub fn accept(&mut self, id: u64, target: Target, report: Report) -> Option<String> {
+    pub fn accept(&mut self, id: u64, target: ServiceId, report: Report) -> Option<String> {
         if id != self.id || !self.pending.remove(&target) {
             return None;
         }
-        let arrival = if target == Target::Exit && report.ip.is_some() {
+        let is_exit = target.is_exit();
+        let arrival = if is_exit && report.ip.is_some() {
             report.country.clone()
         } else {
             None
         };
         if matches!(report.support, Support::Failed | Support::Timeout)
-            || (target == Target::Exit && report.ip.is_none())
+            || (is_exit && report.ip.is_none())
         {
             self.retry_at
-                .insert(target, Instant::now() + Duration::from_secs(30));
+                .insert(target.clone(), Instant::now() + Duration::from_secs(30));
         } else {
             self.retry_at.remove(&target);
         }
@@ -184,7 +260,7 @@ impl Results {
     fn google_geo_for_node(&self, node: Option<&str>) -> Option<(String, bool)> {
         let node = node?;
         for src in [Target::Gemini, Target::YouTube] {
-            if let Some(r) = self.get(src)
+            if let Some(r) = self.get(&ServiceId::Builtin(src))
                 && r.node.as_deref() == Some(node)
                 && let Some(code) = r.country.as_deref()
             {
@@ -198,11 +274,12 @@ impl Results {
 
     // Only infer an address when we actually observed both connections on
     // the same outbound and all the evidence agrees. Label it as a reference.
-    fn address(&self, target: Target) -> (Option<String>, Option<std::net::IpAddr>, bool) {
+    fn address(&self, target: &ServiceId) -> (Option<String>, Option<std::net::IpAddr>, bool) {
         let Some(report) = self.get(target) else {
             return (None, None, false);
         };
-        let region = if target == Target::Antigravity {
+        let builtin = target.as_builtin();
+        let region = if builtin == Some(Target::Antigravity) {
             report.country.clone().or_else(|| {
                 self.google_geo_for_node(report.node.as_deref())
                     .map(|(code, _)| code)
@@ -218,8 +295,8 @@ impl Results {
         // Google's own GeoIP, which can differ from Cloudflare/IPPure ("送中").
         // Never borrow a peer's country for them; only infer the reference IP.
         let borrow_country = !matches!(
-            target,
-            Target::Gemini | Target::YouTube | Target::Antigravity
+            builtin,
+            Some(Target::Gemini | Target::YouTube | Target::Antigravity)
         );
         let mut candidate = report.ip;
         let mut country = region;
@@ -284,12 +361,18 @@ impl State {
         let all = self
             .panel
             .with_untracked(|p| matches!(p, Some(Panel::Services)));
-        let mut targets = Vec::new();
+        let mut targets: Vec<ServiceId> = Vec::new();
         if layout.exit || all {
-            targets.push(Target::Exit);
+            targets.push(ServiceId::EXIT);
         }
         if all {
-            targets.extend(Target::SERVICES);
+            targets.extend(ServiceId::builtin_services());
+            targets.extend(self.custom_services.with_untracked(|list| {
+                list.iter()
+                    .filter(|spec| spec.enabled)
+                    .map(CustomServiceSpec::service_id)
+                    .collect::<Vec<_>>()
+            }));
         } else if let Some(services) = layout.services {
             targets.extend(
                 service_order(self, &services)
@@ -318,8 +401,8 @@ impl State {
             self.probes.set(results);
             return;
         }
-        results.pending.extend(targets.iter().copied());
-        let request = Request {
+        results.pending.extend(targets.iter().cloned());
+        let request = ServiceRequest {
             id: results.id,
             targets,
             pid,
@@ -333,6 +416,7 @@ impl State {
     }
 
     fn open_services(self) {
+        self.services_tab.set(0);
         self.panel.set(Some(Panel::Services));
         self.check_services(false);
     }
@@ -514,7 +598,7 @@ fn exit_info(s: State) -> (String, Option<String>, Option<Risk>) {
         return (reason.to_owned(), None, None);
     }
     s.probes.with(|v| {
-        if let Some(r) = v.get(Target::Exit) {
+        if let Some(r) = v.get(&ServiceId::EXIT) {
             if let Some(ip) = r.ip {
                 let detail = match r.network {
                     Some(kind) => format!("{} · {ip}", network_name(kind)),
@@ -524,7 +608,7 @@ fn exit_info(s: State) -> (String, Option<String>, Option<Risk>) {
             }
             return ("出口查询失败".into(), None, None);
         }
-        let status = if v.pending.contains(&Target::Exit) {
+        let status = if v.pending.contains(&ServiceId::EXIT) {
             "正在查询出口…"
         } else {
             "等待检测"
@@ -575,6 +659,60 @@ pub(super) fn exit(s: State) -> View {
         )
 }
 
+fn custom_badge() -> View {
+    view()
+        .flex_shrink_0()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(inset())
+        .child(
+            label("自定义")
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(accent()),
+        )
+}
+
+fn service_name_cell(name: String, custom: bool, width: f32) -> View {
+    let mut cell = row().w(px(width)).min_w(px(0.)).gap(px(4.)).items_center();
+    cell = cell.child(
+        heading(name)
+            .text_size(px(14.))
+            .min_w(px(0.))
+            .flex_shrink(1.)
+            .truncate(),
+    );
+    if custom {
+        cell = cell.child(custom_badge());
+    }
+    cell
+}
+
+fn sanitize_detail(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(40)
+        .collect()
+}
+
+fn format_detail(raw: &str) -> String {
+    let clean = sanitize_detail(raw);
+    match clean.as_str() {
+        "originals-only" => "仅自制内容".into(),
+        "disallowed-isp" => "运营商受限".into(),
+        "coming-soon" => "尚未上线".into(),
+        "unsupported-region" => "地区不支持".into(),
+        "blocked" => "已阻止".into(),
+        "parser-error" => "脚本解析错误".into(),
+        "invalid-url" => "无效地址".into(),
+        _ => clean,
+    }
+}
+
 #[derive(PartialEq, Clone)]
 struct Row {
     status: &'static str,
@@ -585,8 +723,9 @@ struct Row {
 }
 
 impl Row {
-    fn read(s: State, target: Target) -> Self {
+    fn read(s: State, target: &ServiceId) -> Self {
         let empty = s.probe_unavailable();
+        let builtin = target.as_builtin();
         s.probes.with(|results| {
             let report = results.get(target).filter(|_| empty.is_none());
             let mut tone = report.map(|r| r.support);
@@ -595,7 +734,7 @@ impl Row {
             } else {
                 (None, None, false)
             };
-            if target == Target::Antigravity
+            if builtin == Some(Target::Antigravity)
                 && tone == Some(Support::Reachable)
                 && let Some((_, blocked)) =
                     results.google_geo_for_node(report.and_then(|r| r.node.as_deref()))
@@ -612,8 +751,8 @@ impl Row {
                 Some(Support::Restricted) => "受限",
                 Some(Support::Unsupported)
                     if matches!(
-                        target,
-                        Target::Gemini | Target::YouTube | Target::Antigravity
+                        builtin,
+                        Some(Target::Gemini | Target::YouTube | Target::Antigravity)
                     ) && country.as_deref() == Some("CN") =>
                 {
                     "已送中"
@@ -621,7 +760,7 @@ impl Row {
                 Some(Support::Unsupported) => "地区受限",
                 Some(Support::Timeout) => "超时",
                 Some(Support::Failed) => "失败",
-                None => empty.unwrap_or(if results.pending.contains(&target) {
+                None => empty.unwrap_or(if results.pending.contains(target) {
                     "检测中"
                 } else {
                     "待检测"
@@ -630,22 +769,37 @@ impl Row {
             let region = country
                 .as_ref()
                 .map_or_else(String::new, |c| format!("{} {}", flag(c), place(c)));
+            let detail = report
+                .and_then(|r| r.detail.as_deref())
+                .map(format_detail)
+                .filter(|d| !d.is_empty());
             let ip = match ip {
-                Some(addr) if inferred => format!("≈ {addr}"),
-                Some(addr) => addr.to_string(),
-                None if matches!(
-                    tone,
-                    Some(
-                        Support::Reachable
-                            | Support::Available
-                            | Support::Restricted
-                            | Support::Unsupported
-                    )
-                ) =>
-                {
-                    "未返回 IP".into()
-                }
-                None => "—".into(),
+                Some(addr) if !inferred => addr.to_string(),
+                Some(addr) => match detail {
+                    Some(d)
+                        if target.is_custom()
+                            || matches!(tone, Some(Support::Restricted | Support::Unsupported)) =>
+                    {
+                        d
+                    }
+                    _ => format!("≈ {addr}"),
+                },
+                None => match detail {
+                    Some(d) => d,
+                    None if matches!(
+                        tone,
+                        Some(
+                            Support::Reachable
+                                | Support::Available
+                                | Support::Restricted
+                                | Support::Unsupported
+                        )
+                    ) =>
+                    {
+                        "未返回 IP".into()
+                    }
+                    None => "—".into(),
+                },
             };
             Self {
                 status,
@@ -701,19 +855,19 @@ fn hover_fill(s: State, alpha: Option<f32>, classic: AdaptiveColor) -> AdaptiveC
     }
 }
 
-fn tile(s: State, target: Target, layout: &ServiceLayout) -> View {
-    let data = computed(move || Row::read(s, target));
-    let name = target.name();
+fn tile(s: State, target: ServiceId, layout: &ServiceLayout) -> View {
+    let read_target = target.clone();
+    let data = computed(move || Row::read(s, &read_target));
+    let name = service_name(s, &target);
     let (show_ip, show_region) = (layout.show_ip, layout.show_region);
     let show_status = layout.show_status.unwrap_or(true);
     let font = layout.font_size;
     let mut title = row().gap(px(5.));
     if layout.show_icon {
         let size = layout.icon_size;
-        title = title.child(
-            service_icon(target)
-                .size(move || size.map_or_else(|| scaled(0.016, 17., 24.), |n| px(n as f32))),
-        );
+        title = title.child(service_icon(s, &target, move || {
+            size.map_or_else(|| scaled(0.016, 17., 24.), |n| px(n as f32))
+        }));
     }
     let mut tile = control(format!("查看 {name} 服务状态"), move || {
         s.open_services()
@@ -751,6 +905,7 @@ fn tile(s: State, target: Target, layout: &ServiceLayout) -> View {
         tile = tile.border_1().border_color(super::dashboard::tone(b));
     }
     let hover_alpha = layout.hover_alpha;
+    let is_custom = target.is_custom();
     let tile = tile
         .hover(move |v| v.bg(hover_fill(s, hover_alpha, hover())))
         .child({
@@ -763,6 +918,9 @@ fn tile(s: State, target: Target, layout: &ServiceLayout) -> View {
                     .flex_1()
                     .truncate(),
             );
+            if is_custom {
+                row_view = row_view.child(custom_badge());
+            }
             if show_status {
                 row_view = row_view.child(
                     label(move || data.with(|v| v.status))
@@ -789,14 +947,27 @@ fn cannot_refresh(s: State) -> bool {
     s.probe_unavailable().is_some() || s.probes.with(|v| !v.pending.is_empty())
 }
 
-fn service_order(s: State, layout: &ServiceLayout) -> Vec<Target> {
-    s.themes.preferences.with(|prefs| {
+fn service_order(s: State, layout: &ServiceLayout) -> Vec<ServiceId> {
+    let enabled_custom: Vec<ServiceId> = s.custom_services.with(|list| {
+        list.iter()
+            .filter(|spec| spec.enabled)
+            .map(CustomServiceSpec::service_id)
+            .collect()
+    });
+    let mut order = s.themes.preferences.with(|prefs| {
         if prefs.services.is_empty() {
             ServiceLayout::complete_order(&layout.items)
         } else {
-            prefs.services.clone()
+            ServiceLayout::complete_order(&prefs.services)
         }
-    })
+    });
+    order.retain(|id| id.as_builtin_service().is_some() || enabled_custom.contains(id));
+    for custom in enabled_custom {
+        if !order.contains(&custom) {
+            order.push(custom);
+        }
+    }
+    order
 }
 
 pub(super) fn card(s: State, layout: &ServiceLayout) -> View {
@@ -854,10 +1025,13 @@ pub(super) fn card(s: State, layout: &ServiceLayout) -> View {
     )
 }
 
-fn service_list(s: State, order: Vec<Target>) -> View {
+fn service_list(s: State, order: Vec<ServiceId>) -> View {
     let mut list = view().w_full().gap(px(4.));
     for target in order {
-        let data = computed(move || Row::read(s, target));
+        let read_target = target.clone();
+        let data = computed(move || Row::read(s, &read_target));
+        let name = service_name(s, &target);
+        let is_custom = target.is_custom();
         list = list.child(
             row()
                 .h(px(39.))
@@ -865,8 +1039,8 @@ fn service_list(s: State, order: Vec<Target>) -> View {
                 .gap(px(6.))
                 .rounded(px(8.))
                 .hover(|v| v.bg(surface()))
-                .child(service_icon(target).size(px(18.)))
-                .child(heading(target.name()).text_size(px(14.)).w(px(96.)))
+                .child(service_icon(s, &target, || px(18.)))
+                .child(service_name_cell(name, is_custom, 112.))
                 .child(
                     label(move || data.with(|v| v.status))
                         .w(px(70.))
@@ -885,7 +1059,7 @@ fn service_list(s: State, order: Vec<Target>) -> View {
                 )
                 .child(
                     secondary(move || data.with(|v| v.node.clone()))
-                        .w(px(116.))
+                        .w(px(108.))
                         .truncate(),
                 ),
         );
@@ -893,22 +1067,42 @@ fn service_list(s: State, order: Vec<Target>) -> View {
     list
 }
 
-fn service_editor(s: State, order: Memo<Vec<Target>>, count: usize) -> View {
-    let len = Target::SERVICES.len();
+fn service_editor(s: State, order: Memo<Vec<ServiceId>>, count: usize) -> View {
+    // Track custom service edits (name/icon/color) even when IDs stay identical.
+    s.custom_services.with(|_| ());
+    let items = order.get();
+    let len = items.len();
     view()
         .gap(px(4.))
-        .children(order.get().into_iter().enumerate().map(|(i, target)| {
-            let name = target.name();
+        .children(items.into_iter().enumerate().map(|(i, target)| {
+            let name = service_name(s, &target);
+            let is_custom = target.is_custom();
+            let move_target = target.clone();
             let move_to = move |index: usize| {
                 let mut next = order.get_untracked();
-                if index >= next.len() || next.get(i) != Some(&target) {
+                if index >= next.len() || next.get(i) != Some(&move_target) {
                     return;
                 }
                 next.remove(i);
-                next.insert(index, target);
+                next.insert(index, move_target.clone());
                 s.themes.change(s, |prefs| prefs.services = next);
             };
             let visible = i < count;
+            let mut title_row = row()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    heading(name.clone())
+                        .text_size(px(14.))
+                        .min_w(px(0.))
+                        .flex_shrink(1.)
+                        .truncate(),
+                );
+            if is_custom {
+                title_row = title_row.child(custom_badge());
+            }
             let mut item = row()
                 .h(px(39.))
                 .px(px(9.))
@@ -916,17 +1110,18 @@ fn service_editor(s: State, order: Memo<Vec<Target>>, count: usize) -> View {
                 .rounded(px(8.))
                 .bg(if visible { tint() } else { surface() })
                 .child(secondary(format!("{:02}", i + 1)))
-                .child(service_icon(target).size(px(18.)))
-                .child(heading(name).text_size(px(14.)).flex_1());
+                .child(service_icon(s, &target, || px(18.)))
+                .child(title_row);
             if count < len {
                 let action = if visible {
                     "移出概览"
                 } else {
                     "移入概览"
                 };
+                let move_toggle = move_to.clone();
                 item = item.child(
                     control(format!("{action} {name}"), move || {
-                        move_to(if visible { count } else { 0 })
+                        move_toggle(if visible { count } else { 0 })
                     })
                     .px(px(9.))
                     .h(px(30.))
@@ -935,9 +1130,10 @@ fn service_editor(s: State, order: Memo<Vec<Target>>, count: usize) -> View {
                     .child(label(action).text_color(if visible { muted() } else { accent() })),
                 );
             }
+            let move_up = move_to.clone();
             item.child(
                 icon_button(format!("上移{name}"), "M5 15l7-7 7 7", ink(), move || {
-                    move_to(i.saturating_sub(1))
+                    move_up(i.saturating_sub(1))
                 })
                 .disabled(i == 0),
             )
@@ -951,62 +1147,66 @@ fn service_editor(s: State, order: Memo<Vec<Target>>, count: usize) -> View {
 }
 
 pub(in crate::ui) fn service_panel(s: State) -> View {
-    let editing = signal(false);
+    let tab = s.services_tab;
     let layout = computed(move || dashboard::probe_layout(s).services.unwrap_or_default());
     let order = computed(move || layout.with(|layout| service_order(s, layout)));
     let count = move || layout.with(ServiceLayout::visible_count);
     forms::content(
         s,
         "服务状态",
-        dynamic(move || {
-            if editing.get() {
-                row()
-                    .gap(px(8.))
-                    .child(
-                        button("恢复默认顺序", move || {
-                            s.themes.change(s, |prefs| prefs.services.clear())
-                        })
-                        .disabled(move || {
-                            pending(s) || s.themes.preferences.with(|p| p.services.is_empty())
-                        }),
-                    )
-                    .child(
-                        primary_button("完成", move || editing.set(false))
-                            .disabled(move || pending(s)),
-                    )
-            } else {
-                row()
-                    .gap(px(8.))
-                    .child(button("排序与展示", move || editing.set(true)))
-                    .child(
-                        button("重新检测全部", move || s.check_services(true))
-                            .disabled(move || cannot_refresh(s)),
-                    )
-            }
+        dynamic(move || match tab.get() {
+            1 => row()
+                .gap(px(8.))
+                .child(
+                    button("恢复默认顺序", move || {
+                        s.themes.change(s, |prefs| prefs.services.clear())
+                    })
+                    .disabled(move || {
+                        pending(s) || s.themes.preferences.with(|p| p.services.is_empty())
+                    }),
+                )
+                .child(primary_button("完成", move || tab.set(0)).disabled(move || pending(s))),
+            2 => row()
+                .gap(px(8.))
+                .child(primary_button("新增服务", move || {
+                    s.custom_service_test.set(None);
+                    s.panel.set(Some(Panel::CustomServiceEditor(None)));
+                }))
+                .child(button("完成", move || {
+                    tab.set(0);
+                    s.check_services(false);
+                })),
+            _ => row()
+                .gap(px(8.))
+                .child(button("自定义服务", move || tab.set(2)))
+                .child(button("排序与展示", move || tab.set(1)))
+                .child(
+                    button("重新检测全部", move || s.check_services(true))
+                        .disabled(move || cannot_refresh(s)),
+                ),
         }),
-        dynamic(move || {
-            if editing.get() {
-                return view()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .gap(px(10.))
-                    .child(secondary(move || {
-                        format!(
-                            "前 {} 项显示在概览。移入的服务排在首位，其他服务依次后移。",
-                            count()
-                        )
-                    }))
-                    .child(
-                        scrolled(dynamic_view(move || service_editor(s, order, count())))
-                            .disabled(move || pending(s)),
-                    );
-            }
-            untracked(|| service_details(s, order))
+        dynamic(move || match tab.get() {
+            1 => view()
+                .flex_1()
+                .min_h(px(0.))
+                .gap(px(10.))
+                .child(secondary(move || {
+                    format!(
+                        "前 {} 项显示在概览。移入的服务排在首位，其他服务依次后移。",
+                        count()
+                    )
+                }))
+                .child(
+                    scrolled(dynamic_view(move || service_editor(s, order, count())))
+                        .disabled(move || pending(s)),
+                ),
+            2 => custom_services::list_view(s),
+            _ => untracked(|| service_details(s, order)),
         }),
     )
 }
 
-fn service_details(s: State, order: Memo<Vec<Target>>) -> View {
+fn service_details(s: State, order: Memo<Vec<ServiceId>>) -> View {
     view()
         .flex_1()
         .min_h(px(0.))
@@ -1034,7 +1234,7 @@ fn service_details(s: State, order: Memo<Vec<Target>>) -> View {
                 );
             }
             let mut section = view().gap(px(4.)).child(with_risk(line, risk));
-            if let Some(ip) = s.probes.with(|v| v.get(Target::Exit)?.secondary_ipv6) {
+            if let Some(ip) = s.probes.with(|v| v.get(&ServiceId::EXIT)?.secondary_ipv6) {
                 section = section.child(secondary(format!("IPv6   {ip}")).min_w(px(0.)).truncate());
             }
             section
@@ -1044,13 +1244,14 @@ fn service_details(s: State, order: Memo<Vec<Target>>) -> View {
                 .gap(px(6.))
                 .px(px(9.))
                 .h(px(24.))
-                .child(secondary("服务").w(px(120.)))
+                .child(secondary("服务").w(px(136.)))
                 .child(secondary("状态").w(px(70.)))
                 .child(secondary("地区").w(px(98.)))
                 .child(secondary("出口 IP").flex_1())
-                .child(secondary("实际节点").w(px(116.))),
+                .child(secondary("实际节点").w(px(108.))),
         )
         .child(scrolled(dynamic_view(move || {
+            s.custom_services.with(|_| ());
             let order = order.get();
             untracked(|| service_list(s, order))
         })))
@@ -1060,26 +1261,6 @@ fn service_details(s: State, order: Memo<Vec<Target>>) -> View {
             )
             .text_size(px(12.)),
         )
-}
-
-fn target_from_service_name(name: &str) -> Option<Target> {
-    match name {
-        "chatgpt" => Some(Target::ChatGpt),
-        "claude" => Some(Target::Claude),
-        "discord" => Some(Target::Discord),
-        "bilibili" => Some(Target::Bilibili),
-        "google" => Some(Target::Google),
-        "github" => Some(Target::GitHub),
-        "youtube" => Some(Target::YouTube),
-        "gemini" => Some(Target::Gemini),
-        "antigravity" => Some(Target::Antigravity),
-        "netflix" => Some(Target::Netflix),
-        "disney-plus" => Some(Target::Disney),
-        "prime-video" => Some(Target::Prime),
-        "spotify" => Some(Target::Spotify),
-        "tiktok" => Some(Target::TikTok),
-        _ => None,
-    }
 }
 
 pub(in crate::ui) fn node_exit_summary(exit: &crate::engine::plugins::NodeExitInfo) -> View {
@@ -1115,29 +1296,33 @@ pub(in crate::ui) fn node_exit_summary(exit: &crate::engine::plugins::NodeExitIn
 }
 
 pub(in crate::ui) fn node_service_table(
+    s: State,
     services: &[crate::engine::plugins::NodeServiceItem],
     fallback_ip: Option<&str>,
 ) -> View {
-    let order = ServiceLayout::complete_order(&DEFAULT_LAYOUT.items);
+    let order = service_order(s, &DEFAULT_LAYOUT);
     let mut sorted: Vec<&crate::engine::plugins::NodeServiceItem> = services.iter().collect();
     sorted.sort_by_key(|item| {
-        target_from_service_name(&item.name)
-            .and_then(|t| order.iter().position(|o| *o == t))
+        order
+            .iter()
+            .position(|o| *o == item.service_id)
             .unwrap_or(usize::MAX)
     });
 
     let mut list = view().w_full().gap(px(4.));
     for item in sorted {
-        let target = target_from_service_name(&item.name);
-        let display_name = target
+        let display_name = item
+            .service_id
+            .as_builtin()
             .map(|t| t.name().to_owned())
             .unwrap_or_else(|| item.name.clone());
-        let icon_view = target
-            .map(|t| service_icon(t).size(px(18.)))
-            .unwrap_or_else(|| icon(Page::Proxies.path(), 18., muted()));
+        let is_custom = item.custom || item.service_id.is_custom();
+        let icon_view = service_icon(s, &item.service_id, || px(18.));
         let status_color = match item.status_code.as_str() {
-            "available" => good(),
-            "originals-only" | "restricted" | "disallowed-isp" | "coming-soon" => accent(),
+            "available" | "reachable" => good(),
+            "originals-only" | "restricted" | "disallowed-isp" | "coming-soon" | "timeout" => {
+                accent()
+            }
             _ => danger(),
         };
         let region_text = if item.region.is_empty() {
@@ -1145,12 +1330,15 @@ pub(in crate::ui) fn node_service_table(
         } else {
             format!("{} {}", flag(&item.region), place(&item.region))
         };
+        let detail_text = format_detail(&item.detail);
         let ip_text = if !item.ip.is_empty() {
             item.ip.clone()
+        } else if !detail_text.is_empty() {
+            detail_text
         } else if let Some(ip) = fallback_ip.filter(|_| {
             matches!(
                 item.status_code.as_str(),
-                "available" | "originals-only" | "restricted" | "disallowed-isp"
+                "available" | "reachable" | "originals-only" | "restricted" | "disallowed-isp"
             )
         }) {
             format!("≈ {ip}")
@@ -1170,7 +1358,7 @@ pub(in crate::ui) fn node_service_table(
                 .rounded(px(8.))
                 .hover(|v| v.bg(surface()))
                 .child(icon_view)
-                .child(heading(display_name).text_size(px(14.)).w(px(96.)))
+                .child(service_name_cell(display_name, is_custom, 112.))
                 .child(
                     label(item.status_label.clone())
                         .w(px(70.))
@@ -1178,7 +1366,7 @@ pub(in crate::ui) fn node_service_table(
                 )
                 .child(regional_label(move || region_text.clone(), || px(13.), label).w(px(98.)))
                 .child(label(ip_text).flex_1().min_w(px(0.)).truncate())
-                .child(secondary(delay_text).w(px(116.)).truncate()),
+                .child(secondary(delay_text).w(px(108.)).truncate()),
         );
     }
 
@@ -1191,11 +1379,11 @@ pub(in crate::ui) fn node_service_table(
                 .gap(px(6.))
                 .px(px(9.))
                 .h(px(24.))
-                .child(secondary("服务").w(px(120.)))
+                .child(secondary("服务").w(px(136.)))
                 .child(secondary("状态").w(px(70.)))
                 .child(secondary("地区").w(px(98.)))
                 .child(secondary("出口 IP").flex_1())
-                .child(secondary("耗时").w(px(116.))),
+                .child(secondary("耗时").w(px(108.))),
         )
         .child(scrolled(list))
         .child(
@@ -1206,10 +1394,12 @@ pub(in crate::ui) fn node_service_table(
         )
 }
 
-pub(in crate::ui) fn node_service_loading_table() -> View {
-    let order = ServiceLayout::complete_order(&DEFAULT_LAYOUT.items);
+pub(in crate::ui) fn node_service_loading_table(s: State) -> View {
+    let order = service_order(s, &DEFAULT_LAYOUT);
     let mut list = view().w_full().gap(px(4.));
     for target in order {
+        let name = service_name(s, &target);
+        let is_custom = target.is_custom();
         list = list.child(
             row()
                 .h(px(39.))
@@ -1217,12 +1407,12 @@ pub(in crate::ui) fn node_service_loading_table() -> View {
                 .gap(px(6.))
                 .rounded(px(8.))
                 .hover(|v| v.bg(surface()))
-                .child(service_icon(target).size(px(18.)))
-                .child(heading(target.name()).text_size(px(14.)).w(px(96.)))
+                .child(service_icon(s, &target, || px(18.)))
+                .child(service_name_cell(name, is_custom, 112.))
                 .child(secondary("检测中…").w(px(70.)))
                 .child(secondary("").w(px(98.)))
                 .child(secondary("—").flex_1().min_w(px(0.)))
-                .child(secondary("—").w(px(116.))),
+                .child(secondary("—").w(px(108.))),
         );
     }
 
@@ -1246,11 +1436,11 @@ pub(in crate::ui) fn node_service_loading_table() -> View {
                 .gap(px(6.))
                 .px(px(9.))
                 .h(px(24.))
-                .child(secondary("服务").w(px(120.)))
+                .child(secondary("服务").w(px(136.)))
                 .child(secondary("状态").w(px(70.)))
                 .child(secondary("地区").w(px(98.)))
                 .child(secondary("出口 IP").flex_1())
-                .child(secondary("耗时").w(px(116.))),
+                .child(secondary("耗时").w(px(108.))),
         )
         .child(scrolled(list))
         .child(secondary("正在通过所选节点并行探测出口与各服务状态，请稍候…").text_size(px(12.)))
@@ -1263,14 +1453,14 @@ mod tests {
     #[test]
     fn probe_cache_retries_only_failed_targets_and_expires_on_route_change() {
         use Target::*;
-        let visible = [Exit, GitHub, Gemini, ChatGpt, Claude];
+        let visible = [Exit, GitHub, Gemini, ChatGpt, Claude].map(ServiceId::Builtin);
         let mut cache = Results {
             id: 1,
             selection: 7,
-            pending: visible.into(),
+            pending: visible.iter().cloned().collect(),
             ..Default::default()
         };
-        for (target, support) in visible.into_iter().zip([
+        for (target, support) in visible.iter().cloned().zip([
             Support::Available,
             Support::Reachable,
             Support::Restricted,
@@ -1288,22 +1478,25 @@ mod tests {
             );
         }
         let mut targets = visible.to_vec();
-        let due = cache.retry_at[&Claude];
+        let due = cache.retry_at[&ServiceId::Builtin(Claude)];
         assert!(
             cache
                 .plan(
                     &mut targets,
                     7,
                     false,
-                    cache.retry_at[&ChatGpt] - Duration::from_secs(1)
+                    cache.retry_at[&ServiceId::Builtin(ChatGpt)] - Duration::from_secs(1)
                 )
                 .is_none()
         );
         targets = visible.to_vec();
         assert!(cache.plan(&mut targets, 7, false, due).is_some());
-        assert_eq!(targets, [ChatGpt, Claude]);
+        assert_eq!(
+            targets,
+            [ServiceId::Builtin(ChatGpt), ServiceId::Builtin(Claude)]
+        );
         cache.pending.extend(targets);
-        for t in [ChatGpt, Claude] {
+        for t in [ServiceId::Builtin(ChatGpt), ServiceId::Builtin(Claude)] {
             cache.accept(
                 1,
                 t,
@@ -1365,7 +1558,7 @@ mod tests {
         };
         let results = Results {
             id: 1,
-            reports: [(Target::Bilibili, zone)].into(),
+            reports: [(ServiceId::Builtin(Target::Bilibili), zone)].into(),
             ..Default::default()
         };
         assert_eq!(results.exit_location(&exit), "🇨🇳 中国 · 广东 · 深圳");
@@ -1379,10 +1572,22 @@ mod tests {
     #[test]
     fn service_addresses_are_scoped_to_route_country_and_generation() {
         use Target::*;
+        let exit = ServiceId::Builtin(Exit);
+        let chatgpt = ServiceId::Builtin(ChatGpt);
+        let claude = ServiceId::Builtin(Claude);
+        let discord = ServiceId::Builtin(Discord);
+        let google = ServiceId::Builtin(Google);
         let known = "203.0.113.1".parse().unwrap();
         let mut results = Results {
             id: 5,
-            pending: [Exit, ChatGpt, Claude, Discord, Google].into(),
+            pending: [
+                exit.clone(),
+                chatgpt.clone(),
+                claude.clone(),
+                discord.clone(),
+                google.clone(),
+            ]
+            .into(),
             ..Default::default()
         };
         let mut report = Report {
@@ -1390,12 +1595,12 @@ mod tests {
             node: Some("Tokyo".into()),
             ..Default::default()
         };
-        results.accept(4, Exit, report.clone());
-        assert!(results.pending.contains(&Exit));
-        results.accept(5, ChatGpt, report.clone());
+        results.accept(4, exit.clone(), report.clone());
+        assert!(results.pending.contains(&exit));
+        results.accept(5, chatgpt.clone(), report.clone());
         results.accept(
             5,
-            Google,
+            google.clone(),
             Report {
                 node: Some("Osaka".into()),
                 ..report.clone()
@@ -1403,7 +1608,7 @@ mod tests {
         );
         results.accept(
             5,
-            Discord,
+            discord.clone(),
             Report {
                 country: Some("CA".into()),
                 ..report.clone()
@@ -1411,32 +1616,40 @@ mod tests {
         );
         report.country = Some("JP".into());
         report.ip = Some(known);
-        assert_eq!(results.accept(4, Exit, report.clone()), None);
+        assert_eq!(results.accept(4, exit.clone(), report.clone()), None);
         assert_eq!(
-            results.accept(5, Exit, report.clone()).as_deref(),
+            results.accept(5, exit.clone(), report.clone()).as_deref(),
             Some("JP")
         );
-        assert_eq!(results.accept(5, Exit, report.clone()), None);
+        assert_eq!(results.accept(5, exit.clone(), report.clone()), None);
         assert_eq!(
-            results.address(ChatGpt),
+            results.address(&chatgpt),
             (Some("JP".into()), Some(known), true)
         );
-        assert_eq!(results.address(Discord), (Some("CA".into()), None, false));
-        assert_eq!(results.address(Google), (None, None, false));
+        assert_eq!(results.address(&discord), (Some("CA".into()), None, false));
+        assert_eq!(results.address(&google), (None, None, false));
         report.ip = Some("192.0.2.2".parse().unwrap());
-        assert_eq!(results.accept(5, Claude, report.clone()), None);
-        assert_eq!(results.address(ChatGpt), (None, None, false));
+        assert_eq!(results.accept(5, claude.clone(), report.clone()), None);
+        assert_eq!(results.address(&chatgpt), (None, None, false));
         assert_eq!(
-            results.address(Claude),
+            results.address(&claude),
             (report.country.clone(), report.ip, false)
         );
         assert_eq!(
-            results.address(Exit),
+            results.address(&exit),
             (report.country.clone(), Some(known), false)
         );
         results.pause();
-        assert_eq!(results.address(Exit), (None, None, false));
+        assert_eq!(results.address(&exit), (None, None, false));
         assert_eq!(results.exit_node(), None);
         assert_eq!(flag("JP"), "🇯🇵");
+    }
+
+    #[test]
+    fn detail_formatter_maps_known_codes_and_sanitizes_control_chars() {
+        assert_eq!(format_detail("originals-only"), "仅自制内容");
+        assert_eq!(format_detail("disallowed-isp"), "运营商受限");
+        assert_eq!(format_detail("unsupported-region"), "地区不支持");
+        assert_eq!(format_detail("HTTP 403\n\u{202e}secret"), "HTTP 403secret");
     }
 }

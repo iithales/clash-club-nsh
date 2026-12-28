@@ -1,11 +1,22 @@
 //! Unified plugin subsystem for Clash Club:
 //! 1. Right-click node plugins (built-in probes + custom QuickJS scripts).
 //! 2. Provider (airport) plugins implementing `cpx-plugin/2` (`deploy/gateway/`).
+//! 3. Override plugins (`defineOverridePlugin`) + built-in managed dynamic filter groups.
 pub mod cpx;
 pub mod mesl;
 pub mod node;
+pub mod overrides;
 
-use crate::storage::{Workspace, atomic_write};
+pub use overrides::{
+    BUILTIN_DYNAMIC_FILTER, JS_OVERRIDE_CTX_TEMPLATE, JsPluginKind, ManagedOverrideInfo,
+    OVERRIDE_PLUGIN_TEMPLATE, OverridePlugin, OverrideStage, detect_js_plugin_kind,
+};
+
+use crate::{
+    config::OverrideScope,
+    engine::{filter::FilterGroupStore, probe::ServiceId},
+    storage::{Workspace, atomic_write},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -55,12 +66,15 @@ pub struct NodeExitInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeServiceItem {
+    pub service_id: ServiceId,
     pub name: String,
+    pub custom: bool,
     pub status_code: String,
     pub status_label: String,
     pub region: String,
     pub ip: String,
     pub delay_ms: i64,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +177,9 @@ pub struct ProviderPlugin {
 pub struct PluginSnapshot {
     pub node_plugins: Vec<NodePlugin>,
     pub providers: Vec<ProviderPlugin>,
+    pub override_plugins: Vec<OverridePlugin>,
+    pub dynamic_filter_enabled: bool,
+    pub managed_overrides: Vec<ManagedOverrideInfo>,
     pub mesl_enabled: bool,
     pub mesl_logged_in: bool,
     pub mesl_email: String,
@@ -189,6 +206,17 @@ pub enum PluginAction {
         plugin_id: String,
         proxy: String,
     },
+    ImportOverridePlugin(PathBuf),
+    ImportJsPlugin(PathBuf),
+    RemoveOverridePlugin(String),
+    ToggleOverridePlugin(String, bool),
+    SetOverridePluginScope {
+        id: String,
+        profile: String,
+        scope: OverrideScope,
+    },
+    ToggleDynamicFilter(bool),
+    PreviewManagedOverride(String),
     ImportProvider(PathBuf),
     LoginProvider(String),
     RefreshProvider(String),
@@ -221,6 +249,8 @@ struct Persisted {
     #[serde(default)]
     custom_node_plugins: Vec<NodePlugin>,
     #[serde(default)]
+    override_plugins: Vec<OverridePlugin>,
+    #[serde(default)]
     providers: Vec<ProviderPlugin>,
     #[serde(default)]
     mesl_anytls_client: Option<String>,
@@ -230,6 +260,7 @@ struct Persisted {
 pub struct PluginStore {
     disabled_builtins: HashSet<String>,
     custom_node_plugins: Vec<NodePlugin>,
+    override_plugins: Vec<OverridePlugin>,
     providers: Vec<ProviderPlugin>,
     mesl_anytls_client: Option<String>,
 }
@@ -246,6 +277,7 @@ impl PluginStore {
         Self {
             disabled_builtins: data.disabled_builtins.into_iter().collect(),
             custom_node_plugins: data.custom_node_plugins,
+            override_plugins: data.override_plugins,
             providers: data.providers,
             mesl_anytls_client: data.mesl_anytls_client,
         }
@@ -257,6 +289,7 @@ impl PluginStore {
         let data = Persisted {
             disabled_builtins: disabled,
             custom_node_plugins: self.custom_node_plugins.clone(),
+            override_plugins: self.override_plugins.clone(),
             providers: self.providers.clone(),
             mesl_anytls_client: self.mesl_anytls_client.clone(),
         };
@@ -321,7 +354,157 @@ impl PluginStore {
         icons
     }
 
+    pub fn dynamic_filter_enabled(&self) -> bool {
+        !self.disabled_builtins.contains(BUILTIN_DYNAMIC_FILTER)
+    }
+
+    pub fn toggle_dynamic_filter(&mut self, enabled: bool) {
+        if enabled {
+            self.disabled_builtins.remove(BUILTIN_DYNAMIC_FILTER);
+        } else {
+            self.disabled_builtins
+                .insert(BUILTIN_DYNAMIC_FILTER.to_owned());
+        }
+    }
+
+    pub fn override_plugins(&self) -> &[OverridePlugin] {
+        &self.override_plugins
+    }
+
+    pub fn find_override_plugin(&self, id: &str) -> Option<&OverridePlugin> {
+        self.override_plugins.iter().find(|p| p.id == id)
+    }
+
+    pub fn import_override_plugin(&mut self, path: &Path) -> Result<OverridePlugin> {
+        let meta = fs::metadata(path).context("无法读取覆写插件文件")?;
+        ensure!(
+            meta.len() <= overrides::MAX_OVERRIDE_PLUGIN_BYTES as u64,
+            "覆写插件文件不能超过 512 KiB"
+        );
+        let source = fs::read_to_string(path).context("无法读取覆写插件内容")?;
+        self.import_override_source(&source)
+    }
+
+    pub fn import_override_source(&mut self, source: &str) -> Result<OverridePlugin> {
+        let mut plugin = overrides::inspect_override_script(source)?;
+        if let Some(existing) = self.override_plugins.iter_mut().find(|p| p.id == plugin.id) {
+            // Preserve user's enabled toggle and scope when updating an existing override plugin.
+            plugin.enabled = existing.enabled;
+            plugin.global = existing.global;
+            plugin.profile_ids = existing.profile_ids.clone();
+            *existing = plugin.clone();
+        } else {
+            ensure!(
+                self.override_plugins.len() < overrides::MAX_OVERRIDE_PLUGINS,
+                "最多安装 {} 个自定义覆写插件",
+                overrides::MAX_OVERRIDE_PLUGINS
+            );
+            self.override_plugins.push(plugin.clone());
+        }
+        Ok(plugin)
+    }
+
+    pub fn remove_override_plugin(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            id != BUILTIN_DYNAMIC_FILTER,
+            "内置动态筛选插件不可删除，请直接停用"
+        );
+        let before = self.override_plugins.len();
+        self.override_plugins.retain(|p| p.id != id);
+        ensure!(self.override_plugins.len() < before, "找不到该覆写插件");
+        Ok(())
+    }
+
+    pub fn toggle_override_plugin(&mut self, id: &str, enabled: bool) -> Result<()> {
+        if id == BUILTIN_DYNAMIC_FILTER {
+            self.toggle_dynamic_filter(enabled);
+            return Ok(());
+        }
+        let plugin = self
+            .override_plugins
+            .iter_mut()
+            .find(|p| p.id == id)
+            .context("找不到该覆写插件")?;
+        plugin.enabled = enabled;
+        Ok(())
+    }
+
+    pub fn set_override_plugin_scope(
+        &mut self,
+        id: &str,
+        profile: &str,
+        scope: OverrideScope,
+    ) -> Result<()> {
+        if id == BUILTIN_DYNAMIC_FILTER {
+            match scope {
+                OverrideScope::None => self.toggle_dynamic_filter(false),
+                OverrideScope::Global | OverrideScope::Subscription => {
+                    self.toggle_dynamic_filter(true)
+                }
+            }
+            return Ok(());
+        }
+        let plugin = self
+            .override_plugins
+            .iter_mut()
+            .find(|p| p.id == id)
+            .context("找不到该覆写插件")?;
+        plugin.set_scope(profile, scope)
+    }
+
+    pub fn managed_overrides(&self, filters: &FilterGroupStore) -> Vec<ManagedOverrideInfo> {
+        let mut out = Vec::with_capacity(1 + self.override_plugins.len());
+        let enabled_rules = filters.rules.iter().filter(|r| r.enabled).count();
+        let total_rules = filters.rules.len();
+        let summary = if total_rules == 0 {
+            "尚未配置筛选规则".into()
+        } else {
+            format!("已启用 {enabled_rules} / {total_rules} 条筛选规则")
+        };
+        out.push(ManagedOverrideInfo {
+            id: BUILTIN_DYNAMIC_FILTER.into(),
+            name: "定时筛选代理组".into(),
+            description: "根据定时服务解锁与 Google 送中探测结果自动维护动态筛选代理组".into(),
+            builtin: true,
+            enabled: self.dynamic_filter_enabled() && filters.enabled,
+            stage: OverrideStage::Pre,
+            global: true,
+            profile_ids: Vec::new(),
+            summary,
+        });
+        for plugin in &self.override_plugins {
+            let scope_text = if plugin.global {
+                "全局生效".into()
+            } else if plugin.profile_ids.is_empty() {
+                "未绑定订阅".into()
+            } else {
+                format!("已绑定 {} 个订阅", plugin.profile_ids.len())
+            };
+            out.push(ManagedOverrideInfo {
+                id: plugin.id.clone(),
+                name: plugin.name.clone(),
+                description: plugin.description.clone(),
+                builtin: false,
+                enabled: plugin.enabled,
+                stage: plugin.stage,
+                global: plugin.global,
+                profile_ids: plugin.profile_ids.clone(),
+                summary: format!("{} · {scope_text}", plugin.stage.label()),
+            });
+        }
+        out
+    }
+
     pub fn snapshot(&self, ws: &Workspace) -> PluginSnapshot {
+        let filters = FilterGroupStore::load(ws);
+        self.snapshot_with_filters(ws, &filters)
+    }
+
+    pub fn snapshot_with_filters(
+        &self,
+        ws: &Workspace,
+        filters: &FilterGroupStore,
+    ) -> PluginSnapshot {
         let mut node_plugins: Vec<NodePlugin> = node::builtins()
             .into_iter()
             .map(|mut p| {
@@ -334,6 +517,9 @@ impl PluginStore {
         PluginSnapshot {
             node_plugins,
             providers: self.providers.clone(),
+            override_plugins: self.override_plugins.clone(),
+            dynamic_filter_enabled: self.dynamic_filter_enabled(),
+            managed_overrides: self.managed_overrides(filters),
             mesl_enabled: self.mesl_enabled(),
             mesl_logged_in: mesl_session
                 .auth_data
@@ -494,6 +680,47 @@ mod tests {
             "mihomo/v1.19.20"
         );
         assert!(store.set_mesl_anytls_client("bad\nline".into()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn override_plugins_persist_scope_toggle_and_managed_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = Workspace::open(dir.path().into())?;
+        let mut store = PluginStore::load(&ws);
+        assert!(store.dynamic_filter_enabled());
+
+        let imported = store.import_override_source(OVERRIDE_PLUGIN_TEMPLATE)?;
+        assert_eq!(imported.id, "override.ai-clean-group");
+        store.set_override_plugin_scope(&imported.id, "prof-1", OverrideScope::Subscription)?;
+        store.toggle_override_plugin(&imported.id, false)?;
+        store.toggle_override_plugin(BUILTIN_DYNAMIC_FILTER, false)?;
+        store.save(&ws)?;
+
+        let mut reloaded = PluginStore::load(&ws);
+        assert!(!reloaded.dynamic_filter_enabled());
+        let found = reloaded.find_override_plugin(&imported.id).unwrap();
+        assert!(!found.enabled);
+        assert!(!found.global);
+        assert_eq!(found.profile_ids, vec!["prof-1"]);
+        assert_eq!(found.scope_for("prof-1"), OverrideScope::Subscription);
+        assert_eq!(found.scope_for("prof-2"), OverrideScope::None);
+
+        let mut filters = FilterGroupStore::default();
+        filters.upsert(crate::engine::filter::FilterGroupRule::ai_clean_preset())?;
+        let snap = reloaded.snapshot_with_filters(&ws, &filters);
+        assert_eq!(snap.managed_overrides.len(), 2);
+        assert_eq!(snap.managed_overrides[0].id, BUILTIN_DYNAMIC_FILTER);
+        assert!(!snap.managed_overrides[0].enabled);
+        assert_eq!(snap.managed_overrides[1].id, imported.id);
+
+        assert!(
+            reloaded
+                .remove_override_plugin(BUILTIN_DYNAMIC_FILTER)
+                .is_err()
+        );
+        reloaded.remove_override_plugin(&imported.id)?;
+        assert!(reloaded.override_plugins().is_empty());
         Ok(())
     }
 }
