@@ -4685,3 +4685,130 @@ fn plugins_page_copies_reputation_template_to_clipboard() -> Result<(), String> 
     );
     Ok(())
 }
+
+#[test]
+fn first_subscription_supports_mesl_login_and_session_add() -> Result<(), String> {
+    use crate::engine::plugins::{PluginAction, PluginSnapshot, mesl};
+    use std::sync::Mutex;
+
+    static CAPTURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    CAPTURED.lock().unwrap().clear();
+
+    #[component]
+    fn FirstMeslFixture() -> impl IntoElement {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::open(dir.path().into()).unwrap();
+        let s = State::new();
+        let catalog = Catalog::load(&ws).unwrap();
+        s.receive(Event::Ready(Status {
+            config: Arc::new(catalog),
+            smart_groups: Arc::default(),
+            mesh_dialer_missing: false,
+            rule_preview: Arc::default(),
+            core_installed: true,
+            capabilities: Arc::default(),
+            version: None,
+            pid: None,
+            system_proxy: false,
+            standby: false,
+            mixed_ready: false,
+            core_authorized: true,
+            dns_guarded: false,
+            root: ws.root.clone(),
+            revision: 1,
+        }));
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        let handle = spawn(async move {
+            while let Some((action, _ticket)) = actions.recv().await {
+                if let Action::Plugin(plugin_action) = action {
+                    match plugin_action {
+                        PluginAction::MeslLogin {
+                            profile_id,
+                            profile_name,
+                            email,
+                            password,
+                        } => {
+                            CAPTURED.lock().unwrap().push(format!(
+                                "login:{profile_id:?}:{profile_name}:{email}:{password}"
+                            ));
+                            s.receive(Event::MeslChallenge(mesl::MeslChallenge {
+                                profile_id: None,
+                                ticket: "tk-1".into(),
+                                kind: mesl::MeslChallengeKind::TwoFactor,
+                                prompt: "请输入动态码或恢复码（2FA）".into(),
+                            }));
+                        }
+                        PluginAction::MeslVerify {
+                            profile_id,
+                            profile_name,
+                            ticket,
+                            code,
+                            ..
+                        } => {
+                            CAPTURED.lock().unwrap().push(format!(
+                                "verify:{profile_id:?}:{profile_name}:{ticket}:{code}"
+                            ));
+                            s.receive(Event::Plugins(Arc::new(PluginSnapshot {
+                                mesl_enabled: true,
+                                mesl_logged_in: true,
+                                mesl_email: "user@example.com".into(),
+                                ..Default::default()
+                            })));
+                            s.receive(Event::MeslDone("p-mesl".into()));
+                        }
+                        PluginAction::MeslAddFromSession { profile_name } => {
+                            CAPTURED
+                                .lock()
+                                .unwrap()
+                                .push(format!("session:{profile_name}"));
+                            s.receive(Event::MeslDone("p-mesl-2".into()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<FirstMeslFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("添加第一份订阅")?;
+    app.wait_for("label:MESL 登录")?;
+    app.press("label:MESL 登录")?;
+    app.wait_for("role:dialog[添加订阅]")?;
+    app.wait_for("label:登录并添加")?;
+    app.type_text("label:名称", "主力 MESL")?;
+    app.type_text("label:邮箱", "user@example.com")?;
+    app.type_text("label:密码", "s3cr3t")?;
+    app.press("label:登录并添加")?;
+    app.wait_for("label:验证并添加")?;
+    app.type_text("label:验证码", "654321")?;
+    app.press("label:验证并添加")?;
+    app.wait_for_gone("role:dialog[添加订阅]", Duration::from_secs(2))?;
+
+    // Reopen via "添加订阅" -> switch to "MESL 登录" chip -> quick-add from saved session.
+    app.press("label:添加订阅")?;
+    app.wait_for("role:dialog[添加订阅]")?;
+    app.press("role:dialog[添加订阅] >> label:MESL 登录")?;
+    app.wait_for("label:使用已登录账号获取")?;
+    app.press("label:使用已登录账号获取")?;
+    app.wait_for_gone("role:dialog[添加订阅]", Duration::from_secs(2))?;
+
+    let calls = std::mem::take(&mut *CAPTURED.lock().unwrap());
+    assert_eq!(
+        calls,
+        vec![
+            "login:None:主力 MESL:user@example.com:s3cr3t".to_owned(),
+            "verify:None:主力 MESL:tk-1:654321".to_owned(),
+            "session:".to_owned(),
+        ]
+    );
+    Ok(())
+}

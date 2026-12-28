@@ -195,15 +195,20 @@ pub enum PluginAction {
     ToggleMesl(bool),
     LogoutMesl,
     MeslLogin {
-        profile_id: String,
+        profile_id: Option<String>,
+        profile_name: String,
         email: String,
         password: String,
     },
     MeslVerify {
-        profile_id: String,
+        profile_id: Option<String>,
+        profile_name: String,
         ticket: String,
         kind: mesl::MeslChallengeKind,
         code: String,
+    },
+    MeslAddFromSession {
+        profile_name: String,
     },
 }
 

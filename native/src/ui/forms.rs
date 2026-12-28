@@ -52,8 +52,8 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
             620.,
             330.,
         ),
-        Panel::Add(Kind::Profile) => ("添加订阅".into(), 684., 650.),
-        Panel::Add(Kind::Override) => ("添加覆写".into(), 684., 650.),
+        Panel::Add(Kind::Profile, _) => ("添加订阅".into(), 684., 650.),
+        Panel::Add(Kind::Override, _) => ("添加覆写".into(), 684., 650.),
         Panel::Source(..) => ("订阅设置".into(), 760., 690.),
         Panel::RuleOverrides(..) => ("规则覆写".into(), 1120., 800.),
         Panel::Edit(_) => ("编辑配置".into(), 1120., 900.),
@@ -85,7 +85,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
     if dismissible {
         backdrop = backdrop.on_press(move || s.close());
     }
-    let adding = matches!(value, Panel::Add(_));
+    let adding = matches!(value, Panel::Add(..));
     let top = move || {
         let h = window().height.0;
         if adding {
@@ -94,7 +94,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
             ((h - height) * 0.5).max(28.)
         }
     };
-    let compact = signal(matches!(value, Panel::Add(Kind::Profile)));
+    let compact = signal(matches!(value, Panel::Add(Kind::Profile, AddMode::Remote)));
     let body = untracked(|| panel(s, value, compact));
     view().child(
         nsh_base::dialog()
@@ -218,7 +218,7 @@ pub(super) fn content_with_back(
 
 fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
     match panel {
-        Panel::Add(kind) => add(s, kind, compact),
+        Panel::Add(kind, initial_mode) => add(s, kind, initial_mode, compact),
         Panel::Aggregate(id) => aggregate::panel(s, id),
         Panel::Local(list) => local::panel(s, list),
         Panel::UserAgent(id) => user_agents::editor(s, id),
@@ -624,9 +624,16 @@ fn read_file(s: State, image: bool) {
     )
 }
 
-fn add(s: State, kind: Kind, compact: Signal<bool>) -> View {
+fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> View {
     let profile = kind == Kind::Profile;
-    let remote = signal(profile);
+    let initial = if profile {
+        initial_mode
+    } else if initial_mode == AddMode::Remote {
+        AddMode::Remote
+    } else {
+        AddMode::Local
+    };
+    let mode = signal(initial);
     let script = signal(false);
     let via_proxy = signal(false);
     let interval = signal("0".to_string());
@@ -637,22 +644,25 @@ fn add(s: State, kind: Kind, compact: Signal<bool>) -> View {
     let agent_preset = blank();
     let identity = blank();
     let advanced = signal(false);
-    effect(move || compact.set(remote.get() && !advanced.get()));
+    let mesl_email = signal(s.plugins.get_untracked().mesl_email.clone());
+    let mesl_password = blank();
+    let mesl_code = blank();
+    effect(move || compact.set(mode.get() == AddMode::Remote && !advanced.get()));
     if profile {
         effect(move || {
             local.with(|_| ());
             identity.with(|_| ());
-            remote.get();
+            mode.get();
             s.reset_preview();
         });
     }
-    let save = move || {
-        let mut item = json!({"name":s.name.get_untracked()});
-        if !profile {
-            item["ext"] = json!(if script.get_untracked() { "js" } else { "yaml" });
-            item["global"] = json!(s.global.get_untracked());
-        }
-        if remote.get_untracked() {
+    let save = std::rc::Rc::new(move || match mode.get_untracked() {
+        AddMode::Remote => {
+            let mut item = json!({"name":s.name.get_untracked()});
+            if !profile {
+                item["ext"] = json!(if script.get_untracked() { "js" } else { "yaml" });
+                item["global"] = json!(s.global.get_untracked());
+            }
             let url = address.get_untracked();
             if crate::config::subscription::parse_url(url.trim()).is_err() {
                 s.error("请输入 HTTP 或 HTTPS 地址".into());
@@ -692,7 +702,13 @@ fn add(s: State, kind: Kind, compact: Signal<bool>) -> View {
             item["autoUpdate"] = json!(mins > 0);
             item["allowFixedInterval"] = json!(true);
             s.send(Action::Fetch(kind, item));
-        } else {
+        }
+        AddMode::Local => {
+            let mut item = json!({"name":s.name.get_untracked()});
+            if !profile {
+                item["ext"] = json!(if script.get_untracked() { "js" } else { "yaml" });
+                item["global"] = json!(s.global.get_untracked());
+            }
             if crate::config::valid_name(&s.name.get_untracked()).is_err() {
                 s.error("请为本地配置填写名称，最长 160 个字符。".into());
                 return;
@@ -706,7 +722,67 @@ fn add(s: State, kind: Kind, compact: Signal<bool>) -> View {
             }
             s.change(Change::Add(kind, item, local.get_untracked()))
         }
-    };
+        AddMode::Mesl => {
+            let profile_name = s.name.get_untracked();
+            if let Some(ch) = s
+                .mesl_challenge
+                .get_untracked()
+                .filter(|ch| ch.profile_id.is_none())
+            {
+                s.send(Action::Plugin(
+                    crate::engine::plugins::PluginAction::MeslVerify {
+                        profile_id: None,
+                        profile_name,
+                        ticket: ch.ticket,
+                        kind: ch.kind,
+                        code: mesl_code.get_untracked(),
+                    },
+                ));
+            } else {
+                mesl_code.set(String::new());
+                s.send(Action::Plugin(
+                    crate::engine::plugins::PluginAction::MeslLogin {
+                        profile_id: None,
+                        profile_name,
+                        email: mesl_email.get_untracked(),
+                        password: mesl_password.get_untracked(),
+                    },
+                ));
+            }
+        }
+    });
+    let save_key = save.clone();
+    on_key_with(
+        "mod+s",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if !s.saving() && !s.busy.get_untracked() {
+                save_key()
+            }
+        },
+    );
+    let action_btn = dynamic(move || {
+        let save_btn = save.clone();
+        let title = match mode.get() {
+            AddMode::Remote | AddMode::Local => "保存并检查",
+            AddMode::Mesl => {
+                let verifying = s
+                    .mesl_challenge
+                    .get()
+                    .is_some_and(|ch| ch.profile_id.is_none());
+                match (verifying, s.busy.get()) {
+                    (true, true) => "验证中…",
+                    (true, false) => "验证并添加",
+                    (false, true) => "登录中…",
+                    (false, false) => "登录并添加",
+                }
+            }
+        };
+        primary_button(title, move || save_btn()).disabled(move || s.saving() || s.busy.get())
+    });
     content(
         s,
         if profile {
@@ -714,7 +790,7 @@ fn add(s: State, kind: Kind, compact: Signal<bool>) -> View {
         } else {
             "添加覆写"
         },
-        submit(s, "保存并检查", save),
+        action_btn,
         view()
             .flex_1()
             .gap_3()
@@ -722,13 +798,29 @@ fn add(s: State, kind: Kind, compact: Signal<bool>) -> View {
                 row()
                     .child(chip(
                         "远程地址",
-                        move || remote.get(),
-                        move || remote.set(true),
+                        move || mode.get() == AddMode::Remote,
+                        move || {
+                            s.mesl_challenge.set(None);
+                            mode.set(AddMode::Remote);
+                        },
                     ))
                     .child(chip(
                         "本地文件或粘贴",
-                        move || !remote.get(),
-                        move || remote.set(false),
+                        move || mode.get() == AddMode::Local,
+                        move || {
+                            s.mesl_challenge.set(None);
+                            mode.set(AddMode::Local);
+                        },
+                    ))
+                    .child(when(
+                        move || profile && s.plugins.get().mesl_enabled,
+                        move || {
+                            chip(
+                                "MESL 登录",
+                                move || mode.get() == AddMode::Mesl,
+                                move || mode.set(AddMode::Mesl),
+                            )
+                        },
                     ))
                     .child(when(
                         move || !profile,
@@ -750,141 +842,223 @@ fn add(s: State, kind: Kind, compact: Signal<bool>) -> View {
                         },
                     )),
             )
-            .child(
-                when(
-                    move || remote.get(),
-                    move || field("名称", "可选，留空使用域名", s.name, false),
-                )
-                .otherwise(move || field("名称", "为本地配置命名", s.name, false)),
-            )
-            .child(
-                when(
-                    move || remote.get(),
-                    move || {
-                        scrolled(
-                            card()
-                                .child(revealable_url_field(s, address, true))
-                                .child(secondary(
-                                    "默认隐藏显示，可点击「显示」查看。保存时下载并检查配置，默认仅手动更新。",
-                                ))
-                                .child(row().child(disclosure(
-                                    "认证与更新设置",
-                                    move || advanced.get(),
-                                    move || advanced.update(|v| *v = !*v),
-                                )))
-                                .child(when(
-                                    move || advanced.get(),
-                                    move || {
-                                        view()
-                                            .gap_3()
-                                            .child(field(
-                                                "Authorization",
-                                                "可选，完整请求头的值",
-                                                auth,
+            .child(dynamic(move || match mode.get() {
+                AddMode::Remote => field("名称", "可选，留空使用域名", s.name, false),
+                AddMode::Local => field("名称", "为本地配置命名", s.name, false),
+                AddMode::Mesl => field("名称", "可选，留空默认为 MESL", s.name, false),
+            }))
+            .child(dynamic(move || match mode.get() {
+                AddMode::Remote => scrolled(
+                    card()
+                        .child(revealable_url_field(s, address, true))
+                        .child(secondary(
+                            "默认隐藏显示，可点击「显示」查看。保存时下载并检查配置，默认仅手动更新。",
+                        ))
+                        .child(row().child(disclosure(
+                            "认证与更新设置",
+                            move || advanced.get(),
+                            move || advanced.update(|v| *v = !*v),
+                        )))
+                        .child(when(
+                            move || advanced.get(),
+                            move || {
+                                view()
+                                    .gap_3()
+                                    .child(field(
+                                        "Authorization",
+                                        "可选，完整请求头的值",
+                                        auth,
+                                        true,
+                                    ))
+                                    .child(user_agents::source_field(
+                                        s,
+                                        agent_preset,
+                                        agent,
+                                    ))
+                                    .child(when(
+                                        move || profile,
+                                        move || {
+                                            field(
+                                                "age 私钥",
+                                                "可选，多个密钥用逗号分隔",
+                                                identity,
                                                 true,
-                                            ))
-                                            .child(user_agents::source_field(
-                                                s,
-                                                agent_preset,
-                                                agent,
-                                            ))
-                                            .child(when(
-                                                move || profile,
-                                                move || {
-                                                    field(
-                                                        "age 私钥",
-                                                        "可选，多个密钥用逗号分隔",
-                                                        identity,
-                                                        true,
-                                                    )
-                                                },
-                                            ))
-                                            .child(
-                                                row()
-                                                    .child(
-                                                        field(
-                                                            "自动更新间隔（分钟）",
-                                                            "0 表示仅手动更新",
-                                                            interval,
-                                                            false,
-                                                        )
-                                                        .flex_1(),
-                                                    )
-                                                    .child(
-                                                        setting(
-                                                            "通过本地代理下载",
-                                                            "需启用本地混合端口",
-                                                            toggle(
-                                                                "代理下载",
-                                                                move || via_proxy.get(),
-                                                                move || {
-                                                                    via_proxy.update(|v| *v = !*v)
-                                                                },
-                                                            ),
-                                                        )
-                                                        .flex_1(),
-                                                    ),
                                             )
-                                    },
-                                )),
-                        )
-                    },
-                )
-                .otherwise(move || {
-                    view()
-                        .flex_1()
-                        .gap_2()
-                        .child(
-                            row()
-                                .child(secondary("配置内容"))
-                                .child(spacer())
-                                .child(when(
-                                    move || profile,
-                                    move || {
-                                        button("预览解析", move || {
-                                            s.reset_preview();
-                                            s.send(Action::Profile(
-                                                crate::engine::profiles::Request::Preview {
-                                                    serial: s.preview_serial.get_untracked(),
-                                                    text: local.get_untracked(),
-                                                    key: identity.get_untracked(),
-                                                },
-                                            ))
-                                        })
-                                    },
-                                ))
-                                .child(button("读取文件", move || read_file(s, false))),
-                        )
-                        .child(when(
-                            move || {
-                                profile
-                                    && local.with(|text| {
-                                        text.trim_start_matches('\u{feff}')
-                                            .trim_start()
-                                            .starts_with("-----BEGIN AGE")
+                                        },
+                                    ))
+                                    .child(
+                                        row()
+                                            .child(
+                                                field(
+                                                    "自动更新间隔（分钟）",
+                                                    "0 表示仅手动更新",
+                                                    interval,
+                                                    false,
+                                                )
+                                                .flex_1(),
+                                            )
+                                            .child(
+                                                setting(
+                                                    "通过本地代理下载",
+                                                    "需启用本地混合端口",
+                                                    toggle(
+                                                        "代理下载",
+                                                        move || via_proxy.get(),
+                                                        move || via_proxy.update(|v| *v = !*v),
+                                                    ),
+                                                )
+                                                .flex_1(),
+                                            ),
+                                    )
+                            },
+                        )),
+                ),
+                AddMode::Local => view()
+                    .flex_1()
+                    .gap_2()
+                    .child(
+                        row()
+                            .child(secondary("配置内容"))
+                            .child(spacer())
+                            .child(when(
+                                move || profile,
+                                move || {
+                                    button("预览解析", move || {
+                                        s.reset_preview();
+                                        s.send(Action::Profile(
+                                            crate::engine::profiles::Request::Preview {
+                                                serial: s.preview_serial.get_untracked(),
+                                                text: local.get_untracked(),
+                                                key: identity.get_untracked(),
+                                            },
+                                        ))
                                     })
-                            },
-                            move || field("age 私钥", "用于本地解密", identity, true),
-                        ))
-                        .child(when(
-                            move || profile && !s.profile_preview.with(String::is_empty),
-                            move || {
-                                scroll()
-                                    .max_h(px(98.))
-                                    .child(secondary(move || s.profile_preview.get()))
-                            },
-                        ))
-                        .child(area(
-                            "配置内容",
-                            if profile {
-                                "粘贴 YAML、分享链接或 Base64 订阅"
-                            } else {
-                                "粘贴配置内容"
-                            },
-                            local,
-                        ))
-                }),
-            ),
+                                },
+                            ))
+                            .child(button("读取文件", move || read_file(s, false))),
+                    )
+                    .child(when(
+                        move || {
+                            profile
+                                && local.with(|text| {
+                                    text.trim_start_matches('\u{feff}')
+                                        .trim_start()
+                                        .starts_with("-----BEGIN AGE")
+                                })
+                        },
+                        move || field("age 私钥", "用于本地解密", identity, true),
+                    ))
+                    .child(when(
+                        move || profile && !s.profile_preview.with(String::is_empty),
+                        move || {
+                            scroll()
+                                .max_h(px(98.))
+                                .child(secondary(move || s.profile_preview.get()))
+                        },
+                    ))
+                    .child(area(
+                        "配置内容",
+                        if profile {
+                            "粘贴 YAML、分享链接或 Base64 订阅"
+                        } else {
+                            "粘贴配置内容"
+                        },
+                        local,
+                    )),
+                AddMode::Mesl => {
+                    let active_challenge = s
+                        .mesl_challenge
+                        .get()
+                        .filter(|ch| ch.profile_id.is_none());
+                    if let Some(ch) = active_challenge {
+                        return scrolled(
+                            card()
+                                .gap(px(14.))
+                                .child(secondary(
+                                    "账号需要额外验证才能完成 MESL 订阅获取与添加。",
+                                ))
+                                .child(
+                                    view()
+                                        .gap(px(6.))
+                                        .child(secondary(ch.prompt.clone()))
+                                        .child(text_field(
+                                            "验证码",
+                                            "输入验证码",
+                                            mesl_code,
+                                            false,
+                                            true,
+                                        )),
+                                )
+                                .child(
+                                    row().justify_end().child(
+                                        button("返回重填", move || {
+                                            mesl_code.set(String::new());
+                                            s.mesl_challenge.set(None);
+                                        })
+                                        .disabled(move || s.busy.get()),
+                                    ),
+                                ),
+                        );
+                    }
+                    let snap = s.plugins.get();
+                    let email_empty = mesl_email.get_untracked().trim().is_empty();
+                    let mut body = stack().gap(px(12.));
+                    if snap.mesl_logged_in {
+                        let summary = if snap.mesl_email.is_empty() {
+                            "当前已登录 MESL 账号，可直接获取并添加订阅。".to_owned()
+                        } else {
+                            format!("当前已登录 MESL 账号（{}），可直接获取并添加订阅。", snap.mesl_email)
+                        };
+                        body = body.child(
+                            row()
+                                .gap(px(8.))
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(10.))
+                                .bg(inset())
+                                .items_center()
+                                .child(secondary(summary).flex_1().truncate())
+                                .child(
+                                    button("使用已登录账号获取", move || {
+                                        s.send(Action::Plugin(
+                                            crate::engine::plugins::PluginAction::MeslAddFromSession {
+                                                profile_name: s.name.get_untracked(),
+                                            },
+                                        ));
+                                    })
+                                    .disabled(move || s.busy.get()),
+                                ),
+                        );
+                    }
+                    scrolled(
+                        body.child(
+                            card()
+                                .gap(px(12.))
+                                .child(secondary(
+                                    "登录 MESL 账号后将自动获取临时订阅并添加配置（仅保存会话凭据，不保存明文密码）。",
+                                ))
+                                .child(
+                                    view()
+                                        .gap(px(6.))
+                                        .child(secondary("邮箱"))
+                                        .child(text_field(
+                                            "邮箱",
+                                            "name@example.com",
+                                            mesl_email,
+                                            false,
+                                            email_empty,
+                                        )),
+                                )
+                                .child(secret_field(
+                                    "密码",
+                                    "输入登录密码",
+                                    mesl_password,
+                                    !email_empty,
+                                )),
+                        ),
+                    )
+                }
+            })),
     )
 }
 

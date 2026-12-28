@@ -35,9 +35,17 @@ impl DelayProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AddMode {
+    #[default]
+    Remote,
+    Local,
+    Mesl,
+}
+
 #[derive(Clone)]
 pub(super) enum Panel {
-    Add(Kind),
+    Add(Kind, AddMode),
     Aggregate(Option<String>),
     Edit(Editor),
     RuleOverrides(Arc<crate::config::rule_edits::Book>, bool),
@@ -549,6 +557,7 @@ impl State {
     }
     pub fn close(self) {
         self.reset_preview();
+        self.mesl_challenge.set(None);
         self.feedback.submitting.set(None);
         self.feedback.form_notice.set(None);
         self.panel.set(None);
@@ -560,7 +569,17 @@ impl State {
     }
     pub fn add(self, kind: Kind) {
         self.close();
-        self.panel.set(Some(Panel::Add(kind)));
+        let mode = if kind == Kind::Profile {
+            AddMode::Remote
+        } else {
+            AddMode::Local
+        };
+        self.panel.set(Some(Panel::Add(kind, mode)));
+    }
+    pub fn add_mesl(self) {
+        self.close();
+        self.panel
+            .set(Some(Panel::Add(Kind::Profile, AddMode::Mesl)));
     }
     pub fn wg(self) {
         self.close();
@@ -823,11 +842,13 @@ impl State {
             }
             Event::MeslDone(_) => {
                 self.mesl_challenge.set(None);
-                if self
-                    .panel
-                    .with_untracked(|p| matches!(p, Some(Panel::MeslLogin { .. })))
-                {
-                    self.panel.set(None);
+                if self.panel.with_untracked(|p| {
+                    matches!(
+                        p,
+                        Some(Panel::MeslLogin { .. } | Panel::Add(Kind::Profile, _))
+                    )
+                }) {
+                    self.close();
                 }
             }
             Event::LocalHttp(report) => {

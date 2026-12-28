@@ -31,7 +31,7 @@ fn welcome(s: State) -> View {
     let intro = if has_profiles {
         "选择订阅后可检查配置，再启动内核。"
     } else {
-        "粘贴订阅链接或本地 YAML，保存后再启动内核。"
+        "粘贴订阅链接、本地 YAML，或通过账号登录获取订阅，保存后再启动内核。"
     };
     view()
         .flex_1()
@@ -41,7 +41,7 @@ fn welcome(s: State) -> View {
         .child(
             view()
                 .w_full()
-                .max_w(px(475.))
+                .max_w(px(520.))
                 .items_center()
                 .gap(px(14.))
                 .child(image(logo(false)).size(px(72.)).rounded(px(18.)))
@@ -55,6 +55,8 @@ fn welcome(s: State) -> View {
                     row()
                         .pt(px(9.))
                         .gap(px(9.))
+                        .flex_wrap()
+                        .justify_center()
                         .child(
                             primary_button(
                                 if has_profiles {
@@ -73,6 +75,10 @@ fn welcome(s: State) -> View {
                             .min_h(px(39.))
                             .px(px(19.)),
                         )
+                        .child(when(
+                            move || !has_profiles && s.plugins.get().mesl_enabled,
+                            move || button("MESL 登录", move || s.add_mesl()).min_h(px(39.)),
+                        ))
                         .child(button("从旧版导入", move || library::migrate(s)).min_h(px(39.)))
                         .child(button("导入备份", move || library::restore(s)).min_h(px(39.))),
                 )
@@ -95,6 +101,10 @@ pub(super) fn page(s: State) -> View {
                         .child(heading("添加第一份订阅"))
                         .child(spacer())
                         .child(primary_button("添加订阅", move || s.add(Kind::Profile)))
+                        .child(when(
+                            move || s.plugins.get().mesl_enabled,
+                            move || button("MESL 登录", move || s.add_mesl()),
+                        ))
                         .child(button("从旧版导入", move || library::migrate(s)))
                         .child(button("导入备份", move || library::restore(s)))
                 },

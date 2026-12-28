@@ -303,6 +303,19 @@ fn mesl_provider_card(s: State) -> View {
             BadgeTone::Neutral
         };
         let mut right = row().gap(px(8.)).items_center();
+        if enabled {
+            right = right.child(
+                button(
+                    if logged_in {
+                        "登录添加订阅"
+                    } else {
+                        "登录并添加"
+                    },
+                    move || s.add_mesl(),
+                )
+                .disabled(move || s.busy.get()),
+            );
+        }
         if logged_in {
             right = right.child(
                 button("清除登录", move || {
@@ -610,9 +623,10 @@ pub(super) fn mesl_login_panel(s: State, profile_id: String, profile_name: Strin
         let active_challenge = s
             .mesl_challenge
             .get()
-            .filter(|ch| ch.profile_id == pid_body);
+            .filter(|ch| ch.profile_id.as_deref() == Some(pid_body.as_str()));
         if let Some(ch) = active_challenge {
             let pid_submit = pid_body.clone();
+            let pname_submit = pname_body.clone();
             let ticket = ch.ticket.clone();
             let kind = ch.kind;
             return view()
@@ -649,7 +663,8 @@ pub(super) fn mesl_login_panel(s: State, profile_id: String, profile_name: Strin
                                 },
                                 move || {
                                     s.send(Action::Plugin(PluginAction::MeslVerify {
-                                        profile_id: pid_submit.clone(),
+                                        profile_id: Some(pid_submit.clone()),
+                                        profile_name: pname_submit.clone(),
                                         ticket: ticket.clone(),
                                         kind,
                                         code: code.get_untracked(),
@@ -662,6 +677,7 @@ pub(super) fn mesl_login_panel(s: State, profile_id: String, profile_name: Strin
         }
 
         let pid_submit = pid_body.clone();
+        let pname_submit = pname_body.clone();
         let email_empty = email.get_untracked().trim().is_empty();
         view()
             .flex_1()
@@ -696,7 +712,8 @@ pub(super) fn mesl_login_panel(s: State, profile_id: String, profile_name: Strin
                             move || {
                                 code.set(String::new());
                                 s.send(Action::Plugin(PluginAction::MeslLogin {
-                                    profile_id: pid_submit.clone(),
+                                    profile_id: Some(pid_submit.clone()),
+                                    profile_name: pname_submit.clone(),
                                     email: email.get_untracked(),
                                     password: password.get_untracked(),
                                 }));

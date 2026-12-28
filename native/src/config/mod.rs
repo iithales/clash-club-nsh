@@ -66,7 +66,7 @@ fn defaults() -> Value {
         "sysProxy":{"enable":false,"mode":"manual"},"mcpEnabled":false,"mcpAllowWrites":false,
         "mcpPort":28765,"appTheme":"system","subscriptionTimeout":30000,"autoStartCore":true,
         "silentStart":false,"loginSystemProxy":false,"loginTun":false,
-        "autoCloseConnection":true,"enableSmartOverride":false,"autoCheckUpdate":true,"skippedUpdateTag":""
+        "autoCloseConnection":true,"autoCloseConnectionOnlyGroup":true,"enableSmartOverride":false,"autoCheckUpdate":true,"skippedUpdateTag":""
     })
 }
 
@@ -680,6 +680,23 @@ mod tests {
         let saved = parse(draft.changes["config.yaml"].as_ref().unwrap())?;
         assert_eq!(saved["siderOrder"], json!(["dns", "concord"]));
         assert_eq!(saved["lastSelectedSiderCard"], "proxy");
+        Ok(())
+    }
+
+    #[test]
+    fn auto_close_connection_only_group_defaults_to_true_and_respects_false() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = Workspace::open(dir.path().into())?;
+        let fresh = Catalog::load(&ws)?;
+        assert_eq!(fresh.app["autoCloseConnection"], json!(true));
+        assert_eq!(fresh.app["autoCloseConnectionOnlyGroup"], json!(true));
+
+        std::fs::write(
+            ws.root.join("config.yaml"),
+            "autoCloseConnection: true\nautoCloseConnectionOnlyGroup: false\n",
+        )?;
+        let overridden = Catalog::load(&ws)?;
+        assert_eq!(overridden.app["autoCloseConnectionOnlyGroup"], json!(false));
         Ok(())
     }
 }

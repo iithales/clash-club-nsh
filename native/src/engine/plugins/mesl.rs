@@ -29,7 +29,7 @@ pub enum MeslChallengeKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeslChallenge {
-    pub profile_id: String,
+    pub profile_id: Option<String>,
     pub ticket: String,
     pub kind: MeslChallengeKind,
     pub prompt: String,

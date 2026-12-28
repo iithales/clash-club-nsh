@@ -1813,18 +1813,68 @@ impl Service {
 
     async fn apply_mesl_profile(
         &mut self,
-        profile_id: &str,
+        profile_id: Option<&str>,
+        profile_name: &str,
         new_url: String,
         yaml_text: String,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let mut draft = self.catalog.draft();
-        draft.edit(&Document::Profile(profile_id.to_owned()), yaml_text)?;
-        if let Ok(item) = draft.catalog.item_mut(Kind::Profile, profile_id) {
-            item["url"] = json!(new_url);
-            item["updated"] = json!(now());
-        }
-        let reload = draft.catalog.current() == profile_id;
+        let id = if let Some(pid) = profile_id {
+            draft.edit(&Document::Profile(pid.to_owned()), yaml_text)?;
+            if let Ok(item) = draft.catalog.item_mut(Kind::Profile, pid) {
+                item["url"] = json!(new_url);
+                item["updated"] = json!(now());
+            }
+            pid.to_owned()
+        } else {
+            let name = if profile_name.trim().is_empty() {
+                "MESL"
+            } else {
+                profile_name.trim()
+            };
+            draft.add(
+                Kind::Profile,
+                json!({
+                    "name": name,
+                    "type": "remote",
+                    "url": new_url,
+                    "updated": now(),
+                    "interval": 0,
+                    "autoUpdate": false,
+                    "allowFixedInterval": true,
+                    "useProxy": false,
+                }),
+                yaml_text,
+            )?
+        };
+        let reload = draft.catalog.current() == id;
         self.apply(draft, reload).await?;
+        Ok(id)
+    }
+
+    async fn complete_mesl_auth(
+        &mut self,
+        profile_id: Option<String>,
+        profile_name: String,
+        auth_data: &str,
+    ) -> Result<()> {
+        let (new_url, yaml) = super::plugins::mesl::open_and_fetch(auth_data).await?;
+        let is_new = profile_id.is_none();
+        let id = self
+            .apply_mesl_profile(profile_id.as_deref(), &profile_name, new_url, yaml)
+            .await?;
+        super::plugins::mesl::ensure_logo(&super::plugins::PluginStore::profile_icon_path(
+            &self.ws, &id,
+        ))
+        .await;
+        self.emit_plugins().await;
+        self.emit(Event::MeslDone(id)).await;
+        let notice = if is_new {
+            "已通过 MESL 登录添加订阅"
+        } else {
+            "MESL 订阅已重新开启并更新"
+        };
+        self.emit(Event::Notice(notice.into())).await;
         Ok(())
     }
 
@@ -2033,13 +2083,18 @@ impl Service {
             }
             MeslLogin {
                 profile_id,
+                profile_name,
                 email,
                 password,
             } => {
-                ensure!(
-                    self.catalog.item(Kind::Profile, &profile_id).is_ok(),
-                    "找不到对应的订阅记录"
-                );
+                if let Some(pid) = profile_id.as_deref() {
+                    ensure!(
+                        self.catalog.item(Kind::Profile, pid).is_ok(),
+                        "找不到对应的订阅记录"
+                    );
+                } else if !profile_name.trim().is_empty() {
+                    crate::config::valid_name(&profile_name)?;
+                }
                 let path = super::plugins::PluginStore::mesl_session_path(&self.ws);
                 let mut session = super::plugins::mesl::ensure_device_id(&path)?;
                 session.email = email.trim().to_owned();
@@ -2050,17 +2105,8 @@ impl Service {
                     super::plugins::mesl::MeslLoginOutcome::Done(auth_data) => {
                         session.auth_data = Some(auth_data.clone());
                         super::plugins::mesl::save_session(&path, &session)?;
-                        let (new_url, yaml) =
-                            super::plugins::mesl::open_and_fetch(&auth_data).await?;
-                        super::plugins::mesl::ensure_logo(
-                            &super::plugins::PluginStore::profile_icon_path(&self.ws, &profile_id),
-                        )
-                        .await;
-                        self.apply_mesl_profile(&profile_id, new_url, yaml).await?;
-                        self.emit_plugins().await;
-                        self.emit(Event::MeslDone(profile_id)).await;
-                        self.emit(Event::Notice("MESL 订阅已重新开启并更新".into()))
-                            .await;
+                        self.complete_mesl_auth(profile_id, profile_name, &auth_data)
+                            .await?;
                     }
                     super::plugins::mesl::MeslLoginOutcome::Challenge {
                         ticket,
@@ -2079,14 +2125,19 @@ impl Service {
             }
             MeslVerify {
                 profile_id,
+                profile_name,
                 ticket,
                 kind,
                 code,
             } => {
-                ensure!(
-                    self.catalog.item(Kind::Profile, &profile_id).is_ok(),
-                    "找不到对应的订阅记录"
-                );
+                if let Some(pid) = profile_id.as_deref() {
+                    ensure!(
+                        self.catalog.item(Kind::Profile, pid).is_ok(),
+                        "找不到对应的订阅记录"
+                    );
+                } else if !profile_name.trim().is_empty() {
+                    crate::config::valid_name(&profile_name)?;
+                }
                 let path = super::plugins::PluginStore::mesl_session_path(&self.ws);
                 let mut session = super::plugins::mesl::ensure_device_id(&path)?;
                 match super::plugins::mesl::login_verify(&ticket, kind, &code, &session.device_id)
@@ -2095,17 +2146,8 @@ impl Service {
                     super::plugins::mesl::MeslLoginOutcome::Done(auth_data) => {
                         session.auth_data = Some(auth_data.clone());
                         super::plugins::mesl::save_session(&path, &session)?;
-                        let (new_url, yaml) =
-                            super::plugins::mesl::open_and_fetch(&auth_data).await?;
-                        super::plugins::mesl::ensure_logo(
-                            &super::plugins::PluginStore::profile_icon_path(&self.ws, &profile_id),
-                        )
-                        .await;
-                        self.apply_mesl_profile(&profile_id, new_url, yaml).await?;
-                        self.emit_plugins().await;
-                        self.emit(Event::MeslDone(profile_id)).await;
-                        self.emit(Event::Notice("MESL 订阅已重新开启并更新".into()))
-                            .await;
+                        self.complete_mesl_auth(profile_id, profile_name, &auth_data)
+                            .await?;
                     }
                     super::plugins::mesl::MeslLoginOutcome::Challenge {
                         ticket,
@@ -2120,6 +2162,31 @@ impl Service {
                         }))
                         .await;
                     }
+                }
+            }
+            MeslAddFromSession { profile_name } => {
+                if !profile_name.trim().is_empty() {
+                    crate::config::valid_name(&profile_name)?;
+                }
+                let path = super::plugins::PluginStore::mesl_session_path(&self.ws);
+                let mut session = super::plugins::mesl::load_session(&path);
+                let auth_data = session
+                    .auth_data
+                    .clone()
+                    .context("尚未登录 MESL 账号，请输入邮箱和密码登录")?;
+                if let Err(err) = self
+                    .complete_mesl_auth(None, profile_name, &auth_data)
+                    .await
+                {
+                    if super::plugins::mesl::is_auth_error(&err) {
+                        session.auth_data = None;
+                        let _ = super::plugins::mesl::save_session(&path, &session);
+                        self.emit_plugins().await;
+                        return Err(anyhow::anyhow!(
+                            "MESL 登录状态已失效，请重新输入邮箱和密码登录：{err:#}"
+                        ));
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -2951,7 +3018,9 @@ impl Service {
                                     &super::plugins::PluginStore::profile_icon_path(&self.ws, &id),
                                 )
                                 .await;
-                                self.apply_mesl_profile(&id, new_url, yaml).await
+                                self.apply_mesl_profile(Some(&id), "", new_url, yaml)
+                                    .await
+                                    .map(|_| ())
                             }
                             Err(err) => {
                                 if super::plugins::mesl::is_auth_error(&err) {
@@ -4474,6 +4543,44 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_mesl_profile_creates_first_subscription_and_updates_existing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ws = Workspace::open(tmp.path().into())?;
+        let (tx, _events) = mpsc::channel(128);
+        let (client, _commands) = Client::capture();
+        let mut service = Service::new(ws, tmp.path().into(), tx, client.views.subscribe())?;
+        assert!(!service.catalog.has_profile());
+
+        let first_url = "https://em.mesl.cloud/sub/first?flag=tags".to_owned();
+        let first_yaml = "proxies:\n  - name: HK-1\n    type: ss\n    server: 1.1.1.1\n    port: 443\n    cipher: aes-128-gcm\n    password: pass\nrules:\n  - MATCH,DIRECT\n".to_owned();
+        let created_id = service
+            .apply_mesl_profile(None, "", first_url.clone(), first_yaml)
+            .await?;
+        assert!(service.catalog.has_profile());
+        assert_eq!(service.catalog.current(), created_id);
+        let item = service.catalog.item(Kind::Profile, &created_id)?;
+        assert_eq!(item["name"], "MESL");
+        assert_eq!(item["type"], "remote");
+        assert_eq!(item["url"], first_url);
+
+        let updated_url = "https://em.mesl.cloud/sub/second?flag=tags".to_owned();
+        let updated_yaml = "proxies:\n  - name: JP-1\n    type: ss\n    server: 2.2.2.2\n    port: 443\n    cipher: aes-128-gcm\n    password: pass\nrules:\n  - MATCH,DIRECT\n".to_owned();
+        let same_id = service
+            .apply_mesl_profile(
+                Some(&created_id),
+                "Ignored",
+                updated_url.clone(),
+                updated_yaml,
+            )
+            .await?;
+        assert_eq!(same_id, created_id);
+        let item = service.catalog.item(Kind::Profile, &created_id)?;
+        assert_eq!(item["name"], "MESL");
+        assert_eq!(item["url"], updated_url);
         Ok(())
     }
 }

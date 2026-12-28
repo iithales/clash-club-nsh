@@ -767,7 +767,7 @@ pub(super) fn library(s: State, kind: Kind) -> View {
                         "还没有文件覆写"
                     },
                     if profiles {
-                        "添加远程地址、本地 YAML，或导入已有配置。"
+                        "添加远程地址、本地 YAML、MESL 登录，或导入已有配置。"
                     } else {
                         "使用 YAML、JavaScript 或 WireGuard 调整订阅配置。"
                     },

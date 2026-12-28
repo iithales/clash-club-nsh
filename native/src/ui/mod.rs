@@ -37,8 +37,8 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::{Value, json};
-use state::Panel;
 pub(crate) use state::State;
+use state::{AddMode, Panel};
 use style::*;
 use transitions::{Entrance, Indicator};
 
