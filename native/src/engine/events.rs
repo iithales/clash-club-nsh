@@ -223,6 +223,7 @@ pub enum CoreProgress {
 }
 
 pub enum Event {
+    OpenWindow,
     Themes(Arc<crate::themes::Store>),
     ThemePreview(Arc<crate::themes::Plugin>),
     Plugins(Arc<super::plugins::PluginSnapshot>),

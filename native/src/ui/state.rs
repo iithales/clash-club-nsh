@@ -244,6 +244,11 @@ impl State {
             .and_then(|root| Client::start(root, crate::storage::assets()?));
         match service {
             Ok((client, mut events)) => {
+                // Only defer initial window presentation when launched at login
+                // (so manual launches open with zero delay).
+                if !self.offline.get_untracked() && crate::login::maybe_launched_at_login() {
+                    self.open.set(false);
+                }
                 self.offline.set(false);
                 self.notice.set(None);
                 self.client.replace(Some(client));
@@ -639,6 +644,7 @@ impl State {
                 }
                 self.app_update.set(state);
             }
+            Event::OpenWindow => self.open.set(true),
             Event::RestartApp => self.exit(!cfg!(target_os = "macos")),
             Event::QuitForElevation => self.exit_with(false, "正在以管理员身份重启…"),
             Event::Approval(request) => {
@@ -1107,6 +1113,9 @@ impl State {
                 self.palette.set(false);
                 self.panel.set(None);
                 if !self.quitting.get_untracked() {
+                    if self.status.with_untracked(Option::is_none) {
+                        self.open.set(true);
+                    }
                     self.offline.set(true);
                     self.busy.set(false);
                 }

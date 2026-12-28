@@ -815,34 +815,89 @@ fn sniffer(s: State) -> View {
     )))
 }
 
-fn login(s: State) -> View {
-    use nsh_core::element::desktop::{launch_at_login, set_launch_at_login};
+fn login_flag(
+    s: State,
+    title: &'static str,
+    detail: &'static str,
+    key: &'static str,
+    enabled: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    let get = move || s.config().is_some_and(|c| c.app[key] == true);
+    list::item(
+        title,
+        detail,
+        list::switch(title, get, move || {
+            s.change(Change::Settings(json!({key:!get()})))
+        })
+        .disabled(move || !enabled()),
+    )
+}
+
+fn login_section(s: State) -> View {
+    use nsh_core::element::desktop::launch_at_login;
     let value = signal(false);
     let pending = signal(true);
     spawn(async move {
         value.set(launch_at_login().await);
         pending.set(false)
     });
-    list::item(
-        "登录时启动",
-        "由系统管理，macOS 可能需要在登录项中确认",
-        list::switch(
-            "登录时启动",
-            move || value.get(),
-            move || {
-                let next = !value.get_untracked();
-                pending.set(true);
-                spawn(async move {
-                    if let Err(e) = set_launch_at_login(next).await {
-                        s.error(format!("更新登录项失败，{e}"))
-                    }
-                    value.set(launch_at_login().await);
-                    pending.set(false)
-                });
-            },
-        )
-        .disabled(move || pending.get()),
-    )
+    let on = move || value.get();
+    let windows = os() == nsh_core::platform::Os::Windows;
+    list::entries([
+        list::entry(
+            Badge::Gray.icon("M12 2v9M7 5a9 9 0 1 0 10 0"),
+            list::item(
+                "登录时启动",
+                "由系统管理，macOS 可能需要在登录项中确认",
+                list::switch("登录时启动", on, move || {
+                    let next = !value.get_untracked();
+                    pending.set(true);
+                    spawn(async move {
+                        if let Err(e) = crate::login::set_enabled(next).await {
+                            s.error(format!("更新登录项失败，{e}"))
+                        }
+                        value.set(launch_at_login().await);
+                        pending.set(false)
+                    });
+                })
+                .disabled(move || pending.get()),
+            ),
+        ),
+        list::entry(
+            Badge::Gray.icon("M3 5h18v14H3ZM7 15h10"),
+            login_flag(
+                s,
+                "自启动时隐藏主窗口",
+                "登录后仅在托盘运行，手动打开应用时仍显示窗口",
+                "silentStart",
+                on,
+            ),
+        ),
+        list::entry(
+            Badge::Blue.icon(Page::Proxy.path()),
+            login_flag(
+                s,
+                "自启动时开启系统代理",
+                "登录时有订阅就启动内核，确认端口可用后开启系统代理",
+                "loginSystemProxy",
+                on,
+            ),
+        ),
+        list::entry(
+            Badge::Teal.icon(Page::Tun.path()),
+            login_flag(
+                s,
+                "自启动时开启虚拟网卡",
+                if windows {
+                    "Windows 登录自启为普通权限，暂不支持免 UAC 自动开启虚拟网卡"
+                } else {
+                    "登录时有订阅就启动内核和 TUN，请先完成所需授权"
+                },
+                "loginTun",
+                move || on() && !windows,
+            ),
+        ),
+    ])
 }
 
 pub(super) fn updates(s: State) -> View {
@@ -1262,7 +1317,7 @@ fn settings_item(s: State, item: &SettingsItem) -> View {
         }
         Link(destination) => link(s, s.themes.resolve(destination).expect("validated page")),
         UserAgents => user_agents::settings(s),
-        LaunchAtLogin => list::entry(Badge::Gray.icon("M12 2v9M7 5a9 9 0 1 0 10 0"), login(s)),
+        LaunchAtLogin => login_section(s),
         AutoStartCore => list::entry(
             Badge::Blue.icon("M6 4q0-1 1-1l13 8q1 1 0 2L7 21q-1 0-1-1Z"),
             flag(

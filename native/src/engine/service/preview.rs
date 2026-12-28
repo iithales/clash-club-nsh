@@ -165,7 +165,7 @@ impl Service {
             return;
         };
         #[cfg(all(target_os = "macos", not(test)))]
-        let bypass_interface = if self.catalog.control["tun"]["enable"] == true {
+        let bypass_interface = if self.tun_enabled() {
             tokio::task::spawn_blocking(crate::engine::network::primary_interface)
                 .await
                 .ok()
@@ -185,8 +185,11 @@ impl Service {
             self.emit(Event::ProfileNodes(serial, nodes, partial)).await;
             return;
         }
-        let runtime_config =
-            preview_runtime_config(config, &self.catalog.control, bypass_interface.as_deref());
+        let runtime_config = preview_runtime_config(
+            config,
+            &effective_control(&self.catalog.control, self.tun_override),
+            bypass_interface.as_deref(),
+        );
         let live_rpc = (id == self.catalog.current())
             .then_some(self.process.as_ref())
             .flatten()

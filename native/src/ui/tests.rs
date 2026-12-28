@@ -264,6 +264,35 @@ fn runtime_diagnostics_show_faults_and_cache_usage() -> Result<(), String> {
 }
 
 #[test]
+fn login_controls_are_available_in_settings() -> Result<(), String> {
+    for os in [
+        nsh_core::platform::Os::MacOs,
+        nsh_core::platform::Os::Linux,
+        nsh_core::platform::Os::Windows,
+    ] {
+        let mut app = fixture_on(Root::of::<RunningFixture>(), os, 1120., 740.);
+        app.wait_for("停止内核")?;
+        app.press("label:应用设置")?;
+        for title in [
+            "登录时启动",
+            "自启动时隐藏主窗口",
+            "自启动时开启系统代理",
+            "自启动时开启虚拟网卡",
+        ] {
+            app.wait_for(&format!("label:{title}"))?;
+        }
+        // Sub-options stay disabled while LaunchAtLogin is off.
+        assert!(!app.screen().enabled("label:自启动时隐藏主窗口")?);
+        assert!(!app.screen().enabled("label:自启动时开启系统代理")?);
+        assert!(!app.screen().enabled("label:自启动时开启虚拟网卡")?);
+        if os == nsh_core::platform::Os::Windows {
+            app.wait_for("Windows 登录自启为普通权限，暂不支持免 UAC 自动开启虚拟网卡")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn app_updates_are_available_in_settings() -> Result<(), String> {
     let mut app = fixture(1120., 900.);
     app.wait_for("停止内核")?;
@@ -2801,7 +2830,34 @@ fn ServicesFixture() -> impl IntoElement {
         s.receive(Event::Ready(status));
         s.receive(Event::Summary(Default::default()));
     });
+    on_key("f6", move |_| {
+        let mut status = s.status.get_untracked().unwrap();
+        status.system_proxy = true;
+        s.receive(Event::Ready(status));
+    });
     crate::window(s)
+}
+
+#[test]
+fn sunset_reflects_proxy_startup_without_a_switch_click() -> Result<(), String> {
+    let mut app = fixture_on(
+        Root::of::<ServicesFixture>(),
+        nsh_core::platform::Os::Linux,
+        892.,
+        600.,
+    );
+    let toggle = "label:切换系统代理";
+    app.wait_for(toggle)?;
+    assert_eq!(
+        app.screen().accessibility_state(toggle)?.checked,
+        Some(nsh_core::Checked::False)
+    );
+    app.press_key("f6")?;
+    assert_eq!(
+        app.screen().accessibility_state(toggle)?.checked,
+        Some(nsh_core::Checked::True)
+    );
+    Ok(())
 }
 
 #[test]

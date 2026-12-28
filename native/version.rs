@@ -77,7 +77,9 @@ pub fn generate() {
     let mut manifest: serde_json::Value =
         serde_json::from_str(include_str!("nsh.json")).expect("invalid nsh.json");
     let name = manifest["name"].as_str().expect("missing name in nsh.json");
+    let id = manifest["id"].as_str().expect("missing id in nsh.json");
     println!("cargo:rustc-env=CLASH_CLUB_APP_NAME={name}");
+    println!("cargo:rustc-env=CLASH_CLUB_APP_ID={id}");
     manifest["version"] = version.into();
     manifest["build"] = build.into();
     let out = env::var_os("OUT_DIR").unwrap();

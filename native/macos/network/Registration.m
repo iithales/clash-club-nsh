@@ -1,6 +1,9 @@
 #import "Network.h"
 #import "Proxy.h"
+#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <ServiceManagement/ServiceManagement.h>
+#include <stdatomic.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <spawn.h>
@@ -8,6 +11,26 @@
 #include <errno.h>
 
 extern char **environ;
+
+// 0 = observing (waiting for NSApplicationDidFinishLaunchingNotification),
+// 1 = manual launch (or observer was never installed, e.g. in tests),
+// 2 = launched as a macOS login item.
+static atomic_int loginLaunchState = 1;
+
+void ClubObserveLogin(void) {
+    atomic_store(&loginLaunchState, 0);
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidFinishLaunchingNotification
+        object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+            bool atLogin = event.eventID == kAEOpenApplication &&
+                [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
+            atomic_store(&loginLaunchState, atLogin ? 2 : 1);
+        }];
+}
+
+int ClubLoginLaunchState(void) {
+    return atomic_load(&loginLaunchState);
+}
 
 // 0 ready, 1 needs approval, 2 missing/unsigned, 3 registration failed,
 // 4 service metadata is not available to SMAppService.

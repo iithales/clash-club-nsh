@@ -127,10 +127,10 @@ impl Client {
     }
 }
 
-fn effective_control(control: &Value, suspended: bool) -> std::borrow::Cow<'_, Value> {
+fn effective_control(control: &Value, tun_override: Option<bool>) -> std::borrow::Cow<'_, Value> {
     let mut value = std::borrow::Cow::Borrowed(control);
-    if suspended {
-        value.to_mut()["tun"]["enable"] = json!(false);
+    if let Some(enabled) = tun_override {
+        value.to_mut()["tun"]["enable"] = json!(enabled);
     }
     value
 }
@@ -150,7 +150,8 @@ pub(super) struct Service {
     #[cfg(target_os = "macos")]
     last_network_refresh: Option<tokio::time::Instant>,
     pending_proxy: Option<Arc<Lease>>,
-    tun_suspended: bool,
+    tun_override: Option<bool>,
+    started_at_login: bool,
     pub ws: Workspace,
     pub catalog: Catalog,
     pub assets: PathBuf,
@@ -262,7 +263,8 @@ impl Service {
             #[cfg(target_os = "macos")]
             last_network_refresh: None,
             pending_proxy: None,
-            tun_suspended: false,
+            tun_override: None,
+            started_at_login: false,
             portrait: super::portrait::Logbook::load(&ws),
             plugins: super::plugins::PluginStore::load(&ws),
             app_update: Updater::new(&ws.root),
@@ -314,6 +316,11 @@ impl Service {
 
     async fn run(&mut self, actions: mpsc::Receiver<Command>) {
         self.actions = actions;
+        let login = crate::login::launched_at_login().await;
+        let launch = crate::login::Launch::plan(&self.catalog.app, login);
+        if launch.show_window {
+            self.emit(Event::OpenWindow).await;
+        }
         let themes = crate::themes::Store::load(&self.ws.root);
         let failed = themes.is_err();
         if let Ok(store) = themes
@@ -365,9 +372,12 @@ impl Service {
             ))
             .await;
         }
-        if self.catalog.app["autoStartCore"] == true && self.catalog.has_profile() {
+        if launch.start_core && self.catalog.has_profile() {
+            self.started_at_login = login;
             self.emit(Event::Busy(true)).await;
-            let result = self.start().await;
+            let result = self
+                .start_with_network(launch.system_proxy, launch.tun)
+                .await;
             self.respond(result).await;
             self.emit(Event::Busy(false)).await;
         }
@@ -594,7 +604,7 @@ impl Service {
                     || (!process.standby && !process.mixed_ready)
                 {
                     let mut cfg =
-                        effective_control(&self.catalog.control, self.tun_suspended).into_owned();
+                        effective_control(&self.catalog.control, self.tun_override).into_owned();
                     if process.standby {
                         isolate(&mut cfg);
                     }
@@ -605,7 +615,7 @@ impl Service {
             }
             Signal::Resync => {
                 let mut cfg =
-                    effective_control(&self.catalog.control, self.tun_suspended).into_owned();
+                    effective_control(&self.catalog.control, self.tun_override).into_owned();
                 if process.standby {
                     isolate(&mut cfg);
                 }
@@ -672,11 +682,10 @@ impl Service {
             .as_ref()
             .filter(|p| !p.standby)
             .and_then(Process::id);
-        if self.portrait.observe(
-            pid,
-            self.proxy.is_some(),
-            !self.tun_suspended && self.catalog.control["tun"]["enable"] == true,
-        ) {
+        if self
+            .portrait
+            .observe(pid, self.proxy.is_some(), self.tun_enabled())
+        {
             self.portrait.save(&self.ws);
         }
     }
@@ -691,8 +700,8 @@ impl Service {
         self.record_state();
         self.emit(self.portrait_event()).await;
         let mut config = self.catalog.clone();
-        if self.tun_suspended {
-            config.control["tun"]["enable"] = json!(false);
+        if let Some(enabled) = self.tun_override {
+            config.control["tun"]["enable"] = json!(enabled);
         }
         self.emit(Event::Ready(Status {
             mesh_dialer_missing: self.process.is_some()
@@ -981,8 +990,34 @@ impl Service {
     }
 
     async fn start(&mut self) -> Result<()> {
-        self.start_without_proxy().await?;
-        if self.catalog.app["sysProxy"]["enable"] == true {
+        self.start_with_network(self.catalog.app["sysProxy"]["enable"] == true, None)
+            .await
+    }
+
+    fn tun_enabled(&self) -> bool {
+        self.tun_override
+            .unwrap_or(self.catalog.control["tun"]["enable"] == true)
+    }
+
+    async fn start_with_network(&mut self, proxy: bool, mut tun: Option<bool>) -> Result<()> {
+        // Avoid starting a standby core only to reload it immediately when login
+        // requested both TUN and system proxy before TUN authorization is granted.
+        if tun == Some(true) && proxy && !self.core_authorized() {
+            self.emit(Event::Failure("虚拟网卡尚未授权，已仅开启系统代理".into()))
+                .await;
+            tun = Some(false);
+        }
+        if let Err(error) = self.start_without_proxy(tun).await {
+            if tun != Some(true) || !proxy || self.process.is_some() {
+                return Err(error);
+            }
+            self.emit(Event::Failure(format!(
+                "虚拟网卡启动失败，尝试仅开启系统代理：{error:#}"
+            )))
+            .await;
+            self.start_without_proxy(Some(false)).await?;
+        }
+        if proxy {
             let result = self
                 .enable_proxy(false)
                 .await
@@ -992,16 +1027,16 @@ impl Service {
         Ok(())
     }
 
-    async fn start_without_proxy(&mut self) -> Result<()> {
-        self.start_core(false).await?;
+    async fn start_without_proxy(&mut self, tun: Option<bool>) -> Result<()> {
+        self.start_core(false, tun).await?;
         self.refresh_after_change("内核已启动").await;
         Ok(())
     }
 
-    async fn start_core(&mut self, proxy_only: bool) -> Result<()> {
+    async fn start_core(&mut self, proxy_only: bool, tun: Option<bool>) -> Result<()> {
         ensure!(self.process.is_none(), "内核已启动");
         ensure!(self.catalog.has_profile(), "请先添加并选中订阅，再启动内核");
-        let (mut cfg, guarded) = self.catalog.draft().compile_status(&self.ws)?;
+        let (mut cfg, guarded) = self.catalog.draft().compile_runtime(&self.ws, tun)?;
         // A stopped core may still have TUN saved. Keep it inactive until the
         // proxy-only configuration has passed validation and can be committed.
         let standby = proxy_only && cfg["tun"]["enable"] == true;
@@ -1047,6 +1082,7 @@ impl Service {
             )
             .await?,
         );
+        self.tun_override = tun;
         #[cfg(target_os = "macos")]
         {
             // Drain any stale link-change flag accumulated while the core was stopped.
@@ -1068,6 +1104,8 @@ impl Service {
         last: &mut Option<(tokio::time::Instant, u8)>,
     ) -> Result<()> {
         let restore_proxy = self.proxy.is_some();
+        let restore_tun = self.tun_override;
+        let started_at_login = self.started_at_login;
         self.live = None;
         self.process.take();
         let stopped = self.stop().await;
@@ -1076,7 +1114,7 @@ impl Service {
         stopped?;
         if !cfg!(target_os = "macos") {
             ensure!(
-                self.catalog.app["autoStartCore"] == true,
+                self.catalog.app["autoStartCore"] == true || started_at_login,
                 "内核意外退出，请检查配置或端口占用后重启"
             );
         }
@@ -1090,12 +1128,13 @@ impl Service {
             "内核在一分钟内多次退出，已暂停自动重启。请检查配置。"
         );
         *last = Some((start, count + 1));
-        let mut recovery = self.start_without_proxy().await;
+        let mut recovery = self.start_without_proxy(restore_tun).await;
         if cfg!(target_os = "macos") && recovery.is_err() {
             tokio::time::sleep(Duration::from_millis(750)).await;
-            recovery = self.start_without_proxy().await;
+            recovery = self.start_without_proxy(restore_tun).await;
         }
         recovery.context("内核意外退出，自动重启失败")?;
+        self.started_at_login = started_at_login;
         if restore_proxy {
             self.enable_proxy(false)
                 .await
@@ -1143,7 +1182,7 @@ impl Service {
         }
         let mut draft = self.catalog.draft();
         draft.catalog.control["tun"]["enable"] = json!(on);
-        self.apply_runtime(draft, true, on, false).await?;
+        self.apply_runtime(draft, true, on, None).await?;
         self.refresh_after_change("配置已生效").await;
         Ok(())
     }
@@ -1174,21 +1213,29 @@ impl Service {
     async fn connect_proxy(&mut self, interactive: bool) -> Result<()> {
         let mut timing = super::timing::Timing::start();
         if self.process.is_none() {
-            self.start_core(true).await?;
+            self.start_core(true, None).await?;
         }
         if self.standby() {
             ensure!(
-                interactive || self.catalog.app["sysProxy"]["enable"] == true,
+                interactive
+                    || self.catalog.app["sysProxy"]["enable"] == true
+                    || (self.tun_override.is_some()
+                        && self.catalog.app["loginSystemProxy"] == true),
                 "内核处于待机状态，请手动开启系统代理"
             );
             // A proxy request must never change the saved TUN preference.
             let suspend = !self.core_authorized();
+            let tun = if suspend {
+                Some(false)
+            } else {
+                self.tun_override
+            };
             if let Err(error) = self
-                .apply_runtime(self.catalog.draft(), true, true, suspend)
+                .apply_runtime(self.catalog.draft(), true, true, tun)
                 .await
             {
-                if !suspend && self.catalog.control["tun"]["enable"] == true && self.standby() {
-                    self.apply_runtime(self.catalog.draft(), true, true, true)
+                if !suspend && self.tun_enabled() && self.standby() {
+                    self.apply_runtime(self.catalog.draft(), true, true, Some(false))
                         .await?;
                     self.emit(Event::Failure(format!(
                         "虚拟网卡未能启动，已仅开启系统代理：{error:#}"
@@ -1208,7 +1255,7 @@ impl Service {
             .as_mut()
             .unwrap()
             .verify(
-                &effective_control(&self.catalog.control, self.tun_suspended),
+                &effective_control(&self.catalog.control, self.tun_override),
                 mixed,
             )
             .await?;
@@ -1311,7 +1358,8 @@ impl Service {
         self.cancel_geo(job).await;
         self.proxy_watch = None;
         self.probes.cancel();
-        self.tun_suspended = false;
+        self.tun_override = None;
+        self.started_at_login = false;
         let proxy = self.release().await;
         Self::finish_live(self.live.take(), self.usage.as_mut(), &self.events).await;
         self.streams.stop();
@@ -1696,7 +1744,7 @@ impl Service {
             .await
             .unwrap_or_else(|_| Some("分项检查未完成，可在内核设置中重新检查".into()));
         let reload = (reload || draft.active_source_changed()) && draft.catalog.has_profile();
-        self.apply_runtime(draft, reload, false, self.tun_suspended)
+        self.apply_runtime(draft, reload, false, self.tun_override)
             .await?;
         if let Some(report) = report {
             self.emit(Event::Preflight(report)).await;
@@ -1713,7 +1761,7 @@ impl Service {
             .as_mut()
             .context("内核未运行")?
             .verify(
-                &effective_control(&self.catalog.control, self.tun_suspended),
+                &effective_control(&self.catalog.control, self.tun_override),
                 MixedPort::Required,
             )
             .await
@@ -2119,7 +2167,7 @@ impl Service {
         mut draft: Draft,
         reload: bool,
         activate: bool,
-        suspend_tun: bool,
+        tun_override: Option<bool>,
     ) -> Result<()> {
         draft.save_indices(&self.catalog)?;
         let runtime_only = activate && draft.changes.is_empty();
@@ -2145,11 +2193,7 @@ impl Service {
                 draft.catalog.has_profile(),
                 "请先停止内核，再移除最后一个订阅"
             );
-            let (mut cfg, guarded) = draft.compile_status(&self.ws)?;
-            let suspend_tun = suspend_tun && cfg["tun"]["enable"] == true;
-            if suspend_tun {
-                cfg["tun"]["enable"] = json!(false);
-            }
+            let (mut cfg, guarded) = draft.compile_runtime(&self.ws, tun_override)?;
             let was_standby = self.standby();
             let standby = was_standby && !activate;
             if standby {
@@ -2246,7 +2290,7 @@ impl Service {
                             self.refresh_preview().await;
                             return Err(rb);
                         }
-                        let mut old = effective_control(&self.catalog.control, self.tun_suspended)
+                        let mut old = effective_control(&self.catalog.control, self.tun_override)
                             .into_owned();
                         if was_standby {
                             isolate(&mut old);
@@ -2289,7 +2333,7 @@ impl Service {
                     process.files = previous;
                     tx.rollback()?;
                     let mut old =
-                        effective_control(&self.catalog.control, self.tun_suspended).into_owned();
+                        effective_control(&self.catalog.control, self.tun_override).into_owned();
                     if was_standby {
                         isolate(&mut old);
                     }
@@ -2310,7 +2354,7 @@ impl Service {
             if invalidate_probes {
                 self.emit(Event::InvalidateProbes).await;
             }
-            self.tun_suspended = suspend_tun;
+            self.tun_override = tun_override;
             self.preview_config(&cfg);
             self.dns_guarded = guarded;
         } else {
@@ -3263,6 +3307,52 @@ mod tests {
         assert_eq!(DELAY_CONCURRENCY, 32);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires prepared Concord sidecar and GNOME settings schemas"]
+    async fn loopback_login_resumes_matching_system_proxy() -> Result<()> {
+        use super::super::proxy::with_test_proxy;
+        let tmp = tempfile::tempdir()?;
+        let ws = Workspace::open(tmp.path().into())?;
+        let (tx, mut events) = mpsc::channel(128);
+        let (client, _commands) = Client::capture();
+        let mut s = Service::new(ws, storage::assets()?, tx, client.views.subscribe())?;
+        s.change(Change::Add(
+            Kind::Profile,
+            json!({"name":"isolated"}),
+            "rules: ['MATCH,DIRECT']".into(),
+        ))
+        .await?;
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+            .local_addr()?
+            .port();
+        s.catalog.control["mixed-port"] = json!(port);
+        s.catalog.app["loginSystemProxy"] = json!(true);
+        let launch = crate::login::Launch::plan(&s.catalog.app, true);
+        with_test_proxy(port, async {
+            let mut other = s.catalog.clone();
+            other.control["mixed-port"] = json!(if port == 7890 { 7891 } else { 7890 });
+            assert!(Lease::preflight(&other, false).await.is_err());
+            other.control["mixed-port"] = json!(port);
+            other.app["sysProxy"]["mode"] = json!("auto");
+            assert!(Lease::preflight(&other, false).await.is_err());
+            s.start_with_network(launch.system_proxy, launch.tun)
+                .await?;
+            let mut ready = None;
+            while let Ok(event) = events.try_recv() {
+                if let Event::Ready(status) = event {
+                    ready = Some(status);
+                }
+            }
+            assert!(ready.is_some_and(|status| status.system_proxy && status.mixed_ready));
+            assert_eq!(s.catalog.app["sysProxy"]["enable"], false);
+            s.handle(Action::SystemProxy(false)).await?;
+            assert!(s.proxy.is_none());
+            s.stop().await
+        })
+        .await
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     #[ignore = "requires prepared Concord sidecar, isolated system proxy"]
@@ -3942,10 +4032,10 @@ mod tests {
     #[test]
     fn suspending_tun_only_projects_the_runtime_configuration() {
         let saved = json!({"tun":{"enable":true, "stack":"mixed"}});
-        let disabled = effective_control(&saved, true);
+        let disabled = effective_control(&saved, Some(false));
         assert_eq!(disabled["tun"]["enable"], false);
         assert_eq!(disabled["tun"]["stack"], "mixed");
-        assert_eq!(effective_control(&saved, false)["tun"]["enable"], true);
+        assert_eq!(effective_control(&saved, None)["tun"]["enable"], true);
         assert_eq!(saved["tun"]["enable"], true);
     }
 
