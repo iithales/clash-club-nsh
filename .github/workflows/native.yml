@@ -107,7 +107,7 @@ jobs:
         run: cargo +stable test --locked --manifest-path native/Cargo.toml --test aggregate -- --ignored --exact packaged_concord_accepts_generated_providers
       - name: Check Linux login system proxy resume with Concord
         if: *build_native
-        run: cargo +stable test --locked --manifest-path native/Cargo.toml --lib loopback_login_resumes_matching_system_proxy -- --ignored --exact
+        run: cargo +stable test --locked --manifest-path native/Cargo.toml --lib engine::service::tests::loopback_login_resumes_matching_system_proxy -- --ignored --exact
 
   package:
     name: Windows x64 installer

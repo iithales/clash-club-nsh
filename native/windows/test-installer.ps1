@@ -21,8 +21,8 @@ foreach ($path in @($root, $key) + $shortcuts) {
     if (Test-Path -LiteralPath $path) { throw "Test requires a clean Windows profile: $path already exists" }
 }
 
-function Invoke-Setup([string]$Path) {
-    $process = Start-Process -FilePath $Path -ArgumentList '/S' -PassThru -Wait
+function Invoke-Setup([string]$Path, [string]$Arguments = '/S') {
+    $process = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru -Wait
     if ($process.ExitCode -ne 0) { throw "$Path exited with $($process.ExitCode)" }
 }
 
@@ -54,7 +54,9 @@ foreach ($file in $files) {
 # Leave a synthetic user file among the binaries to guard against recursive removal.
 $keep = Join-Path $app 'data-native\keep.txt'
 New-Item -Path $keep -ItemType File -Value 'keep' -Force | Out-Null
-Invoke-Setup "$root\Uninstall.exe"
+# Pass _?= as the final unquoted NSIS argument so Uninstall.exe runs
+# synchronously instead of copying itself to %TEMP% and exiting early.
+Invoke-Setup "$root\Uninstall.exe" "/S _?=$root"
 if ((Get-Content -LiteralPath $keep -Raw) -cne 'keep') { throw 'Uninstaller removed user data' }
 foreach ($path in @($key, "$app\clash-club.exe", "$app\resources", "$app\icon.ico") + $shortcuts) {
     if (Test-Path -LiteralPath $path) { throw "Uninstaller left $path" }

@@ -485,6 +485,8 @@ mod runtime {
         Some(bytes)
     }
 
+    // `tv_sec` / `tv_nsec` are `i64` on 64-bit Linux and `i32` on 32-bit targets.
+    #[allow(clippy::useless_conversion)]
     fn clock_ns(clock: libc::clockid_t) -> Option<i64> {
         // SAFETY: zero-initialized timespec populated by clock_gettime.
         let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
