@@ -52,11 +52,15 @@ test('native setup needs no JS packages and preserves existing assets on failure
   const dir = mkdtempSync(join(tmpdir(), 'party-prepare-'))
   const script = join(dir, 'prepare.mjs')
   const args = process.argv
+  const prevRetryDelay = process.env.PREPARE_RETRY_DELAY_MS
   t.after(() => {
+    if (prevRetryDelay === undefined) delete process.env.PREPARE_RETRY_DELAY_MS
+    else process.env.PREPARE_RETRY_DELAY_MS = prevRetryDelay
     process.argv = args
     process.chdir(cwd)
     rmSync(dir, { recursive: true, force: true })
   })
+  process.env.PREPARE_RETRY_DELAY_MS = '0'
   copyFileSync(new URL('../../scripts/prepare.mjs', import.meta.url), script)
   process.chdir(dir)
   process.argv = [process.execPath, script, '--native', '--x64']
@@ -79,6 +83,8 @@ test('native setup needs no JS packages and preserves existing assets on failure
   for (const entry of Object.values(pins.geo.files)) entry.sha256 = payloadHash
   writeFileSync('native-concord.json', JSON.stringify(pins))
   let fail = false
+  let failPrimaryGeo = false
+  const seenGeoUrls = []
   t.mock.method(console, 'log', () => {})
   t.mock.method(console, 'error', () => {})
   // Keep this isolated test process offline for all retries, including late callbacks.
@@ -88,7 +94,13 @@ test('native setup needs no JS packages and preserves existing assets on failure
     assert.doesNotMatch(url, /version\.txt$/)
     if (url === downloadURL) return new Response(binary)
     assert.doesNotMatch(url, /\.(gz|zip)$/)
-    if (fail && url.endsWith('/country-lite.mmdb')) return new Response(null, { status: 503 })
+    if (url.endsWith('/country-lite.mmdb')) {
+      seenGeoUrls.push(url)
+      if (fail) return new Response(null, { status: 503 })
+      if (failPrimaryGeo && url.startsWith('https://raw.githubusercontent.com/')) {
+        return new Response(null, { status: 503 })
+      }
+    }
     return new Response(payload)
   })
 
@@ -110,6 +122,19 @@ test('native setup needs no JS packages and preserves existing assets on failure
   assert.equal(readFileSync('extra/files/country.mmdb', 'utf8'), payload)
 
   fail = false
+  failPrimaryGeo = true
+  seenGeoUrls.length = 0
+  process.env.PREPARE_RETRY_DELAY_MS = '50'
+  const fallbackStart = Date.now()
+  await import(entry + '?geo-fallback')
+  const fallbackElapsed = Date.now() - fallbackStart
+  assert.ok(fallbackElapsed >= 25, `expected retry backoff delay, got ${fallbackElapsed}ms`)
+  assert.equal(seenGeoUrls.length, 2)
+  assert.match(seenGeoUrls[0], /^https:\/\/raw\.githubusercontent\.com\//)
+  assert.match(seenGeoUrls[1], /^https:\/\/cdn\.jsdelivr\.net\/gh\//)
+  assert.equal(readFileSync('extra/files/country.mmdb', 'utf8'), payload)
+  failPrimaryGeo = false
+  process.env.PREPARE_RETRY_DELAY_MS = '0'
   asset.librarySha256 = '0'.repeat(64)
   writeFileSync('native-concord.json', JSON.stringify(pins))
   await assert.rejects(import(entry + '?wrong-library'), /SHA-256 mismatch for .*concord_tsnet/)

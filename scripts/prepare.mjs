@@ -75,9 +75,42 @@ function geoPins(manifest) {
     return {
       file,
       sha256: entry.sha256,
-      downloadURL: `https://raw.githubusercontent.com/${geo.repository}/${geo.commit}/${entry.source}`
+      downloadURLs: [
+        `https://raw.githubusercontent.com/${geo.repository}/${geo.commit}/${entry.source}`,
+        `https://cdn.jsdelivr.net/gh/${geo.repository}@${geo.commit}/${entry.source}`
+      ]
     }
   })
+}
+
+const DEFAULT_RETRY_DELAY_MS = 1000
+const MAX_RETRY_DELAY_MS = 30_000
+
+function baseRetryDelayMs() {
+  const raw = process.env.PREPARE_RETRY_DELAY_MS
+  if (raw == null || raw === '') return DEFAULT_RETRY_DELAY_MS
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_RETRY_DELAY_MS
+}
+
+function parseRetryAfter(header) {
+  if (!header) return 0
+  const trimmed = header.trim()
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000
+  const dateMs = Date.parse(trimmed)
+  return Number.isNaN(dateMs) ? 0 : Math.max(0, dateMs - Date.now())
+}
+
+function retryDelayMs(attempt, err) {
+  const base = baseRetryDelayMs()
+  if (base === 0) return 0
+  const backoff = Math.min(base * 2 ** attempt, MAX_RETRY_DELAY_MS)
+  const retryAfter = typeof err?.retryAfterMs === 'number' ? err.retryAfterMs : 0
+  return Math.min(Math.max(backoff, retryAfter), MAX_RETRY_DELAY_MS)
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 async function verifySha256(file, expected) {
@@ -138,8 +171,9 @@ async function resolveSidecar(binInfo) {
   }
 }
 
-async function resolveResource(binInfo) {
-  const { file, downloadURL, sha256 } = binInfo
+async function resolveResource(binInfo, attempt = 0) {
+  const { file, downloadURLs, sha256 } = binInfo
+  const downloadURL = downloadURLs[attempt % downloadURLs.length]
 
   const resDir = path.join(cwd, 'extra', 'files')
   const targetPath = path.join(resDir, file)
@@ -157,7 +191,10 @@ async function downloadFile(url, target, expectedSha256 = null) {
     signal: globalThis.AbortSignal.timeout(120_000)
   })
   if (!response.ok || !response.body) {
-    throw new Error(`Download failed (${response.status}) for "${url}"`)
+    const err = new Error(`Download failed (${response.status}) for "${url}"`)
+    err.status = response.status
+    err.retryAfterMs = parseRetryAfter(response.headers?.get?.('retry-after'))
+    throw err
   }
   const expected = Number(response.headers.get('content-length') || 0)
   const staging = fs.mkdtempSync(path.join(path.dirname(target), '.download-'))
@@ -182,27 +219,34 @@ const tasks = [
   { name: 'concord', func: () => resolveSidecar(pin), retry: 5 },
   ...geo.map((entry) => ({
     name: entry.file,
-    func: () => resolveResource(entry),
+    func: (attempt) => resolveResource(entry, attempt),
     retry: 5
   }))
 ]
 
 if (process.argv.includes('--concord-only')) tasks.length = 1
 
+let aborted = false
+
 async function runTask() {
+  if (aborted) return
   const task = tasks.shift()
   if (!task) return
 
   for (let i = 0; i < task.retry; i++) {
+    if (aborted) return
     try {
-      await task.func()
+      await task.func(i)
       break
     } catch (err) {
       console.error(`[ERROR]: task::${task.name} try ${i} ==`, err.message)
       if (i === task.retry - 1) {
+        aborted = true
         tasks.length = 0
         throw err
       }
+      const delay = retryDelayMs(i, err)
+      if (delay > 0) await sleep(delay)
     }
   }
   return runTask()

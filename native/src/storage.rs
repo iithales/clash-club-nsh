@@ -369,11 +369,8 @@ mod tests {
     fn open_with_retry_waits_for_lock_release() -> Result<()> {
         let root = tempfile::tempdir()?;
         let ws = Workspace::open(root.path().into())?;
-        let locked = Workspace::open_with_retry(
-            root.path().into(),
-            2,
-            std::time::Duration::from_millis(10),
-        );
+        let locked =
+            Workspace::open_with_retry(root.path().into(), 2, std::time::Duration::from_millis(10));
         assert!(locked.is_err_and(|err| err.is::<WorkspaceLocked>()));
 
         let release = std::thread::spawn(move || {
