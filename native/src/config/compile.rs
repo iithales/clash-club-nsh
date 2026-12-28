@@ -938,7 +938,7 @@ impl Draft {
         Ok(())
     }
 
-    pub(super) fn before_rules_with_context(
+    pub(crate) fn before_rules_with_context(
         &self,
         ws: &Workspace,
         id: &str,

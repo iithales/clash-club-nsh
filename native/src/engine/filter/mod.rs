@@ -81,6 +81,13 @@ pub fn is_reserved_outbound(name: &str) -> bool {
         .any(|reserved| reserved.eq_ignore_ascii_case(trimmed))
 }
 
+pub fn is_passthrough_outbound(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE"
+    )
+}
+
 /// Detects common airport subscription metadata / notice pseudo-nodes.
 pub fn is_info_node(name: &str) -> bool {
     static INFO_RE: OnceLock<Regex> = OnceLock::new();
@@ -232,6 +239,8 @@ pub struct FilterGroupRule {
     #[serde(default)]
     pub insert_position: GroupInsertPosition,
     #[serde(default)]
+    pub attach_to_all_selectors: bool,
+    #[serde(default)]
     pub attach_to_groups: Vec<String>,
     #[serde(default)]
     pub auto_route_services: bool,
@@ -298,6 +307,7 @@ impl Default for FilterGroupRule {
             profile_ids: Vec::new(),
             group_type: FilterGroupType::Select,
             insert_position: GroupInsertPosition::Top,
+            attach_to_all_selectors: false,
             attach_to_groups: Vec::new(),
             auto_route_services: false,
             test_url: None,
@@ -859,10 +869,59 @@ pub struct FilterGroupStatusSnapshot {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileGroupMeta {
+    pub name: String,
+    pub kind: String,
+    pub hidden: bool,
+    pub leading_passthrough: bool,
+}
+
+impl ProfileGroupMeta {
+    pub fn is_selector(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("select") || self.kind.eq_ignore_ascii_case("selector")
+    }
+}
+
+pub fn extract_profile_meta(cfg: &Value) -> (Vec<ProfileGroupMeta>, Vec<String>) {
+    let mut seen_groups = HashSet::new();
+    let groups = array(cfg, "proxy-groups")
+        .iter()
+        .filter_map(|g| {
+            let name = string(g, "name");
+            if name.is_empty()
+                || name.eq_ignore_ascii_case("GLOBAL")
+                || is_internal_probe_group(name)
+                || !seen_groups.insert(name.to_owned())
+            {
+                return None;
+            }
+            let leading_passthrough = array(g, "proxies")
+                .first()
+                .and_then(Value::as_str)
+                .is_some_and(is_passthrough_outbound);
+            Some(ProfileGroupMeta {
+                name: name.to_owned(),
+                kind: string(g, "type").to_owned(),
+                hidden: g["hidden"] == true,
+                leading_passthrough,
+            })
+        })
+        .collect();
+    let providers = cfg
+        .get("proxy-providers")
+        .and_then(Value::as_object)
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default();
+    (groups, providers)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FilterGroupsSnapshot {
     pub enabled: bool,
     pub rules: Vec<FilterGroupRule>,
     pub statuses: BTreeMap<String, FilterGroupStatusSnapshot>,
+    pub profile_groups: Vec<ProfileGroupMeta>,
+    pub profile_providers: Vec<String>,
 }
 
 impl FilterGroupsSnapshot {
@@ -1046,6 +1105,8 @@ impl FilterStateStore {
             enabled: rules.enabled,
             rules: rules.rules.clone(),
             statuses,
+            profile_groups: Vec::new(),
+            profile_providers: Vec::new(),
         }
     }
 }
@@ -1192,6 +1253,40 @@ pub fn service_route_rules(
     }
 }
 
+fn is_selector_group_value(group: &Value) -> bool {
+    let kind = string(group, "type");
+    kind.eq_ignore_ascii_case("select") || kind.eq_ignore_ascii_case("selector")
+}
+
+fn attach_insert_index(proxies: &[Value]) -> usize {
+    proxies
+        .iter()
+        .take_while(|v| v.as_str().is_some_and(is_passthrough_outbound))
+        .count()
+}
+
+fn group_reaches(groups: &[Value], start: &str, target: &str) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![start];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        let Some(group) = groups.iter().find(|g| string(g, "name") == cur) else {
+            continue;
+        };
+        for member in array(group, "proxies").iter().filter_map(Value::as_str) {
+            if member == target {
+                return true;
+            }
+            if groups.iter().any(|g| string(g, "name") == member) {
+                stack.push(member);
+            }
+        }
+    }
+    false
+}
+
 /// Injects enabled dynamic filter proxy groups into a Clash/Concord profile document
 /// using `proxies:` (for static nodes) and `use:` + anchored `filter:` (for provider nodes).
 /// When `rule.auto_route_services` is enabled and `rule.services` is non-empty, also
@@ -1242,6 +1337,7 @@ pub fn apply_dynamic_filter_groups(
     let mut auto_route_rules = Vec::new();
     let mut top_cursor = 0usize;
     let now_ms = crate::config::now();
+    let dynamic_group_names: HashSet<String> = rules.rules.iter().map(|r| r.name.clone()).collect();
 
     for rule in active {
         if static_set.contains(&rule.name) {
@@ -1442,10 +1538,31 @@ pub fn apply_dynamic_filter_groups(
         }
 
         // Optionally attach this dynamic filter group into existing selector groups
-        // while avoiding direct self-references and 2-cycles.
-        let own_refs: HashSet<&str> = final_static.iter().map(String::as_str).collect();
-        for target_group in &rule.attach_to_groups {
-            if target_group == &rule.name || own_refs.contains(target_group.as_str()) {
+        // while avoiding cycles and never usurping leading DIRECT/REJECT defaults.
+        let target_groups: Vec<String> = if rule.attach_to_all_selectors {
+            groups
+                .iter()
+                .filter_map(|g| {
+                    let gname = string(g, "name");
+                    if gname.is_empty()
+                        || gname == rule.name
+                        || gname.eq_ignore_ascii_case("GLOBAL")
+                        || is_internal_probe_group(gname)
+                        || dynamic_group_names.contains(gname)
+                        || g["hidden"] == true
+                        || !is_selector_group_value(g)
+                    {
+                        return None;
+                    }
+                    Some(gname.to_owned())
+                })
+                .collect()
+        } else {
+            rule.attach_to_groups.clone()
+        };
+
+        for target_group in &target_groups {
+            if target_group == &rule.name || group_reaches(groups, &rule.name, target_group) {
                 continue;
             }
             let Some(host) = groups
@@ -1463,7 +1580,8 @@ pub fn apply_dynamic_filter_groups(
             if let Some(list) = proxies.as_array_mut()
                 && !list.iter().any(|v| v.as_str() == Some(rule.name.as_str()))
             {
-                list.insert(0, json!(rule.name));
+                let idx = attach_insert_index(list);
+                list.insert(idx, json!(rule.name));
             }
         }
 
@@ -1990,6 +2108,107 @@ mod tests {
         assert_eq!(st.reject_summary.len(), 1);
         assert_eq!(st.reject_summary[0].key, "google-cn");
         assert_eq!(st.reject_summary[0].count, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn attach_to_all_selectors_skips_auto_groups_cycles_and_preserves_direct_reject_head()
+    -> Result<()> {
+        let mut store = FilterGroupStore::default();
+        let mut r1 = FilterGroupRule::ai_clean_preset();
+        r1.attach_to_all_selectors = true;
+        r1.auto_route_services = false;
+        let saved1 = store.upsert(r1)?;
+
+        // Second dynamic group also enabled with attach_to_all_selectors must not create a cycle.
+        let mut r2 = FilterGroupRule {
+            id: "stream".into(),
+            name: "流媒体".into(),
+            attach_to_all_selectors: true,
+            services: vec![ServiceId::Builtin(Target::Netflix)],
+            empty_fallback: EmptyFallbackPolicy::Target {
+                name: "MESL".into(),
+            },
+            ..Default::default()
+        };
+        r2.require_not_google_cn = false;
+        let saved2 = store.upsert(r2)?;
+
+        let mut states = FilterStateStore::default();
+        states.set(
+            "p1",
+            &saved1.id,
+            FilterGroupRuntimeState {
+                matched_static: vec!["JP-01".into()],
+                ..Default::default()
+            },
+        );
+        // saved2 has 0 matched nodes -> falls back to target "MESL", so attaching saved2 to MESL
+        // would form a cycle and must be skipped.
+        states.set("p1", &saved2.id, FilterGroupRuntimeState::default());
+
+        let mut profile = json!({
+            "proxies": [{"name": "JP-01", "type": "ss"}],
+            "proxy-providers": {"AirportA": {"type": "http"}},
+            "proxy-groups": [
+                {"name": "MESL", "type": "select", "proxies": ["JP-01"]},
+                {"name": "Apple", "type": "select", "proxies": ["DIRECT", "MESL"]},
+                {"name": "Ads", "type": "select", "proxies": ["REJECT", "DIRECT", "MESL"]},
+                {"name": "HiddenSel", "type": "select", "hidden": true, "proxies": ["JP-01"]},
+                {"name": "Auto", "type": "url-test", "proxies": ["JP-01"], "url": "http://127.0.0.1", "interval": 300},
+                {"name": "Fallback", "type": "fallback", "proxies": ["JP-01"], "url": "http://127.0.0.1", "interval": 300}
+            ],
+            "rules": ["MATCH,MESL"]
+        });
+
+        let (meta_groups, meta_providers) = extract_profile_meta(&profile);
+        assert_eq!(meta_providers, vec!["AirportA"]);
+        assert_eq!(meta_groups.len(), 6);
+        assert!(!meta_groups[0].leading_passthrough);
+        assert!(meta_groups[1].leading_passthrough);
+        assert!(meta_groups[2].leading_passthrough);
+        assert!(meta_groups[3].hidden);
+        assert!(!meta_groups[4].is_selector());
+
+        apply_dynamic_filter_groups(
+            &mut profile,
+            "p1",
+            &store,
+            &states,
+            &NodeProbeCache::default(),
+            None,
+        )?;
+
+        let find_proxies = |name: &str| -> Vec<String> {
+            array(&profile, "proxy-groups")
+                .iter()
+                .find(|g| string(g, "name") == name)
+                .map(|g| {
+                    array(g, "proxies")
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap()
+        };
+
+        // MESL gets AI 严选 at index 0, and skips 流媒体 (cycle guard).
+        assert_eq!(find_proxies("MESL"), vec!["AI 严选", "JP-01"]);
+        // Apple keeps DIRECT at index 0, dynamic groups inserted right after DIRECT.
+        let apple = find_proxies("Apple");
+        assert_eq!(apple[0], "DIRECT");
+        assert!(apple.contains(&"AI 严选".to_owned()));
+        assert!(apple.contains(&"流媒体".to_owned()));
+        // Ads keeps REJECT and DIRECT at head.
+        let ads = find_proxies("Ads");
+        assert_eq!(&ads[..2], ["REJECT", "DIRECT"]);
+        assert!(ads.contains(&"AI 严选".to_owned()));
+        // Hidden selector, auto groups, and other dynamic groups are untouched.
+        assert_eq!(find_proxies("HiddenSel"), vec!["JP-01"]);
+        assert_eq!(find_proxies("Auto"), vec!["JP-01"]);
+        assert_eq!(find_proxies("Fallback"), vec!["JP-01"]);
+        assert_eq!(find_proxies("AI 严选"), vec!["JP-01"]);
+        assert_eq!(find_proxies("流媒体"), vec!["MESL"]);
         Ok(())
     }
 }

@@ -5,7 +5,10 @@ use super::{
         Action, Change, CoreProgress, CustomServiceAction, Editor, Event, FilterGroupAction, Page,
         Status,
     },
-    filter::{FilterGroupStore, FilterRunProgress, FilterStateStore},
+    filter::{
+        FilterGroupStore, FilterRunProgress, FilterStateStore, ProfileGroupMeta,
+        extract_profile_meta,
+    },
     probe::{
         CustomServiceSpec, CustomServiceStore, NodeProbeCache, ProbePool, ServiceId,
         ServiceRequest, is_internal_probe_group, purity,
@@ -145,6 +148,19 @@ fn effective_control(control: &Value, tun_override: Option<bool>) -> std::borrow
     value
 }
 
+fn match_rule_target(cfg: &Value) -> Option<String> {
+    array(cfg, "rules").iter().find_map(|raw| {
+        let text = raw.as_str()?;
+        let mut fields = text.split(',');
+        let kind = fields.next()?.trim();
+        if !kind.eq_ignore_ascii_case("MATCH") {
+            return None;
+        }
+        let target = fields.next()?.trim();
+        (!target.is_empty()).then(|| target.to_owned())
+    })
+}
+
 async fn shutdown_requested(mut signal: watch::Receiver<bool>) {
     let _ = signal.wait_for(|stopping| *stopping).await;
 }
@@ -166,6 +182,10 @@ pub(super) struct Service {
     pub process: Option<Process>,
     smart_groups: Arc<[Value]>,
     rule_preview: Arc<[Rule]>,
+    route_match_target: Option<String>,
+    profile_meta_key: Option<(String, u64)>,
+    profile_groups: Vec<ProfileGroupMeta>,
+    profile_providers: Vec<String>,
     has_mesh_dialer: bool,
     pub revision: u64,
     removal: Option<crate::config::Removal>,
@@ -334,6 +354,10 @@ impl Service {
             process: None,
             smart_groups: Arc::default(),
             rule_preview: Arc::default(),
+            route_match_target: None,
+            profile_meta_key: None,
+            profile_groups: Vec::new(),
+            profile_providers: Vec::new(),
             has_mesh_dialer: false,
             page: Some(Page::Overview),
             show_routes: false,
@@ -415,6 +439,7 @@ impl Service {
         };
         self.emit(Event::Plugins(Arc::new(initial_plugins))).await;
         self.emit_custom_services().await;
+        self.refresh_profile_meta(true);
         self.emit_filter_groups().await;
         self.status().await;
         if !missing_mesl_icons.is_empty() {
@@ -1097,8 +1122,33 @@ impl Service {
 
     fn preview_config(&mut self, cfg: &Value) {
         self.rule_preview = Rule::preview(cfg);
+        self.route_match_target = match_rule_target(cfg);
         self.has_mesh_dialer = !string(&cfg["mesh"]["tailscale"], "dialer-proxy").is_empty();
         self.smart_groups=array(cfg,"proxy-groups").iter().filter(|g|g["type"]=="smart").map(|g|json!({"name":g["name"],"policy-priority":g["policy-priority"],"tolerance":g["tolerance"]})).collect();
+    }
+
+    fn refresh_profile_meta(&mut self, force: bool) -> bool {
+        let current = self.catalog.current().to_owned();
+        let key = Some((current.clone(), self.revision));
+        if !force && self.profile_meta_key == key {
+            return false;
+        }
+        let (groups, providers) = if current.is_empty() || !self.catalog.has_profile() {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut ctx = self.compile_context();
+            ctx.filter_groups = None;
+            self.catalog
+                .draft()
+                .before_rules_with_context(&self.ws, &current, &ctx)
+                .map(|(cfg, _)| extract_profile_meta(&cfg))
+                .unwrap_or_default()
+        };
+        let changed = self.profile_groups != groups || self.profile_providers != providers;
+        self.profile_meta_key = key;
+        self.profile_groups = groups;
+        self.profile_providers = providers;
+        changed
     }
 
     fn standby(&self) -> bool {
@@ -1584,8 +1634,12 @@ impl Service {
         if mode == "direct" {
             return Ok(Event::Routes(None, 0));
         }
-        let groups = api.routes(mode).await?;
-        Ok(Event::Routes(groups.routes(mode), groups.selection()))
+        let preferred = self.route_match_target.as_deref();
+        let groups = api.routes(mode, preferred).await?;
+        Ok(Event::Routes(
+            groups.routes_with_preferred(mode, preferred),
+            groups.selection(),
+        ))
     }
 
     // Keep one writer for network configuration. Stop consuming at the first
@@ -1625,7 +1679,10 @@ impl Service {
             Event::Proxies(watch.current.clone())
         } else {
             Event::Routes(
-                watch.current.routes(string(&self.catalog.control, "mode")),
+                watch.current.routes_with_preferred(
+                    string(&self.catalog.control, "mode"),
+                    self.route_match_target.as_deref(),
+                ),
                 watch.current.selection(),
             )
         };
@@ -1662,7 +1719,8 @@ impl Service {
                         .rpc
                         .as_ref()
                         .filter(|r| r.supports("proxy.watch") && r.supports("proxy.states"))
-                    && let Ok(watch) = ProxyWatch::open(rpc, route_mode).await
+                    && let Ok(watch) =
+                        ProxyWatch::open(rpc, route_mode, self.route_match_target.as_deref()).await
                 {
                     self.proxy_watch = Some(watch);
                     self.publish_proxies().await;
@@ -1984,11 +2042,13 @@ impl Service {
     }
 
     async fn emit_filter_groups(&self) {
-        let snap = self.filter_states.snapshot(
+        let mut snap = self.filter_states.snapshot(
             self.catalog.current(),
             &self.filter_groups,
             &self.filter_progress,
         );
+        snap.profile_groups = self.profile_groups.clone();
+        snap.profile_providers = self.profile_providers.clone();
         self.emit(Event::FilterGroups(Arc::new(snap))).await;
     }
 
@@ -1996,6 +2056,9 @@ impl Service {
     /// Proxy Groups or Override Plugin) changes, keeping `invalidate_probes = false`
     /// so `NodeProbeCache`, `purity_store`, and Overview service cards stay intact.
     async fn reload_managed_override(&mut self) -> Result<()> {
+        if self.refresh_profile_meta(true) {
+            self.emit_filter_groups().await;
+        }
         if self.process.is_none() || !self.catalog.has_profile() {
             self.refresh_preview().await;
             return Ok(());
@@ -2865,6 +2928,11 @@ impl Service {
         }
         self.catalog = draft.catalog;
         let profile_switched = prev_profile != self.catalog.current();
+        if !runtime_only {
+            self.revision += 1;
+            self.removal = None;
+        }
+        let meta_changed = self.refresh_profile_meta(profile_switched);
         if profile_switched {
             self.cancel_all_filter_tasks();
             self.ran_on_start_profile = None;
@@ -2875,10 +2943,8 @@ impl Service {
             );
             self.emit_filter_groups().await;
             self.emit_plugins().await;
-        }
-        if !runtime_only {
-            self.revision += 1;
-            self.removal = None;
+        } else if meta_changed {
+            self.emit_filter_groups().await;
         }
         self.mcp.activate(binding);
         if self.mcp.approval_invalid(self.revision) {
@@ -5906,5 +5972,28 @@ rules:
         let st2 = service.filter_states.get(&prof_id, &rule_id).unwrap();
         assert!(st2.pending_apply);
         Ok(())
+    }
+
+    #[test]
+    fn match_rule_target_extracts_first_catch_all_group() {
+        let cfg = json!({
+            "rules": [
+                "DOMAIN-SUFFIX,openai.com,AI 严选",
+                "GEOIP,CN,DIRECT",
+                "MATCH, MESL"
+            ]
+        });
+        assert_eq!(match_rule_target(&cfg).as_deref(), Some("MESL"));
+
+        let multi = json!({
+            "rules": [
+                "MATCH,🐟 漏网之鱼",
+                "MATCH,DIRECT"
+            ]
+        });
+        assert_eq!(match_rule_target(&multi).as_deref(), Some("🐟 漏网之鱼"));
+
+        let none = json!({"rules": ["DOMAIN,example.com,DIRECT"]});
+        assert_eq!(match_rule_target(&none), None);
     }
 }

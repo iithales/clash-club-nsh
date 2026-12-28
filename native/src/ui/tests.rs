@@ -5404,7 +5404,7 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
         events::FilterGroupAction,
         filter::{
             FilterGroupRule, FilterGroupStatusSnapshot, FilterGroupsSnapshot, FilterRejectBucket,
-            FilterRunProgress,
+            FilterRunProgress, ProfileGroupMeta,
         },
         probe::{ServiceId, Target, starter_presets},
     };
@@ -5471,6 +5471,33 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
             enabled: true,
             rules: vec![rule.clone()],
             statuses,
+            profile_groups: vec![
+                ProfileGroupMeta {
+                    name: "MESL".into(),
+                    kind: "select".into(),
+                    hidden: false,
+                    leading_passthrough: false,
+                },
+                ProfileGroupMeta {
+                    name: "🤖 AI".into(),
+                    kind: "select".into(),
+                    hidden: false,
+                    leading_passthrough: false,
+                },
+                ProfileGroupMeta {
+                    name: "🍎 Apple".into(),
+                    kind: "select".into(),
+                    hidden: false,
+                    leading_passthrough: true,
+                },
+                ProfileGroupMeta {
+                    name: "⚡ 自动选择".into(),
+                    kind: "url-test".into(),
+                    hidden: false,
+                    leading_passthrough: false,
+                },
+            ],
+            profile_providers: vec!["AirportA".into()],
         })
     }
 
@@ -5606,15 +5633,41 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
     app.wait_for("Gemini 不可用 1")?;
     app.wait_for("仅测 12/20")?;
     app.wait_for("label:立即筛选 AI 严选")?;
-    app.wait_for("label:查看筛选组 AI 严选")?;
+    assert!(
+        app.screen()
+            .press_target("label:查看筛选组 AI 严选")?
+            .is_none()
+    );
     app.wait_for("label:编辑筛选组 AI 严选")?;
 
-    // 3. Editor modal shows auto-route toggle, Google CN toggle, built-in + custom service chips,
-    //    advanced max-candidates / failed-recheck selectors, and Save/SaveAndRun.
+    // 3. Editor modal shows auto-route toggle, visual subscription proxy group selector
+    //    (even when opened from Plugins page where s.groups is empty!), auto-attach-all-selectors
+    //    toggle, Google CN toggle, built-in + custom service chips, advanced options, and Save.
     app.press("label:编辑筛选组 AI 严选")?;
     app.wait_for("role:dialog[编辑定时筛选代理组]")?;
     app.wait_for("role:switch[自动为所选服务添加前置分流规则（指向本组）]")?;
     app.press("role:switch[自动为所选服务添加前置分流规则（指向本组）]")?;
+    // Pick a subscription selector group via searchable dropdown, then use 全选非直连.
+    app.wait_for("label:选择附加代理组")?;
+    app.press("label:选择附加代理组")?;
+    app.wait_for("text:MESL")?;
+    app.wait_for("text:🍎 Apple  ·  默认直连/拦截")?;
+    assert!(app.screen().press_target("text:⚡ 自动选择")?.is_none());
+    app.press("text:MESL")?;
+    app.wait_for("label:移除附加代理组 MESL")?;
+    app.press("label:全选非直连")?;
+    app.wait_for("label:移除附加代理组 🤖 AI")?;
+    assert!(
+        app.screen()
+            .press_target("label:移除附加代理组 🍎 Apple")?
+            .is_none()
+    );
+    // Toggle auto-attach to all manual selector groups (Plan B).
+    app.wait_for("role:switch[自动附加到全部手动选择组]")?;
+    app.press("role:switch[自动附加到全部手动选择组]")?;
+    app.wait_for(
+        "当前订阅共 3 个手动选择组将自动接入本筛选组（其中 1 个默认直连/拦截组将插在 DIRECT / REJECT 之后）。",
+    )?;
     app.wait_for("label:保存并筛选")?;
     app.wait_for("label:保存")?;
     app.scroll("label:代理组名称", px(460.))?;
@@ -5636,17 +5689,17 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
     app.press("label:100")?;
     app.press("label:保存")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
-    app.wait_for("不送中 · Gemini + ChatGPT + Claude · 每 1 小时 · 淘汰 3 天复查 · 上次 2 分钟前 · 未配置分流")?;
+    app.wait_for("不送中 · Gemini + ChatGPT + Claude · 每 1 小时 · 淘汰 3 天复查 · 上次 2 分钟前 · 已附加到全部手动组")?;
 
     // 4. Running state in Plugins tab shows progress and Cancel button.
     app.press_key("f6")?;
     app.wait_for("筛选中 3/12")?;
     app.press("label:取消筛选 AI 严选")?;
 
-    // 5. Switch back to idle -> jump to Proxies via [查看] -> inject AI 严选 into live Proxies.
+    // 5. Switch back to idle -> navigate to Proxies -> inject AI 严选 into live Proxies.
     app.press_key("f7")?;
     app.wait_for("label:立即筛选 AI 严选")?;
-    app.press("label:查看筛选组 AI 严选")?;
+    app.press("代理组")?;
     app.wait_for("代理组与节点")?;
     app.press_key("f8")?;
     app.wait_for("定时筛选 · 命中 5")?;
@@ -5707,6 +5760,8 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
         })
         .expect("expected Save after editing auto_route / failed_recheck / max_candidates");
     assert!(!edited.auto_route_services);
+    assert!(edited.attach_to_all_selectors);
+    assert_eq!(edited.attach_to_groups, vec!["MESL", "🤖 AI"]);
     assert_eq!(edited.failed_recheck_minutes, 4320);
     assert_eq!(edited.max_candidates, 100);
     assert!(
@@ -5888,7 +5943,13 @@ fn managed_overrides_and_js_ctx_editor_integration() -> Result<(), String> {
     app.wait_for("还没有文件覆写")?;
 
     // 2. Verify actions dispatch expected PluginAction variants.
-    app.press("label:查看生成 >> nth=0")?;
+    // Built-in dynamic filter card omits [查看生成], so the single [查看生成] belongs to the custom plugin.
+    assert!(
+        app.screen()
+            .press_target("label:查看生成 >> nth=1")?
+            .is_none()
+    );
+    app.press("label:查看生成")?;
     app.press("role:switch[切换 定时筛选代理组]")?;
     app.press("role:switch[全局]")?;
     app.press("label:应用")?;
@@ -5899,8 +5960,8 @@ fn managed_overrides_and_js_ctx_editor_integration() -> Result<(), String> {
     assert!(
         events
             .iter()
-            .any(|e| e == &Captured::Preview(BUILTIN_DYNAMIC_FILTER.into())),
-        "expected PreviewManagedOverride, got {events:?}"
+            .any(|e| e == &Captured::Preview("override.ai-clean".into())),
+        "expected PreviewManagedOverride for custom plugin, got {events:?}"
     );
     assert!(
         events

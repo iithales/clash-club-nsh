@@ -175,7 +175,11 @@ impl Proxies {
         h.finish()
     }
 
-    fn route_choices(&self, mode: &str) -> Option<(&str, Vec<&String>)> {
+    fn route_choices<'a>(
+        &'a self,
+        mode: &str,
+        preferred: Option<&str>,
+    ) -> Option<(&'a str, Vec<&'a String>)> {
         let selectable = |name: &str| {
             !super::probe::is_internal_probe_group(name)
                 && self.proxies.get(name).is_some_and(|p| {
@@ -184,17 +188,40 @@ impl Proxies {
                         && !p.all.is_empty()
                 })
         };
+        let resolve_preferred = |start: &str| -> Option<&'a str> {
+            let mut seen = std::collections::HashSet::new();
+            let (mut name, mut proxy) = self.proxies.get_key_value(start)?;
+            while seen.insert(name.as_str()) {
+                if name != "GLOBAL" && selectable(name) {
+                    return Some(name.as_str());
+                }
+                if proxy.all.is_empty() {
+                    return None;
+                }
+                let next = proxy
+                    .fixed
+                    .as_ref()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(&proxy.now);
+                if next.is_empty() || !proxy.all.contains(next) {
+                    return None;
+                }
+                (name, proxy) = self.proxies.get_key_value(next.as_str())?;
+            }
+            None
+        };
         let name = match mode {
             "direct" => return None,
             "global" => selectable("GLOBAL").then_some("GLOBAL")?,
-            _ => self
-                .proxies
-                .get("GLOBAL")
-                .into_iter()
-                .flat_map(|root| &root.all)
-                .chain(self.proxies.keys())
-                .map(String::as_str)
-                .find(|&n| n != "GLOBAL" && selectable(n))?,
+            _ => preferred.and_then(resolve_preferred).or_else(|| {
+                self.proxies
+                    .get("GLOBAL")
+                    .into_iter()
+                    .flat_map(|root| &root.all)
+                    .chain(self.proxies.keys())
+                    .map(String::as_str)
+                    .find(|&n| n != "GLOBAL" && selectable(n))
+            })?,
         };
         let group = &self.proxies[name];
         let mut choices = Vec::with_capacity(3);
@@ -221,7 +248,11 @@ impl Proxies {
     }
 
     pub fn routes(&self, mode: &str) -> Option<RouteGroup> {
-        let (name, choices) = self.route_choices(mode)?;
+        self.routes_with_preferred(mode, None)
+    }
+
+    pub fn routes_with_preferred(&self, mode: &str, preferred: Option<&str>) -> Option<RouteGroup> {
+        let (name, choices) = self.route_choices(mode, preferred)?;
         let group = &self.proxies[name];
         let choices = choices
             .into_iter()
@@ -756,5 +787,44 @@ mod tests {
             data.visible_groups_in_mode(true, "global"),
             ["GLOBAL", "Primary", "Auto", "Hidden"]
         );
+    }
+
+    #[test]
+    fn rule_mode_routes_prefer_match_target_over_first_group() {
+        let data: Proxies = serde_json::from_value(json!({"proxies": {
+            "GLOBAL": {"type":"Selector", "all":["AI 严选","MESL","Auto"], "now":"AI 严选"},
+            "AI 严选": {"type":"Selector", "all":["Armenia"], "now":"Armenia"},
+            "MESL": {"type":"Selector", "all":["JP-04","US-01"], "now":"JP-04"},
+            "Auto": {"type":"URLTest", "all":["MESL","JP-04"], "now":"MESL"},
+            "Armenia": {"type":"Shadowsocks"},
+            "JP-04": {"type":"Shadowsocks"},
+            "US-01": {"type":"Shadowsocks"}
+        }}))
+        .unwrap();
+        // Without a MATCH hint, falls back to first visible Selector in GLOBAL.
+        assert_eq!(data.routes("rule").unwrap().name, "AI 严选");
+        // With MATCH,MESL, rule mode resolves to MESL and its leaf JP-04.
+        let matched = data.routes_with_preferred("rule", Some("MESL")).unwrap();
+        assert_eq!(matched.name, "MESL");
+        assert_eq!(matched.node.as_deref(), Some("JP-04"));
+        // Non-Selector MATCH target (Auto -> MESL) walks to MESL.
+        let nested = data.routes_with_preferred("rule", Some("Auto")).unwrap();
+        assert_eq!(nested.name, "MESL");
+        assert_eq!(nested.node.as_deref(), Some("JP-04"));
+        // DIRECT or missing target falls back to first visible Selector.
+        assert_eq!(
+            data.routes_with_preferred("rule", Some("DIRECT"))
+                .unwrap()
+                .name,
+            "AI 严选"
+        );
+        // Global mode still uses GLOBAL even when a MATCH hint is provided.
+        assert_eq!(
+            data.routes_with_preferred("global", Some("MESL"))
+                .unwrap()
+                .name,
+            "GLOBAL"
+        );
+        assert!(data.routes_with_preferred("direct", Some("MESL")).is_none());
     }
 }

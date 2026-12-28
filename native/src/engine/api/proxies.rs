@@ -87,8 +87,8 @@ impl Proxies {
         Ok(touched)
     }
 
-    async fn route_states(&mut self, rpc: &Rpc, mode: &str) -> Result<()> {
-        if let Some((_, names)) = self.route_choices(mode)
+    async fn route_states(&mut self, rpc: &Rpc, mode: &str, preferred: Option<&str>) -> Result<()> {
+        if let Some((_, names)) = self.route_choices(mode, preferred)
             && !names.is_empty()
         {
             States::read(rpc, json!({"names":names})).await?.apply(self);
@@ -105,6 +105,7 @@ pub(crate) enum Update {
 pub(crate) struct ProxyWatch {
     rpc: Rpc,
     route_mode: Option<String>,
+    route_preferred: Option<String>,
     feed: Subscription,
     delays: Option<Subscription>,
     awaiting: HashMap<String, (String, Instant)>,
@@ -112,7 +113,11 @@ pub(crate) struct ProxyWatch {
 }
 
 impl ProxyWatch {
-    pub async fn open(rpc: &Rpc, route_mode: Option<&str>) -> Result<Self> {
+    pub async fn open(
+        rpc: &Rpc,
+        route_mode: Option<&str>,
+        route_preferred: Option<&str>,
+    ) -> Result<Self> {
         let delays = if rpc.supports("events.watch") {
             rpc.subscribe("events.watch", json!({"delays":true,"maxBatchMs":200}))
                 .await
@@ -126,6 +131,7 @@ impl ProxyWatch {
         let mut watch = Self {
             rpc: rpc.clone(),
             route_mode: route_mode.map(str::to_owned),
+            route_preferred: route_preferred.map(str::to_owned),
             feed,
             delays,
             awaiting: HashMap::new(),
@@ -133,7 +139,7 @@ impl ProxyWatch {
         };
         if let Some(mode) = route_mode {
             Arc::make_mut(&mut watch.current)
-                .route_states(rpc, mode)
+                .route_states(rpc, mode, route_preferred)
                 .await?;
         } else if let Some(first) = watch.current.groups().first() {
             // The desktop expands the first visible group by default. Fill its
@@ -223,7 +229,7 @@ impl ProxyWatch {
     fn delays(&self, rows: Vec<Value>) -> HashMap<String, u32> {
         let visible = self.route_mode.as_ref().map(|mode| {
             self.current
-                .route_choices(mode)
+                .route_choices(mode, self.route_preferred.as_deref())
                 .map(|(_, choices)| choices)
                 .unwrap_or_default()
         });
@@ -276,7 +282,9 @@ impl ProxyWatch {
         }
         // The grid requests fresh details for changed nodes only if shown.
         if let Some(mode) = &self.route_mode {
-            current.route_states(&self.rpc, mode).await?;
+            current
+                .route_states(&self.rpc, mode, self.route_preferred.as_deref())
+                .await?;
         }
         Ok(None)
     }
@@ -361,9 +369,9 @@ impl Api {
         Ok(groups)
     }
 
-    pub(crate) async fn routes(&self, mode: &str) -> Result<Proxies> {
+    pub(crate) async fn routes(&self, mode: &str, preferred: Option<&str>) -> Result<Proxies> {
         let mut groups = self.topology().await?;
-        groups.route_states(self.ipc()?, mode).await?;
+        groups.route_states(self.ipc()?, mode, preferred).await?;
         Ok(groups)
     }
 
@@ -507,7 +515,7 @@ mod tests {
         })
         .await?;
         let rpc = core.api.ipc()?;
-        let mut watch = ProxyWatch::open(rpc, None).await?;
+        let mut watch = ProxyWatch::open(rpc, None, None).await?;
         let first = watch.current.clone();
         let id = watch.subscription_id();
         rpc.call("provider.healthCheck", json!({"name":"test"}))
@@ -536,7 +544,7 @@ mod tests {
             watch.delays(synthetic),
             HashMap::from([("DIRECT".into(), 28)])
         );
-        let direct = ProxyWatch::open(rpc, Some("direct")).await?;
+        let direct = ProxyWatch::open(rpc, Some("direct"), None).await?;
         assert!(
             direct
                 .delays(vec![json!({"type":"delay","name":"DIRECT","value":6})])
@@ -566,7 +574,7 @@ mod tests {
             }),
         )
         .await?;
-        let mut watch = ProxyWatch::open(core.api.ipc()?, None).await?;
+        let mut watch = ProxyWatch::open(core.api.ipc()?, None, None).await?;
         assert!(watch.current.proxies.values().all(|p| p.alive.is_some()));
         assert!(!watch.load(vec!["GLOBAL".into(), "n0001".into()]).await?);
         drop(watch);
@@ -587,9 +595,9 @@ mod tests {
         assert!(page.contains_key("DIRECT"));
         assert!(!page.contains_key("REJECT"));
         assert!(api.member_states(&[]).await?.is_empty());
-        let mut watch = ProxyWatch::open(rpc, None).await?;
+        let mut watch = ProxyWatch::open(rpc, None, None).await?;
         let reference: Proxies = api.get("/proxies").await?;
-        let dashboard = ProxyWatch::open(rpc, Some("rule")).await?;
+        let dashboard = ProxyWatch::open(rpc, Some("rule"), None).await?;
         assert_eq!(dashboard.current.routes("rule"), reference.routes("rule"));
         assert!(dashboard.current.proxies["DIRECT"].alive.is_some());
         assert!(dashboard.current.proxies["Auto"].alive.is_none());

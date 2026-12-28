@@ -8,11 +8,14 @@ use crate::engine::{
     filter::{
         CandidateScope, DEFAULT_TEST_URL, EmptyFallbackPolicy, FilterGroupRule,
         FilterGroupStatusSnapshot, FilterGroupType, FilterRejectBucket, GroupInsertPosition,
+        ProfileGroupMeta, is_passthrough_outbound,
     },
     plugins::{BadgeTone, OVERRIDE_PLUGIN_TEMPLATE, OverridePlugin, OverrideStage, PluginAction},
     probe::{CustomServiceSpec, ServiceId, Target},
 };
+use nsh_base::{SelectEntry, SelectItem};
 use nsh_core::file_dialog::FileFilter;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 const FILTER_ICON: &str = "M3 4h18l-7 8v6l-4 2v-8z";
@@ -138,7 +141,9 @@ fn rule_summary(
     if rule.auto_route_services {
         parts.push("自动分流".to_owned());
     }
-    if !rule.attach_to_groups.is_empty() {
+    if rule.attach_to_all_selectors {
+        parts.push("已附加到全部手动组".to_owned());
+    } else if !rule.attach_to_groups.is_empty() {
         parts.push(format!("已附加到 {}", rule.attach_to_groups.join("、")));
     } else if !rule.auto_route_services {
         parts.push("未配置分流".to_owned());
@@ -291,7 +296,6 @@ fn filter_rule_row(
     let id_del = rule.id.clone();
     let id_toggle = rule.id.clone();
     let name = rule.name.clone();
-    let name_view = rule.name.clone();
     let name_del = rule.name.clone();
     let name_del_label = rule.name.clone();
     let name_run = rule.name.clone();
@@ -350,15 +354,6 @@ fn filter_rule_row(
         .items_center()
         .flex_shrink_0()
         .child(trigger_btn)
-        .child(
-            button("查看", move || {
-                s.expanded.update(|v| {
-                    v.get_or_insert_default().insert(name_view.clone());
-                });
-                s.goto(Page::Proxies);
-            })
-            .label(format!("查看筛选组 {name_edit}")),
-        )
         .child(
             button("编辑", move || {
                 s.panel
@@ -694,40 +689,71 @@ pub(super) fn plugins_tab(s: State) -> View {
         .child(custom_list)
 }
 
-fn available_proxy_groups(s: State, exclude: &str) -> (Vec<String>, Vec<String>) {
-    s.groups.with(|model| {
-        let mut all = Vec::new();
-        let mut selectors = Vec::new();
-        for name in model.visible_groups(true) {
-            if name == exclude || name.eq_ignore_ascii_case("GLOBAL") {
-                continue;
-            }
-            if let Some(proxy) = model.proxies.get(&name) {
-                if proxy.kind.eq_ignore_ascii_case("selector")
-                    || proxy.kind.eq_ignore_ascii_case("select")
-                {
-                    selectors.push(name.clone());
-                }
-                all.push(name);
-            }
+fn available_proxy_groups(
+    s: State,
+    exclude: &str,
+) -> (Vec<ProfileGroupMeta>, Vec<ProfileGroupMeta>) {
+    let snap = s.filter_groups.get();
+    let dynamic_names: HashSet<&str> = snap
+        .rules
+        .iter()
+        .map(|r| r.name.as_str())
+        .chain((!exclude.is_empty()).then_some(exclude))
+        .collect();
+
+    let source: Vec<ProfileGroupMeta> = if !snap.profile_groups.is_empty() {
+        snap.profile_groups.clone()
+    } else {
+        s.groups.with(|model| {
+            model
+                .visible_groups(true)
+                .into_iter()
+                .filter_map(|name| {
+                    let proxy = model.proxies.get(&name)?;
+                    let leading_passthrough = proxy
+                        .all
+                        .first()
+                        .is_some_and(|first| is_passthrough_outbound(first));
+                    Some(ProfileGroupMeta {
+                        name,
+                        kind: proxy.kind.clone(),
+                        hidden: proxy.hidden,
+                        leading_passthrough,
+                    })
+                })
+                .collect()
+        })
+    };
+
+    let mut all = Vec::new();
+    let mut selectors = Vec::new();
+    for g in source {
+        if g.name == exclude || g.name.eq_ignore_ascii_case("GLOBAL") {
+            continue;
         }
-        (all, selectors)
-    })
+        if !g.hidden && g.is_selector() && !dynamic_names.contains(g.name.as_str()) {
+            selectors.push(g.clone());
+        }
+        all.push(g);
+    }
+    (all, selectors)
 }
 
-fn toggle_string_item(list: Signal<Vec<String>>, value: String) {
-    list.update(|items| {
-        if let Some(pos) = items.iter().position(|v| v == &value) {
-            items.remove(pos);
-        } else {
-            items.push(value);
-        }
-    });
+fn available_proxy_providers(s: State) -> Vec<String> {
+    let from_profile = s.filter_groups.with(|snap| snap.profile_providers.clone());
+    if !from_profile.is_empty() {
+        return from_profile;
+    }
+    s.providers
+        .get()
+        .iter()
+        .filter(|p| p.kind.eq_ignore_ascii_case("proxies"))
+        .map(|p| p.name.clone())
+        .collect()
 }
 
-fn add_string_item(list: Signal<Vec<String>>, input: Signal<String>) {
-    let raw = input.get_untracked();
-    let trimmed = raw.trim();
+fn push_unique_string(list: Signal<Vec<String>>, value: String) {
+    let trimmed = value.trim();
     if trimmed.is_empty() {
         return;
     }
@@ -737,17 +763,96 @@ fn add_string_item(list: Signal<Vec<String>>, input: Signal<String>) {
             items.push(val);
         }
     });
+}
+
+fn remove_string_item(list: Signal<Vec<String>>, value: &str) {
+    list.update(|items| {
+        if let Some(pos) = items.iter().position(|v| v == value) {
+            items.remove(pos);
+        }
+    });
+}
+
+fn add_string_item(list: Signal<Vec<String>>, input: Signal<String>) {
+    let raw = input.get_untracked();
+    push_unique_string(list, raw);
     input.set(String::new());
 }
 
-fn merge_chip_choices(base: Vec<String>, selected: &[String]) -> Vec<String> {
-    let mut out = base;
-    for item in selected {
-        if !out.iter().any(|v| v == item) {
-            out.push(item.clone());
+fn multi_select_picker(
+    title: &'static str,
+    placeholder: impl Fn() -> String + 'static,
+    choices: impl Fn() -> Vec<SelectItem> + 'static,
+    on_pick: impl Fn(String) + 'static,
+) -> View {
+    let items = computed(choices);
+    let trigger = row()
+        .bg(style::canvas())
+        .border_1()
+        .border_color(outline())
+        .rounded(px(8.))
+        .h(px(38.))
+        .px(px(10.))
+        .hover(|h| h.bg(hover()))
+        .focus_within(|s| s.border_color(accent()))
+        .child(
+            label(placeholder)
+                .text_color(move || {
+                    if items.with(Vec::is_empty) {
+                        muted()
+                    } else {
+                        ink()
+                    }
+                })
+                .flex_1()
+                .truncate(),
+        )
+        .child(icon("M6 9l6 6 6-6", 15., muted()));
+    view().child(
+        nsh_base::select()
+            .items(move || items.get())
+            .disabled(move || items.with(Vec::is_empty))
+            .value(|| None)
+            .searchable(true)
+            .cover(false)
+            .search_placeholder("搜索…")
+            .search_accessibility_label(format!("搜索{title}"))
+            .accessibility_label(title)
+            .trigger(trigger)
+            .popup_class("bg-popover border border-border rounded-lg p-1 max-h-[320px]")
+            .search_class("h-[34px] px-2 text-[13px] text-foreground")
+            .item_class(
+                "h-[34px] justify-center rounded-md px-2 focus:bg-accent hover:bg-secondary",
+            )
+            .empty(secondary("没有匹配项"))
+            .render_item(|e: &SelectEntry| label(e.title.clone()).truncate())
+            .on_change(move |v: &Option<SharedString>| {
+                if let Some(v) = v {
+                    on_pick(v.to_string());
+                }
+            }),
+    )
+}
+
+fn selected_tags_row(list: Signal<Vec<String>>, remove_prefix: &'static str) -> View {
+    dynamic_view(move || {
+        let items = list.get();
+        if items.is_empty() {
+            return view();
         }
-    }
-    out
+        row()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(items.into_iter().map(|item| {
+                let key = stored(item.clone());
+                chip(
+                    format!("{item} ×"),
+                    || true,
+                    move || key.with(|k| remove_string_item(list, k)),
+                )
+                .label(format!("{remove_prefix} {item}"))
+            }))
+    })
 }
 
 fn parse_opt_u32(raw: &str, name: &str) -> Result<Option<u32>, String> {
@@ -845,6 +950,7 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
     let insert_pos_kind = signal(init_pos_kind);
     let after_group = signal(init_after_group);
 
+    let attach_to_all_selectors = signal(initial.attach_to_all_selectors);
     let attach_to_groups = signal(initial.attach_to_groups.clone());
     let attach_input = signal(String::new());
     let auto_route_services = signal(initial.auto_route_services);
@@ -971,6 +1077,7 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
             }
             _ => GroupInsertPosition::Top,
         };
+        rule.attach_to_all_selectors = attach_to_all_selectors.get_untracked();
         rule.attach_to_groups = attach_to_groups.get_untracked();
         rule.auto_route_services = auto_route_services.get_untracked();
 
@@ -1216,27 +1323,29 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
                     move || {
                         view()
                             .gap(px(6.))
-                            .child(dynamic(move || {
-                                let exclude = name.get();
-                                let (all_groups, _) = available_proxy_groups(s, &exclude);
-                                if all_groups.is_empty() {
-                                    return view();
-                                }
-                                row()
-                                    .flex_wrap()
-                                    .gap(px(6.))
-                                    .children(all_groups.into_iter().map(|g| {
-                                        let key = stored(g.clone());
-                                        chip(
-                                            g,
-                                            move || after_group.with(|v| key.with(|k| v == k)),
-                                            move || after_group.set(key.get()),
-                                        )
-                                    }))
-                            }))
+                            .child(rule_edits::picker(
+                                "选择目标代理组",
+                                move || {
+                                    let exclude = name.get();
+                                    let (all_groups, _) = available_proxy_groups(s, &exclude);
+                                    let mut items: Vec<SelectItem> = all_groups
+                                        .into_iter()
+                                        .map(|g| SelectItem::new(g.name.clone(), g.name))
+                                        .collect();
+                                    let cur = after_group.get();
+                                    if !cur.is_empty()
+                                        && !items.iter().any(|i| i.value.as_str() == cur)
+                                    {
+                                        items.insert(0, SelectItem::new(cur.clone(), cur));
+                                    }
+                                    items
+                                },
+                                move || after_group.get(),
+                                move |v| after_group.set(v),
+                            ))
                             .child(input_box(
                                 "目标代理组",
-                                "输入或点选上方代理组名",
+                                "或手动输入代理组名",
                                 after_group,
                                 false,
                             ))
@@ -1261,53 +1370,167 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
                         move || auto_route_services.update(|v| *v = !*v),
                     ),
                 ))
-                .child(
-                    view()
-                        .gap(px(6.))
-                        .child(secondary(
-                            "附加到现有代理组（可选，将该筛选组插入所选组的候选项首位）",
-                        ))
-                        .child(dynamic(move || {
+                .child(setting(
+                    "自动附加到全部手动选择组",
+                    "自动将本组加入订阅内所有手动选择（select）代理组；跳过自动测速/故障转移等自动组与其他筛选组，且不抢占 DIRECT / REJECT 默认首位。",
+                    toggle(
+                        "自动附加到全部手动选择组",
+                        move || attach_to_all_selectors.get(),
+                        move || attach_to_all_selectors.update(|v| *v = !*v),
+                    ),
+                ))
+                .child(when(
+                    move || attach_to_all_selectors.get(),
+                    move || {
+                        dynamic(move || {
                             let exclude = name.get();
                             let (_, selectors) = available_proxy_groups(s, &exclude);
-                            let current = attach_to_groups.get();
-                            let choices = merge_chip_choices(selectors, &current);
-                            if choices.is_empty() {
-                                return view();
-                            }
-                            row()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .children(choices.into_iter().map(|g| {
-                                    let key = stored(g.clone());
-                                    chip(
-                                        g,
-                                        move || {
-                                            attach_to_groups.with(|list| {
-                                                key.with(|k| list.iter().any(|v| v == k))
-                                            })
-                                        },
-                                        move || toggle_string_item(attach_to_groups, key.get()),
-                                    )
-                                }))
-                        }))
-                        .child(
-                            row()
-                                .gap(px(8.))
-                                .child(
-                                    input_box(
-                                        "附加目标代理组名",
-                                        "输入代理组名（如 🤖 AI / MESL / Proxy）",
-                                        attach_input,
-                                        false,
-                                    )
-                                    .flex_1(),
+                            let total = selectors.len();
+                            let passthrough = selectors
+                                .iter()
+                                .filter(|g| g.leading_passthrough)
+                                .count();
+                            let note = if total == 0 {
+                                "将在应用配置时自动接入当前订阅中的所有手动选择代理组（不抢占 DIRECT / REJECT 首位）。".to_owned()
+                            } else if passthrough > 0 {
+                                format!(
+                                    "当前订阅共 {total} 个手动选择组将自动接入本筛选组（其中 {passthrough} 个默认直连/拦截组将插在 DIRECT / REJECT 之后）。"
                                 )
-                                .child(button("添加", move || {
-                                    add_string_item(attach_to_groups, attach_input);
-                                })),
-                        ),
-                ),
+                            } else {
+                                format!("当前订阅共 {total} 个手动选择组将自动接入本筛选组。")
+                            };
+                            secondary(note).text_size(px(11.5))
+                        })
+                    },
+                ))
+                .child(when(
+                    move || !attach_to_all_selectors.get(),
+                    move || {
+                        view()
+                            .gap(px(6.))
+                            .child(secondary(
+                                "附加到指定代理组（可选，参考订阅代理组选择；不抢占 DIRECT / REJECT 默认首位）",
+                            ))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        multi_select_picker(
+                                            "选择附加代理组",
+                                            move || {
+                                                let exclude = name.get();
+                                                let (_, selectors) =
+                                                    available_proxy_groups(s, &exclude);
+                                                if selectors.is_empty() {
+                                                    return "当前订阅暂无可选手动代理组".into();
+                                                }
+                                                let remaining = attach_to_groups.with(|selected| {
+                                                    selectors
+                                                        .iter()
+                                                        .filter(|g| {
+                                                            !selected.iter().any(|v| v == &g.name)
+                                                        })
+                                                        .count()
+                                                });
+                                                if remaining == 0 {
+                                                    format!(
+                                                        "已选择全部 {} 个手动代理组",
+                                                        selectors.len()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "从当前订阅选择手动代理组（剩余 {remaining} 个）…"
+                                                    )
+                                                }
+                                            },
+                                            move || {
+                                                let exclude = name.get();
+                                                let (_, selectors) =
+                                                    available_proxy_groups(s, &exclude);
+                                                attach_to_groups.with(|selected| {
+                                                    selectors
+                                                        .into_iter()
+                                                        .filter(|g| {
+                                                            !selected.iter().any(|v| v == &g.name)
+                                                        })
+                                                        .map(|g| {
+                                                            let title = if g.leading_passthrough {
+                                                                format!(
+                                                                    "{}  ·  默认直连/拦截",
+                                                                    g.name
+                                                                )
+                                                            } else {
+                                                                g.name.clone()
+                                                            };
+                                                            SelectItem::new(g.name, title)
+                                                        })
+                                                        .collect()
+                                                })
+                                            },
+                                            move |picked| {
+                                                push_unique_string(attach_to_groups, picked)
+                                            },
+                                        )
+                                        .flex_1(),
+                                    )
+                                    .child(dynamic(move || {
+                                        let exclude = name.get();
+                                        let (_, selectors) = available_proxy_groups(s, &exclude);
+                                        let non_direct: Vec<String> = selectors
+                                            .into_iter()
+                                            .filter(|g| !g.leading_passthrough)
+                                            .map(|g| g.name)
+                                            .collect();
+                                        let has_unselected_non_direct =
+                                            attach_to_groups.with(|selected| {
+                                                non_direct.iter().any(|g| {
+                                                    !selected.iter().any(|v| v == g)
+                                                })
+                                            });
+                                        let has_selected =
+                                            attach_to_groups.with(|list| !list.is_empty());
+                                        let mut btns = row().gap(px(6.)).flex_shrink_0();
+                                        if has_unselected_non_direct {
+                                            let names = stored(non_direct);
+                                            btns = btns.child(button("全选非直连", move || {
+                                                let items = names.get();
+                                                attach_to_groups.update(|list| {
+                                                    for item in items {
+                                                        if !list.iter().any(|v| v == &item) {
+                                                            list.push(item);
+                                                        }
+                                                    }
+                                                });
+                                            }));
+                                        }
+                                        if has_selected {
+                                            btns = btns.child(button("清空", move || {
+                                                attach_to_groups.set(Vec::new());
+                                            }));
+                                        }
+                                        btns
+                                    })),
+                            )
+                            .child(selected_tags_row(attach_to_groups, "移除附加代理组"))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(
+                                        input_box(
+                                            "附加目标代理组名",
+                                            "或手动输入其他代理组名（如 🤖 AI / MESL / Proxy）",
+                                            attach_input,
+                                            false,
+                                        )
+                                        .flex_1(),
+                                    )
+                                    .child(button("添加", move || {
+                                        add_string_item(attach_to_groups, attach_input);
+                                    })),
+                            )
+                    },
+                )),
         );
 
     let condition_section = section("筛选条件")
@@ -1478,38 +1701,47 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
             move || {
                 view()
                     .gap(px(6.))
-                    .child(dynamic(move || {
-                        let exclude = name.get();
-                        let (all_groups, _) = available_proxy_groups(s, &exclude);
-                        let current = scope_groups.get();
-                        let choices = merge_chip_choices(all_groups, &current);
-                        if choices.is_empty() {
-                            return view().child(secondary(
-                                "当前未加载代理组列表，可在下方手动输入代理组名称。",
-                            ));
-                        }
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(choices.into_iter().map(|g| {
-                                let key = stored(g.clone());
-                                chip(
-                                    g,
-                                    move || {
-                                        scope_groups
-                                            .with(|list| key.with(|k| list.iter().any(|v| v == k)))
-                                    },
-                                    move || toggle_string_item(scope_groups, key.get()),
-                                )
-                            }))
-                    }))
+                    .child(multi_select_picker(
+                        "选择候选代理组",
+                        move || {
+                            let exclude = name.get();
+                            let (all_groups, _) = available_proxy_groups(s, &exclude);
+                            if all_groups.is_empty() {
+                                return "当前订阅暂无可选代理组".into();
+                            }
+                            let remaining = scope_groups.with(|selected| {
+                                all_groups
+                                    .iter()
+                                    .filter(|g| !selected.iter().any(|v| v == &g.name))
+                                    .count()
+                            });
+                            if remaining == 0 {
+                                format!("已选择全部 {} 个代理组", all_groups.len())
+                            } else {
+                                format!("从当前订阅选择候选代理组（剩余 {remaining} 个）…")
+                            }
+                        },
+                        move || {
+                            let exclude = name.get();
+                            let (all_groups, _) = available_proxy_groups(s, &exclude);
+                            scope_groups.with(|selected| {
+                                all_groups
+                                    .into_iter()
+                                    .filter(|g| !selected.iter().any(|v| v == &g.name))
+                                    .map(|g| SelectItem::new(g.name.clone(), g.name))
+                                    .collect()
+                            })
+                        },
+                        move |picked| push_unique_string(scope_groups, picked),
+                    ))
+                    .child(selected_tags_row(scope_groups, "移除候选代理组"))
                     .child(
                         row()
                             .gap(px(8.))
                             .child(
                                 input_box(
                                     "候选代理组名",
-                                    "手动添加代理组名",
+                                    "或手动添加代理组名",
                                     scope_group_input,
                                     false,
                                 )
@@ -1526,42 +1758,45 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
             move || {
                 view()
                     .gap(px(6.))
-                    .child(dynamic(move || {
-                        let live_providers: Vec<String> = s
-                            .providers
-                            .get()
-                            .iter()
-                            .filter(|p| p.kind.eq_ignore_ascii_case("proxies"))
-                            .map(|p| p.name.clone())
-                            .collect();
-                        let current = scope_providers.get();
-                        let choices = merge_chip_choices(live_providers, &current);
-                        if choices.is_empty() {
-                            return view()
-                                .child(secondary("可在下方输入 proxy-providers 名称并添加。"));
-                        }
-                        row()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .children(choices.into_iter().map(|p| {
-                                let key = stored(p.clone());
-                                chip(
-                                    p,
-                                    move || {
-                                        scope_providers
-                                            .with(|list| key.with(|k| list.iter().any(|v| v == k)))
-                                    },
-                                    move || toggle_string_item(scope_providers, key.get()),
-                                )
-                            }))
-                    }))
+                    .child(multi_select_picker(
+                        "选择候选节点集",
+                        move || {
+                            let providers = available_proxy_providers(s);
+                            if providers.is_empty() {
+                                return "当前订阅暂无 proxy-providers".into();
+                            }
+                            let remaining = scope_providers.with(|selected| {
+                                providers
+                                    .iter()
+                                    .filter(|p| !selected.iter().any(|v| v == *p))
+                                    .count()
+                            });
+                            if remaining == 0 {
+                                format!("已选择全部 {} 个节点集", providers.len())
+                            } else {
+                                format!("从当前订阅选择节点集（剩余 {remaining} 个）…")
+                            }
+                        },
+                        move || {
+                            let providers = available_proxy_providers(s);
+                            scope_providers.with(|selected| {
+                                providers
+                                    .into_iter()
+                                    .filter(|p| !selected.iter().any(|v| v == p))
+                                    .map(|p| SelectItem::new(p.clone(), p))
+                                    .collect()
+                            })
+                        },
+                        move |picked| push_unique_string(scope_providers, picked),
+                    ))
+                    .child(selected_tags_row(scope_providers, "移除候选节点集"))
                     .child(
                         row()
                             .gap(px(8.))
                             .child(
                                 input_box(
                                     "候选节点集名",
-                                    "输入 proxy-provider 名称",
+                                    "或输入 proxy-provider 名称",
                                     scope_provider_input,
                                     false,
                                 )

@@ -1224,15 +1224,6 @@ fn managed_override_entry(
                 .disabled(move || s.busy.get()),
             )
             .child(spacer())
-            .child({
-                let preview_id = id.clone();
-                button("查看生成", move || {
-                    s.send(Action::Plugin(PluginAction::PreviewManagedOverride(
-                        preview_id.clone(),
-                    )))
-                })
-                .disabled(move || s.busy.get())
-            })
             .child(button("管理筛选组", move || {
                 s.plugins_tab.set(2);
                 s.goto(Page::Plugins);
