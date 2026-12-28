@@ -227,6 +227,7 @@ fn native_desktop() -> Result<(), String> {
             .args(["--exact", "native_desktop", "--nocapture"])
             .env("CLASH_CLUB_HOME", folder.path())
             .env("CLASH_CLUB_RESOURCES", folder.path().join("empty-assets"))
+            .env("PARTY_TEST_NO_UPDATE_CHECK", "1")
             .env(CHILD, folder.path())
             .env_remove(RESTART);
         for restart in [false, true] {

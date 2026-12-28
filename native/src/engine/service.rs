@@ -383,9 +383,11 @@ impl Service {
         }
         // Startup update check is always enabled in production (even if an older
         // config.yaml had `autoCheckUpdate: false`). Users can only skip a
-        // specific release tag via `skippedUpdateTag`.
+        // specific release tag via `skippedUpdateTag`. Integration tests link
+        // the library without `cfg(test)` and can opt out so a live release
+        // notification never covers controls under test.
         #[cfg(not(test))]
-        let check_update = true;
+        let check_update = std::env::var_os("PARTY_TEST_NO_UPDATE_CHECK").is_none();
         #[cfg(test)]
         let check_update = self.catalog.app["autoCheckUpdate"] == true;
         if check_update {
