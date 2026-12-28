@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync
@@ -20,6 +21,7 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 const native = join(root, 'native')
 const mac = process.platform === 'darwin'
 const win = process.platform === 'win32'
+const linux = process.platform === 'linux'
 const suffix = win ? '.exe' : ''
 const bundledCore = 'concord' + suffix
 const toolchain = process.env.RUSTUP_TOOLCHAIN || 'stable'
@@ -317,7 +319,7 @@ function windowsInstaller(app, output, manifest) {
   ])
 }
 
-async function pack() {
+export async function pack() {
   const targets = run('rustc', [...toolchainArgs, '-vV'], native, true)
   const host = targets.match(/^host: (.+)$/m)?.[1]
   if (!host || (process.env.CARGO_BUILD_TARGET && process.env.CARGO_BUILD_TARGET !== host))
@@ -359,8 +361,8 @@ async function pack() {
     } else {
       copy(exe, join(app, 'clash-club' + suffix), true)
       copy(
-        join(root, 'resources', win ? 'icon.ico' : 'icon.png'),
-        join(app, win ? 'icon.ico' : 'icon.png')
+        join(root, 'resources', win ? 'icon.ico' : linux ? 'icon-linux.png' : 'icon.png'),
+        join(app, win ? 'icon.ico' : linux ? 'icon-linux.png' : 'icon.png')
       )
       run('tar', [win ? '-acf' : '-czf', output, name], staging)
     }
@@ -387,25 +389,31 @@ async function pack() {
       renameSync(join(staging, file + '.sha256'), join(dist, file + '.sha256'))
       process.stdout.write(join(dist, file) + '\n')
     }
+    return { version: manifest.version, archive: join(dist, archive) }
   } finally {
     rmSync(staging, { force: true, recursive: true })
   }
 }
 
-switch (process.argv[2]) {
-  case 'dev':
-    cargo(['run', '--locked', '--bin', 'clash-club-native'])
-    break
-  case 'test':
-    cargo(['test', '--locked', '--all-targets'])
-    break
-  case 'check':
-    cargo(['fmt', '--all', '--', '--check'])
-    cargo(['clippy', '--locked', '--all-targets', '--', '-D', 'warnings'])
-    break
-  case 'package':
-    await pack()
-    break
-  default:
-    throw new Error('Usage: node scripts/native.mjs dev|check|test|package')
+if (
+  process.argv[1] &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
+  switch (process.argv[2]) {
+    case 'dev':
+      cargo(['run', '--locked', '--bin', 'clash-club-native'])
+      break
+    case 'test':
+      cargo(['test', '--locked', '--all-targets'])
+      break
+    case 'check':
+      cargo(['fmt', '--all', '--', '--check'])
+      cargo(['clippy', '--locked', '--all-targets', '--', '-D', 'warnings'])
+      break
+    case 'package':
+      await pack()
+      break
+    default:
+      throw new Error('Usage: node scripts/native.mjs dev|check|test|package')
+  }
 }

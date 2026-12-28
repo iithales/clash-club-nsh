@@ -1,0 +1,39 @@
+pkgname=clash-club
+pkgver=${CLASH_CLUB_VERSION:?Run nub run build:arch to supply the native version}
+pkgrel=1
+pkgdesc='Native Clash Club desktop proxy client'
+arch=('x86_64')
+# Cargo already strips the app. Preserve the verified Concord binaries.
+options=('!strip')
+url='https://github.com/kalicyh/clash-club-nsh'
+license=('GPL3')
+depends=('gtk4' 'glib2' 'libcap')
+install=clash-club.install
+source=(
+    "clash-club-${pkgver}-linux-x86_64.tar.gz"
+)
+sha256sums=('SKIP')
+
+package() {
+    install -dm755 "$pkgdir/usr/lib/clash-club"
+    install -dm755 "$pkgdir/usr/bin"
+    install -dm755 "$pkgdir/usr/share/applications"
+    install -dm755 "$pkgdir/usr/share/icons/hicolor/512x512/apps"
+
+    cp -a "$srcdir/Clash Club/." "$pkgdir/usr/lib/clash-club/"
+    ln -s /usr/lib/clash-club/clash-club "$pkgdir/usr/bin/clash-club"
+    install -Dm644 "$pkgdir/usr/lib/clash-club/icon-linux.png" \
+        "$pkgdir/usr/share/icons/hicolor/512x512/apps/org.clash.club.png"
+    install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/org.clash.club.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Clash Club
+Comment=Clash Club native proxy client
+Exec=/usr/bin/clash-club
+Icon=org.clash.club
+Terminal=false
+Categories=Network;
+StartupNotify=true
+StartupWMClass=org.clash.club
+DESKTOP
+}

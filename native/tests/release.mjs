@@ -384,3 +384,34 @@ test('release manifest signer signs and verifies Ed25519 manifests and rejects t
   assert.notEqual(tampered.status, 0)
   assert.match(tampered.stderr, /signature verification failed/i)
 })
+
+test(
+  'Arch package metadata tracks native version, unified app id and required TUN capabilities',
+  { skip: process.platform === 'win32' },
+  () => {
+    const recipe = fileURLToPath(new URL('../linux/PKGBUILD', import.meta.url))
+    const install = fileURLToPath(new URL('../linux/clash-club.install', import.meta.url))
+    const privilege = fileURLToPath(new URL('../src/engine/privilege.rs', import.meta.url))
+    for (const version of ['3.9.2', '10.12.34']) {
+      const output = execFileSync(
+        'bash',
+        ['-ec', 'source "$1"; printf "%s\\n" "$pkgver" "${source[0]}"', 'bash', recipe],
+        { encoding: 'utf8', env: { ...process.env, CLASH_CLUB_VERSION: version } }
+      )
+      assert.equal(output, `${version}\nclash-club-${version}-linux-x86_64.tar.gz\n`)
+    }
+    const pkgbuild = readFileSync(recipe, 'utf8')
+    assert.match(pkgbuild, /org\.clash\.club\.desktop/)
+    assert.match(pkgbuild, /StartupWMClass=org\.clash\.club/)
+    assert.doesNotMatch(pkgbuild, /FlClash|clash-helper/i)
+
+    const capSpec = readFileSync(privilege, 'utf8').match(/CAP_SPEC:\s*&str\s*=\s*"([^"]+)"/)?.[1]
+    assert.ok(capSpec, 'CAP_SPEC must be declared in privilege.rs')
+    const installScript = readFileSync(install, 'utf8')
+    assert.ok(
+      installScript.includes(capSpec),
+      `clash-club.install must apply ${capSpec} matching privilege.rs`
+    )
+    assert.doesNotMatch(installScript, /FlClash|systemctl/i)
+  }
+)
