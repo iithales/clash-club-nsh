@@ -236,13 +236,185 @@ fn parse_loopback_pac_addr(url: &str) -> Option<std::net::SocketAddr> {
     Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
 }
 
+#[cfg(target_os = "windows")]
+fn windows_has_ipv4_loopback_listener(port: u16) -> std::result::Result<bool, u32> {
+    use std::net::Ipv4Addr;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, NO_ERROR},
+        NetworkManagement::IpHelper::{
+            GetTcpTable, MIB_TCP_STATE_LISTEN, MIB_TCPROW_LH, MIB_TCPTABLE,
+        },
+    };
+
+    let mut size = 0u32;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        let ptr = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast::<MIB_TCPTABLE>()
+        };
+        // SAFETY: `ptr` is either null (for size query) or points to an 8-byte-aligned
+        // buffer of at least `size` bytes.
+        match unsafe { GetTcpTable(ptr, &mut size, 0) } {
+            NO_ERROR => {
+                if buf.is_empty() || (size as usize) < std::mem::size_of::<u32>() {
+                    return Ok(false);
+                }
+                let table = buf.as_ptr().cast::<MIB_TCPTABLE>();
+                // SAFETY: `GetTcpTable` succeeded and initialized `dwNumEntries` and
+                // the following `MIB_TCPROW_LH` entries within `buf`.
+                let count = unsafe { (*table).dwNumEntries } as usize;
+                let header = std::mem::offset_of!(MIB_TCPTABLE, table);
+                let cap_bytes = buf.len() * std::mem::size_of::<u64>();
+                let max_rows =
+                    cap_bytes.saturating_sub(header) / std::mem::size_of::<MIB_TCPROW_LH>();
+                let len = count.min(max_rows);
+                if len == 0 {
+                    return Ok(false);
+                }
+                let rows = unsafe {
+                    std::slice::from_raw_parts(
+                        (&raw const (*table).table).cast::<MIB_TCPROW_LH>(),
+                        len,
+                    )
+                };
+                return Ok(rows.iter().any(|row| {
+                    // SAFETY: `State` and `dwState` occupy the same 32-bit union slot.
+                    let state = unsafe { row.Anonymous.State };
+                    if state != MIB_TCP_STATE_LISTEN {
+                        return false;
+                    }
+                    if u16::from_be(row.dwLocalPort as u16) != port {
+                        return false;
+                    }
+                    let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                    ip.is_loopback() || ip.is_unspecified()
+                }));
+            }
+            ERROR_NO_DATA => return Ok(false),
+            ERROR_INSUFFICIENT_BUFFER => {
+                let bytes = (size as usize).saturating_add(256);
+                let words = bytes.div_ceil(std::mem::size_of::<u64>()).max(1);
+                buf.resize(words, 0);
+                let Ok(new_size) = u32::try_from(buf.len() * std::mem::size_of::<u64>()) else {
+                    return Err(ERROR_INSUFFICIENT_BUFFER);
+                };
+                size = new_size;
+            }
+            other => return Err(other),
+        }
+    }
+    Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_has_ipv6_loopback_listener(port: u16) -> std::result::Result<bool, u32> {
+    use std::net::Ipv6Addr;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_NOT_SUPPORTED, NO_ERROR},
+        NetworkManagement::IpHelper::{
+            GetTcp6Table, MIB_TCP_STATE_LISTEN, MIB_TCP6ROW, MIB_TCP6TABLE,
+        },
+    };
+
+    let mut size = 0u32;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..4 {
+        let ptr = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast::<MIB_TCP6TABLE>()
+        };
+        // SAFETY: `ptr` is either null (for size query) or points to an 8-byte-aligned
+        // buffer of at least `size` bytes.
+        match unsafe { GetTcp6Table(ptr, &mut size, 0) } {
+            NO_ERROR => {
+                if buf.is_empty() || (size as usize) < std::mem::size_of::<u32>() {
+                    return Ok(false);
+                }
+                let table = buf.as_ptr().cast::<MIB_TCP6TABLE>();
+                // SAFETY: `GetTcp6Table` succeeded and initialized `dwNumEntries` and
+                // the following `MIB_TCP6ROW` entries within `buf`.
+                let count = unsafe { (*table).dwNumEntries } as usize;
+                let header = std::mem::offset_of!(MIB_TCP6TABLE, table);
+                let cap_bytes = buf.len() * std::mem::size_of::<u64>();
+                let max_rows =
+                    cap_bytes.saturating_sub(header) / std::mem::size_of::<MIB_TCP6ROW>();
+                let len = count.min(max_rows);
+                if len == 0 {
+                    return Ok(false);
+                }
+                let rows = unsafe {
+                    std::slice::from_raw_parts(
+                        (&raw const (*table).table).cast::<MIB_TCP6ROW>(),
+                        len,
+                    )
+                };
+                return Ok(rows.iter().any(|row| {
+                    if row.State != MIB_TCP_STATE_LISTEN {
+                        return false;
+                    }
+                    if u16::from_be(row.dwLocalPort as u16) != port {
+                        return false;
+                    }
+                    // SAFETY: `IN6_ADDR_0::Byte` is always valid to read as `[u8; 16]`.
+                    let ip = Ipv6Addr::from(unsafe { row.LocalAddr.u.Byte });
+                    ip.is_unspecified()
+                        || ip
+                            .to_ipv4_mapped()
+                            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+                }));
+            }
+            ERROR_NO_DATA | ERROR_NOT_SUPPORTED => return Ok(false),
+            ERROR_INSUFFICIENT_BUFFER => {
+                let bytes = (size as usize).saturating_add(256);
+                let words = bytes.div_ceil(std::mem::size_of::<u64>()).max(1);
+                buf.resize(words, 0);
+                let Ok(new_size) = u32::try_from(buf.len() * std::mem::size_of::<u64>()) else {
+                    return Err(ERROR_INSUFFICIENT_BUFFER);
+                };
+                size = new_size;
+            }
+            other => return Err(other),
+        }
+    }
+    Err(ERROR_INSUFFICIENT_BUFFER)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_has_loopback_tcp_listener(port: u16) -> std::result::Result<bool, u32> {
+    if windows_has_ipv4_loopback_listener(port)? {
+        return Ok(true);
+    }
+    windows_has_ipv6_loopback_listener(port)
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
 async fn is_dead_loopback_pac(url: &str) -> bool {
     let Some(addr) = parse_loopback_pac_addr(url) else {
         return false;
     };
+    #[cfg(target_os = "windows")]
+    {
+        // Windows TCP loopback `connect()` retries SYN packets for ~2s before
+        // returning `WSAECONNREFUSED`, so query the local TCP listen tables
+        // directly for instant detection and only fall back to a generous
+        // connect timeout if the IP Helper call fails.
+        let port = addr.port();
+        if let Ok(Ok(listening)) =
+            tokio::task::spawn_blocking(move || windows_has_loopback_tcp_listener(port)).await
+        {
+            return !listening;
+        }
+        matches!(
+            timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr)).await,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
     matches!(
-        timeout(Duration::from_millis(150), tokio::net::TcpStream::connect(addr)).await,
+        timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr)).await,
         Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused
     )
 }
