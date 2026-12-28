@@ -5,6 +5,7 @@ on:
     paths: &native_paths
       - native/**
       - scripts/native.mjs
+      - scripts/package-arch.mjs
       - scripts/prepare.mjs
       - scripts/native-concord.json
       - scripts/build-concord-worker.mjs
@@ -15,6 +16,7 @@ on:
       - nub.lock
       - resources/icon.png
       - resources/icon.ico
+      - resources/icon-linux.png
       - LICENSE
       - .github/workflows/native.yml
   push:
@@ -72,6 +74,41 @@ jobs:
         if: *build_native
         run: cargo +stable test --locked --manifest-path native/Cargo.toml --test aggregate -- --ignored --exact packaged_concord_accepts_generated_providers
 
+  check-linux:
+    name: Linux x64 checks
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - *checkout
+      - &linux_deps
+        name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libglib2.0-dev \
+            libglib2.0-bin \
+            gsettings-desktop-schemas \
+            libpango1.0-dev \
+            libcairo2-dev \
+            libcap2-bin
+      - *nub
+      - *rust
+      - *rust_cache
+      - name: Format and lint
+        run: nub run check:native
+      - name: Offline tests
+        run: nub run test:native
+      - *prepare
+      - name: Check generated providers with Concord
+        if: *build_native
+        run: cargo +stable test --locked --manifest-path native/Cargo.toml --test aggregate -- --ignored --exact packaged_concord_accepts_generated_providers
+      - name: Check Linux login system proxy resume with Concord
+        if: *build_native
+        run: cargo +stable test --locked --manifest-path native/Cargo.toml --lib loopback_login_resumes_matching_system_proxy -- --ignored --exact
+
   package:
     name: Windows x64 installer
     if: *build_native
@@ -108,8 +145,61 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  package-linux:
+    name: Linux x64 archive
+    if: *build_native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - *checkout
+      - *linux_deps
+      - *nub
+      - *rust
+      - *rust_cache
+      - *prepare
+      - name: Build Linux archive
+        run: nub run build:native
+      - name: Verify Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/native
+          archives=(clash-club-*-linux-x86_64.tar.gz)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "Expected exactly one Linux archive, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          archive="${archives[0]}"
+          sha256sum -c "${archive}.sha256"
+          entries=$(tar -tzf "${archive}")
+          for required in \
+            'Clash Club/clash-club' \
+            'Clash Club/icon-linux.png' \
+            'Clash Club/resources/sidecar/concord' \
+            'Clash Club/resources/sidecar/libconcord_tsnet.so'
+          do
+            printf '%s\n' "${entries}" | grep -Fxq "${required}"
+          done
+      - name: Upload standalone archive
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/native/*-linux-x86_64.tar.gz
+          archive: false
+          if-no-files-found: error
+      - name: Upload release files
+        if: *release_tag
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clash-club-linux-x64
+          path: |
+            dist/native/*-linux-x86_64.tar.gz
+            dist/native/*-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
   publish:
-    needs: [check, package]
+    needs: [check, check-linux, package, package-linux]
     if: *release_tag
     runs-on: windows-latest
     timeout-minutes: 10
@@ -122,6 +212,10 @@ jobs:
         with:
           name: clash-club-windows-x64
           path: dist/native
+      - uses: actions/download-artifact@v8
+        with:
+          name: clash-club-linux-x64
+          path: dist/native
       - name: Verify packages, sign manifest, and publish NSH release
         shell: pwsh
         working-directory: dist/native
@@ -130,15 +224,23 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $base = "clash-club-$($tag.Substring(1))-windows-x86_64"
-          $installer = "$base-setup.exe"
+          $ver = $tag.Substring(1)
+          $winBase = "clash-club-$ver-windows-x86_64"
+          $installer = "$winBase-setup.exe"
+          $winZip = "$winBase.zip"
+          $linuxArchive = "clash-club-$ver-linux-x86_64.tar.gz"
+          $releaseFiles = @($installer, $winZip, $linuxArchive)
           $assets = @()
-          foreach ($file in $installer, "$base.zip") {
+          foreach ($file in $releaseFiles) {
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
             if ((Get-Content -LiteralPath "$file.sha256" -Raw).TrimEnd() -cne "$hash  $file") {
               throw "Invalid SHA-256 for $file"
             }
-            7z t "$file"
+            if ($file.EndsWith('.tar.gz')) {
+              tar -tzf "$file" | Out-Null
+            } else {
+              7z t "$file"
+            }
             if ($LASTEXITCODE -ne 0) { throw "Invalid package: $file" }
             $assets += $file, "$file.sha256"
           }
@@ -146,7 +248,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $commit -cne $env:GITHUB_SHA) {
             throw 'The tag no longer points to the build commit'
           }
-          node ../../scripts/sign-release.mjs --sign --tag $tag --commit $env:GITHUB_SHA --pubkey ../../native/release-signing.pub --dir . $installer "$base.zip"
+          node ../../scripts/sign-release.mjs --sign --tag $tag --commit $env:GITHUB_SHA --pubkey ../../native/release-signing.pub --dir . @releaseFiles
           if ($LASTEXITCODE -ne 0) { throw 'Failed to sign release manifest' }
           node ../../scripts/sign-release.mjs --verify --pubkey ../../native/release-signing.pub --tag $tag --commit $env:GITHUB_SHA --dir .
           if ($LASTEXITCODE -ne 0) { throw 'Failed to verify signed release manifest' }
@@ -186,11 +288,12 @@ jobs:
           $rangeTitle = if ($hasPrev) { "更新内容（自 $prevTag 以来）" } else { '更新内容' }
 
           $notes = @"
-          [下载 Windows x64 安装程序]($repo/releases/download/$tag/$installer)
+          - [下载 Windows x64 安装程序]($repo/releases/download/$tag/$installer)（[免安装 / 应用内更新 ZIP]($repo/releases/download/$tag/$winZip)）
+          - [下载 Linux x64 压缩包]($repo/releases/download/$tag/$linuxArchive)（解压运行或用于应用内更新；Arch Linux 可配合 ``nub run build:arch`` 构建 ``.pkg.tar.zst``）
 
-          双击安装程序即可安装 Clash Club，内置 Concord。升级前请从托盘退出旧版。
-          ZIP 供应用内更新和免安装使用，两个文件均附同名 SHA-256 校验文件及 Ed25519 签名清单（`release-manifest.json` / `.sig`）。
-          macOS / Linux 等暂无预编译包的平台可拉取标签 ``$tag`` 自行编译：[安装与编译指南]($repo/blob/$env:GITHUB_SHA/native/README.md)
+          双击安装程序或解压即可运行 Clash Club，内置 Concord。升级前请从托盘退出旧版。
+          所有发布包均附同名 SHA-256 校验文件及统一的 Ed25519 签名清单（``release-manifest.json`` / ``.sig``）。
+          macOS 等暂无 CI 预编译包的平台可拉取标签 ``$tag`` 自行编译：[安装与编译指南]($repo/blob/$env:GITHUB_SHA/native/README.md)
 
           ### $rangeTitle
           $skippedNote
@@ -199,4 +302,13 @@ jobs:
 
           **构建提交**：[``$shortSha``]($repo/commit/$env:GITHUB_SHA)
           "@
-          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "Clash Club $tag" --notes $notes
+          $existingId = (gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=50" --jq "[.[] | select(.tag_name == `"$tag`")][0].id // empty" | Out-String).Trim()
+          if ($existingId) {
+            gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets for $tag" }
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest --title "Clash Club $tag" --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw "Failed to publish existing release $tag" }
+          } else {
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --latest --title "Clash Club $tag" --notes $notes
+            if ($LASTEXITCODE -ne 0) { throw "Failed to publish release $tag" }
+          }
