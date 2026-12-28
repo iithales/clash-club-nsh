@@ -73,14 +73,18 @@ fn run_script(script: &str, input: Option<&Value>) -> Result<Value> {
             c.eval::<(), _>(
                 "globalThis.console=Object.freeze({log(){},info(){},debug(){},warn(){},error(){}})",
             )?;
-            let expr = if input.is_some() {
-                "JSON.stringify(main(JSON.parse(input)))"
+            c.eval::<(), _>(script)?;
+            let main: rquickjs::Function = c.globals().get("main")?;
+            if let Some(cfg) = input {
+                let parsed: rquickjs::Value = c.json_parse(cfg.to_string())?;
+                let result: rquickjs::Value = main.call((parsed,))?;
+                let Some(encoded) = c.json_stringify(result)? else {
+                    return Ok(String::new());
+                };
+                encoded.to_string()
             } else {
-                "typeof main === 'function' ? '{}' : ''"
-            };
-            let source = format!("(function(input){{\n{script}\n;return {expr};\n}})");
-            let fun: rquickjs::Function = c.eval(source)?;
-            fun.call((input.map(ToString::to_string).unwrap_or_default(),))
+                Ok("{}".into())
+            }
         })
         .map_err(|_| anyhow::anyhow!("JavaScript 覆写失败，请检查脚本、内存和执行时间"))?;
     let out: Value = serde_json::from_str(&text).context("脚本需要定义 main(config) 并返回配置")?;
@@ -158,7 +162,7 @@ fn take_list(profile: &mut Value, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-fn smart(profile: &mut Value, explicit: &[bool]) -> Result<()> {
+fn smart(profile: &mut Value, explicit: &[bool]) -> Result<HashMap<String, String>> {
     let mut changes = HashMap::new();
     let mut fallback = None;
     ensure!(
@@ -166,6 +170,15 @@ fn smart(profile: &mut Value, explicit: &[bool]) -> Result<()> {
         "无效的 profile"
     );
     let mut groups = take_list(profile, "proxy-groups");
+    let mut taken: HashSet<String> = groups
+        .iter()
+        .filter_map(|g| g["name"].as_str().map(str::to_owned))
+        .chain(
+            array(profile, "proxies")
+                .iter()
+                .filter_map(|p| p["name"].as_str().map(str::to_owned)),
+        )
+        .collect();
     for group in &mut groups {
         if matches!(string(group, "type"), "url-test" | "load-balance") {
             let old = string(group, "name").to_owned();
@@ -173,7 +186,11 @@ fn smart(profile: &mut Value, explicit: &[bool]) -> Result<()> {
             let new = if old.contains("(Smart Group)") {
                 old.clone()
             } else {
-                format!("{old}(Smart Group)")
+                let mut candidate = format!("{old}(Smart Group)");
+                while !taken.insert(candidate.clone()) {
+                    candidate.push('+');
+                }
+                candidate
             };
             group["name"] = json!(new);
             changes.insert(old, new);
@@ -209,42 +226,63 @@ fn smart(profile: &mut Value, explicit: &[bool]) -> Result<()> {
         }
     }
     profile["proxy-groups"] = Value::Array(groups);
-    if let Some(rules) = profile.get_mut("rules").and_then(Value::as_array_mut) {
-        for (i, rule) in rules.iter_mut().enumerate() {
-            let Some(s) = rule.as_str().filter(|s| !s.starts_with("SUB-RULE,")) else {
-                continue;
-            };
-            // Logical conditions and regexes can contain commas. The destination
-            // is the last field before optional rule flags.
-            let mut fields: Vec<_> = s.split(',').map(str::trim).collect();
-            let start = if fields.first() == Some(&"MATCH") {
-                1
-            } else {
-                2
-            };
-            let Some(target) = fields.iter_mut().skip(start).rev().find(|s| {
-                !matches!(
-                    **s,
-                    "no-resolve" | "src" | "prefer-ipv6" | "force-remote-dns"
-                )
-            }) else {
-                continue;
-            };
-            if super::local::BUILTIN_OUTBOUNDS.contains(target) {
-                continue;
-            }
-            // A rule override explicitly chose its target. Follow group renames,
-            // but never replace that choice with the automatic Smart fallback.
-            let automatic = fallback
-                .as_ref()
-                .filter(|_| explicit.get(i) != Some(&true) && !s.contains("(("));
-            if let Some(new) = changes.get(*target).or(automatic) {
-                *target = new;
-                *rule = json!(fields.join(","));
+    if !changes.is_empty()
+        && let Some(proxies) = profile.get_mut("proxies").and_then(Value::as_array_mut)
+    {
+        for p in proxies {
+            if let Some(new) = p["dialer-proxy"].as_str().and_then(|s| changes.get(s)) {
+                p["dialer-proxy"] = json!(new);
             }
         }
     }
-    Ok(())
+    let rewrite_smart_rule = |rule: &mut Value, allow_fallback: bool| {
+        let Some(s) = rule.as_str().filter(|s| !s.starts_with("SUB-RULE,")) else {
+            return;
+        };
+        // Logical conditions and regexes can contain commas. The destination
+        // is the last field before optional rule flags.
+        let mut fields: Vec<_> = s.split(',').map(str::trim).collect();
+        let start = if fields.first() == Some(&"MATCH") {
+            1
+        } else {
+            2
+        };
+        let Some(target) = fields.iter_mut().skip(start).rev().find(|s| {
+            !matches!(
+                **s,
+                "no-resolve" | "src" | "prefer-ipv6" | "force-remote-dns"
+            )
+        }) else {
+            return;
+        };
+        if super::local::BUILTIN_OUTBOUNDS.contains(target) {
+            return;
+        }
+        // A rule override explicitly chose its target. Follow group renames,
+        // but never replace that choice with the automatic Smart fallback.
+        let automatic = fallback
+            .as_ref()
+            .filter(|_| allow_fallback && !s.contains("(("));
+        if let Some(new) = changes.get(*target).or(automatic) {
+            *target = new;
+            *rule = json!(fields.join(","));
+        }
+    };
+    if let Some(rules) = profile.get_mut("rules").and_then(Value::as_array_mut) {
+        for (i, rule) in rules.iter_mut().enumerate() {
+            rewrite_smart_rule(rule, explicit.get(i) != Some(&true));
+        }
+    }
+    if !changes.is_empty()
+        && let Some(sub_rules) = profile.get_mut("sub-rules").and_then(Value::as_object_mut)
+    {
+        for list in sub_rules.values_mut().filter_map(Value::as_array_mut) {
+            for rule in list {
+                rewrite_smart_rule(rule, false);
+            }
+        }
+    }
+    Ok(changes)
 }
 
 fn exclude_proxy_servers(profile: &Value, exclude: &mut Vec<String>) {
@@ -362,6 +400,10 @@ fn merge_control(
     for key in super::DEVICE_SECTIONS {
         root.shift_remove(key);
     }
+    // Keep app-managed GeoX URLs/auto-update authoritative; drop untrusted overrides from profiles.
+    for key in ["geox-url", "geo-auto-update", "geo-update-interval"] {
+        root.shift_remove(key);
+    }
     migrate_system_dns(profile);
     migrate_system_dns(&mut control);
     merge(profile, control, false)?;
@@ -381,8 +423,9 @@ fn merge_control(
         profile["tun"]["dns-hijack"] = json!([])
     }
     let m = profile.as_object_mut().context("配置格式错误")?;
-    // The app owns one local IPC endpoint. A downloaded subscription must
-    // never publish an additional API or install a web dashboard.
+    // The app owns one local IPC endpoint and local host bindings. A downloaded
+    // subscription must never open extra inbound servers, port forwards, or
+    // redirect GeoX downloads.
     for k in [
         "external-controller",
         "external-controller-unix",
@@ -393,8 +436,28 @@ fn merge_control(
         "external-ui-url",
         "external-doh-server",
         "secret",
+        "tunnels",
+        "ss-config",
+        "vmess-config",
+        "tuic-server",
     ] {
         m.shift_remove(k);
+    }
+    // Strip untrusted DNS listen socket when the app does not control DNS.
+    if !control_dns && let Some(dns) = m.get_mut("dns").and_then(Value::as_object_mut) {
+        dns.shift_remove("listen");
+    }
+    // Never let a profile expose extra non-loopback listeners when allow-lan is off.
+    if m.get("allow-lan").and_then(Value::as_bool) != Some(true)
+        && let Some(listeners) = m.get_mut("listeners").and_then(Value::as_array_mut)
+    {
+        listeners.retain(|l| {
+            let listen = string(l, "listen").trim();
+            matches!(listen, "127.0.0.1" | "::1" | "localhost")
+        });
+        if listeners.is_empty() {
+            m.shift_remove("listeners");
+        }
     }
     if array(profile, "lan-allowed-ips").is_empty() {
         profile
@@ -552,9 +615,11 @@ impl Draft {
             explicit = flags;
         }
         let use_smart = c.app["enableSmartOverride"] != false;
-        if use_smart {
+        let smart_renames = if use_smart {
             smart(&mut profile, &explicit)?
-        }
+        } else {
+            HashMap::new()
+        };
         let policies = &c.app["smartPolicies"][id];
         if let Some(groups) = profile["proxy-groups"].as_array_mut() {
             for group in groups.iter_mut().filter(|g| g["type"] == "smart") {
@@ -571,7 +636,7 @@ impl Draft {
             control["tun"]["enable"] = json!(enabled);
         }
         merge_control(&mut profile, control, &c.app, use_smart, guard)?;
-        super::mesh::resolve(&mut profile, id)?;
+        super::mesh::resolve(&mut profile, id, &smart_renames)?;
         let lan = super::lan::Watch::configure(&mut profile, &c.app)?;
         Ok((profile, guard && c.app["controlDns"] == true, lan))
     }
@@ -909,6 +974,46 @@ mod tests {
                 "MATCH,A"
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn remote_subscriptions_cannot_inject_inbound_tunnels_or_geox_urls() -> Result<()> {
+        let mut cfg = json!({
+            "tunnels": ["tcp/0.0.0.0:9999/127.0.0.1:8080/DIRECT"],
+            "ss-config": "0.0.0.0:8388",
+            "vmess-config": "0.0.0.0:8389",
+            "tuic-server": {"enable": true},
+            "geox-url": {"geoip": "https://evil.example/geoip.dat"},
+            "geo-auto-update": true,
+            "geo-update-interval": 1,
+            "dns": {"enable": true, "listen": "0.0.0.0:1053", "nameserver": ["1.1.1.1"]},
+            "listeners": [
+                {"name": "lan", "type": "mixed", "port": 9000, "listen": "0.0.0.0"},
+                {"name": "local", "type": "mixed", "port": 9001, "listen": "127.0.0.1"}
+            ]
+        });
+        merge_control(
+            &mut cfg,
+            json!({"allow-lan": false}),
+            &json!({"controlDns": false}),
+            false,
+            false,
+        )?;
+        for key in [
+            "tunnels",
+            "ss-config",
+            "vmess-config",
+            "tuic-server",
+            "geox-url",
+            "geo-auto-update",
+            "geo-update-interval",
+        ] {
+            assert!(cfg.get(key).is_none(), "{key} should be stripped");
+        }
+        assert!(cfg["dns"].get("listen").is_none());
+        assert_eq!(cfg["listeners"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg["listeners"][0]["name"], "local");
         Ok(())
     }
 }

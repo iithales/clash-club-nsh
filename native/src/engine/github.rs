@@ -1,15 +1,84 @@
 //! Read metadata from GitHub and stream the exact release asset into a private file.
 use crate::config::subscription::read_body;
 use anyhow::{Context, Result, ensure};
+use base64::Engine as _;
 use futures_util::StreamExt;
 use reqwest::Client;
-use ring::digest;
+use ring::{digest, signature};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     fs::File,
     io::{BufWriter, Seek, Write},
     time::Duration,
 };
+
+const RELEASE_SIGNING_PUBKEY: &str = include_str!("../../release-signing.pub");
+const MANIFEST_DOMAIN_PREFIX: &[u8] = b"CLASH-CLUB-RELEASE-V1\0";
+const MANIFEST_NAME: &str = "release-manifest.json";
+const MANIFEST_SIG_NAME: &str = "release-manifest.json.sig";
+
+#[derive(Deserialize)]
+struct ReleaseManifest {
+    version: u32,
+    tag: String,
+    commit: String,
+    assets: HashMap<String, ManifestAsset>,
+}
+
+#[derive(Deserialize)]
+struct ManifestAsset {
+    sha256: String,
+    size: u64,
+}
+
+fn verify_manifest(
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    pubkey_b64: &str,
+    expected_tag: &str,
+    expected_name: &str,
+) -> Result<ManifestAsset> {
+    let pubkey = base64::engine::general_purpose::STANDARD
+        .decode(pubkey_b64.trim())
+        .context("内置发布公钥无效")?;
+    ensure!(pubkey.len() == 32, "内置发布公钥长度无效");
+    let sig_text = std::str::from_utf8(sig_bytes)
+        .context("发布签名编码无效")?
+        .trim();
+    let sig = base64::engine::general_purpose::STANDARD
+        .decode(sig_text)
+        .context("发布签名解码失败")?;
+    ensure!(sig.len() == 64, "发布签名长度无效");
+    let mut message = Vec::with_capacity(MANIFEST_DOMAIN_PREFIX.len() + manifest_bytes.len());
+    message.extend_from_slice(MANIFEST_DOMAIN_PREFIX);
+    message.extend_from_slice(manifest_bytes);
+    signature::UnparsedPublicKey::new(&signature::ED25519, &pubkey)
+        .verify(&message, &sig)
+        .map_err(|_| anyhow::anyhow!("发布清单 Ed25519 签名验证失败"))?;
+    let manifest: ReleaseManifest =
+        serde_json::from_slice(manifest_bytes).context("发布清单格式无效")?;
+    ensure!(manifest.version == 1, "不支持的发布清单版本");
+    ensure!(manifest.tag == expected_tag, "发布清单版本标签不匹配");
+    ensure!(
+        manifest.commit.len() == 40 && manifest.commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "发布清单提交哈希无效"
+    );
+    let asset = manifest
+        .assets
+        .into_iter()
+        .find_map(|(name, asset)| (name == expected_name).then_some(asset))
+        .context("发布清单未包含当前系统安装包")?;
+    ensure!(
+        (1..=128 * 1024 * 1024).contains(&asset.size),
+        "发布清单记录的安装包大小异常"
+    );
+    ensure!(
+        asset.sha256.len() == 64 && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        "发布清单记录的 SHA-256 无效"
+    );
+    Ok(asset)
+}
 
 #[derive(Deserialize)]
 pub(super) struct Asset {
@@ -60,8 +129,8 @@ fn asset_url(repo: &str, tag: &str, name: &str) -> String {
     format!("https://github.com/{repo}/releases/download/{tag}/{name}")
 }
 
-/// The NSH release job publishes the exact output of sha256sum beside
-/// each package. These public links don't need an API token or API quota.
+/// The NSH release job publishes the exact output of sha256sum beside each
+/// package along with an Ed25519-signed `release-manifest.json`.
 pub(super) async fn published_asset(
     client: &Client,
     repo: &'static str,
@@ -69,10 +138,14 @@ pub(super) async fn published_asset(
     name: String,
 ) -> Result<Asset> {
     let url = asset_url(repo, tag, &name);
+    let manifest_url = asset_url(repo, tag, MANIFEST_NAME);
+    let sig_url = asset_url(repo, tag, MANIFEST_SIG_NAME);
     let timeout = Duration::from_secs(30);
-    let (head, checksum) = tokio::try_join!(
+    let (head, checksum, manifest_resp, sig_resp) = tokio::try_join!(
         client.head(&url).timeout(timeout).send(),
-        client.get(format!("{url}.sha256")).timeout(timeout).send()
+        client.get(format!("{url}.sha256")).timeout(timeout).send(),
+        client.get(&manifest_url).timeout(timeout).send(),
+        client.get(&sig_url).timeout(timeout).send()
     )
     .map_err(|e| e.without_url())
     .context("无法读取发布文件，请检查网络")?;
@@ -89,7 +162,25 @@ pub(super) async fn published_asset(
     let data = read_body(checksum, 1024)
         .await
         .context("无法获取 SHA-256 校验文件")?;
-    Asset::from_checksum(name, size, &data)
+    let manifest_bytes = read_body(manifest_resp, 64 * 1024)
+        .await
+        .context("无法获取发布签名清单")?;
+    let sig_bytes = read_body(sig_resp, 512)
+        .await
+        .context("无法获取发布清单签名")?;
+    let signed = verify_manifest(
+        &manifest_bytes,
+        &sig_bytes,
+        RELEASE_SIGNING_PUBKEY,
+        tag,
+        &name,
+    )?;
+    let asset = Asset::from_checksum(name, size, &data)?;
+    ensure!(
+        signed.size == asset.size && signed.sha256.eq_ignore_ascii_case(asset.checksum()?),
+        "安装包元信息与签名清单不一致"
+    );
+    Ok(asset)
 }
 
 // Callers match the exact release tag and filename. Never follow a download
@@ -209,6 +300,86 @@ mod tests {
             receive(request("abc"), &archive, tempfile::tempfile()?, |_| {})
                 .await
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_manifest_requires_valid_ed25519_signature_and_matching_tag() -> Result<()> {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let embedded =
+            base64::engine::general_purpose::STANDARD.decode(RELEASE_SIGNING_PUBKEY.trim())?;
+        assert_eq!(embedded.len(), 32);
+
+        let seed = [7u8; 32];
+        let pair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref());
+        let sha = "a".repeat(64);
+        let commit = "b".repeat(40);
+        let manifest = serde_json::json!({
+            "version": 1,
+            "tag": "v4.1.0",
+            "commit": commit,
+            "assets": {
+                "clash-club-4.1.0-windows-x86_64.zip": { "sha256": sha, "size": 4096 }
+            }
+        })
+        .to_string();
+        let mut msg = Vec::from(MANIFEST_DOMAIN_PREFIX);
+        msg.extend_from_slice(manifest.as_bytes());
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(pair.sign(&msg).as_ref());
+
+        let asset = verify_manifest(
+            manifest.as_bytes(),
+            sig_b64.as_bytes(),
+            &pub_b64,
+            "v4.1.0",
+            "clash-club-4.1.0-windows-x86_64.zip",
+        )?;
+        assert_eq!(asset.size, 4096);
+        assert_eq!(asset.sha256, sha);
+
+        // Reject wrong tag (downgrade/replay), tampered manifest, wrong asset, and wrong key.
+        assert!(
+            verify_manifest(
+                manifest.as_bytes(),
+                sig_b64.as_bytes(),
+                &pub_b64,
+                "v4.2.0",
+                "clash-club-4.1.0-windows-x86_64.zip",
+            )
+            .is_err()
+        );
+        let tampered = manifest.replace("4096", "4097");
+        assert!(
+            verify_manifest(
+                tampered.as_bytes(),
+                sig_b64.as_bytes(),
+                &pub_b64,
+                "v4.1.0",
+                "clash-club-4.1.0-windows-x86_64.zip",
+            )
+            .is_err()
+        );
+        assert!(
+            verify_manifest(
+                manifest.as_bytes(),
+                sig_b64.as_bytes(),
+                &pub_b64,
+                "v4.1.0",
+                "other.zip",
+            )
+            .is_err()
+        );
+        assert!(
+            verify_manifest(
+                manifest.as_bytes(),
+                sig_b64.as_bytes(),
+                RELEASE_SIGNING_PUBKEY,
+                "v4.1.0",
+                "clash-club-4.1.0-windows-x86_64.zip",
+            )
+            .is_err()
         );
         Ok(())
     }

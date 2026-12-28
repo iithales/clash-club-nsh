@@ -3,7 +3,11 @@ use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 use std::{
     ffi::{CStr, c_char, c_int},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 unsafe extern "C" {
@@ -67,9 +71,24 @@ pub(super) fn set_background_active(active: bool) {
     let _ = active;
 }
 
+static AUTH_CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+
 pub(super) fn authorized() -> bool {
+    if !cfg!(test)
+        && let Ok(guard) = AUTH_CACHE.lock()
+        && let Some((value, at)) = *guard
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return value;
+    }
     // SAFETY: status-only calls never register a daemon or open a panel.
-    unsafe { ClubNetworkStatus(false, false) == 0 }
+    let value = unsafe { ClubNetworkStatus(false, false) == 0 };
+    if !cfg!(test)
+        && let Ok(mut guard) = AUTH_CACHE.lock()
+    {
+        *guard = Some((value, Instant::now()));
+    }
+    value
 }
 
 pub(super) async fn ensure_service(interactive: bool) -> Result<()> {
@@ -78,6 +97,11 @@ pub(super) async fn ensure_service(interactive: bool) -> Result<()> {
         unsafe { ClubNetworkStatus(!cfg!(test), interactive && !cfg!(test)) }
     })
     .await?;
+    if !cfg!(test)
+        && let Ok(mut guard) = AUTH_CACHE.lock()
+    {
+        *guard = Some((status == 0, Instant::now()));
+    }
     match status {
         0 => Ok(()),
         1 => bail!("请在系统设置 → 通用 → 登录项与扩展中允许 Clash Club 在后台运行，再重试"),

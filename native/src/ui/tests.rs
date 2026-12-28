@@ -39,8 +39,7 @@ fn running_state() -> State {
         system_proxy: false,
         standby: false,
         mixed_ready: true,
-        #[cfg(target_os = "macos")]
-        core_authorized: false,
+        core_authorized: !cfg!(target_os = "macos"),
         dns_guarded: false,
         root: ws.root.clone(),
         revision: 1,
@@ -286,7 +285,7 @@ fn app_updates_are_available_in_settings() -> Result<(), String> {
     app.wait_for("停止内核")?;
     app.press("label:应用设置")?;
     app.wait_for("软件更新")?;
-    app.wait_for("启动时检查更新")?;
+    app.wait_for("检查更新")?;
     app.wait_for("GitHub 发布页")?;
     app.wait_for(&format!("当前版本 {}", crate::DISPLAY_VERSION))?;
     app.wait_for(&format!("Clash Club   {}", crate::DISPLAY_VERSION))?;
@@ -1118,6 +1117,7 @@ fn network_switches_share_pending_state_with_sidebar_and_clear_on_exit() -> Resu
     );
     app.press_key("f10")?;
     app.wait_for("无法打开工作目录")?;
+    app.wait_for("重试")?;
     Ok(())
 }
 
@@ -1303,7 +1303,7 @@ fn proxy_progress_keeps_routes_browsable_and_ignores_stale_tickets() -> Result<(
     app.wait_for("就绪")?;
     app.wait_for("Example A")?;
     assert!(app.screen().press_target("Example A")?.is_none());
-    assert!(app.screen().press_target("就绪")?.is_none());
+    assert!(app.screen().press_target("就绪")?.is_some());
     app.press(toggle)?;
     app.wait_for("启用端口")?;
     let route = "label:查看全部节点";
@@ -1389,6 +1389,7 @@ fn pkg_permission_is_read_only_and_separate_from_tun() -> Result<(), String> {
     app.wait_for("停止内核")?;
     app.press("label:内核设置 >> nth=0")?;
     app.wait_for("网络服务已授权")?;
+    assert!(app.shows("重启内核") && app.shows("停止 Concord"));
     assert!(!app.shows("授权 Smart") && !app.shows("撤销授权"));
     app.press("label:虚拟网卡开关")?;
     app.wait_for("模拟已开启")?;
@@ -1419,6 +1420,14 @@ fn UpdateFixture() -> impl IntoElement {
             s.receive(Event::AppUpdate(Update::Available {
                 tag: "v9.0.0".into(),
                 size: 512,
+                notes: "- fix: demo update note".into(),
+            }));
+        }))
+        .child(button("模拟无包平台更新", move || {
+            s.receive(Event::AppUpdate(Update::Manual {
+                tag: "v9.1.0".into(),
+                reason: "当前平台（macos/aarch64）暂无预编译安装包，可查看更新说明或前往 GitHub 拉取源码自行编译。".into(),
+                notes: "- feat: antigravity probe".into(),
             }));
         }))
         .child(button("模拟下载完成", move || {
@@ -1444,6 +1453,11 @@ fn update_status_shows_local_build_and_preserves_release_tag() -> Result<(), Str
     app.wait_for(&format!("当前版本 {}，暂无更新", crate::DISPLAY_VERSION))?;
     app.press("模拟发现更新")?;
     app.wait_for(&format!("{} → v9.0.0  ·  512 B", crate::DISPLAY_VERSION))?;
+    app.wait_for("- fix: demo update note")?;
+    app.press("稍后提醒")?;
+    app.press("模拟无包平台更新")?;
+    app.wait_for("前往 GitHub 发布页")?;
+    app.wait_for("- feat: antigravity probe")?;
     Ok(())
 }
 
@@ -2504,16 +2518,20 @@ fn sunset_preview_keeps_navigation_and_services_in_view() -> Result<(), String> 
         app.press("label:主题商店")?;
         app.press("label:预览主题 日落橘猫")?;
         app.wait_for("正在预览 · 日落橘猫")?;
-        app.wait_for("label:查看 Discord 服务状态")?;
+        app.wait_for("label:查看 Gemini 服务状态")?;
         assert!(app.shows("运行中") && app.shows("Example A"));
         assert!(app.screen().press_target("Example A")?.is_none());
-        assert!(app.screen().press_target("运行中")?.is_none());
+        assert!(app.screen().press_target("运行中")?.is_some());
+        app.press("运行中")?;
+        app.wait_for("将重新启动内核并中断当前连接，确定要重启吗？")?;
+        app.press("返回")?;
+        app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
         assert!(app.shows("服务状态") && !app.screen().enabled("label:重新检测服务")?);
         assert!(!app.shows("Offline") && !app.shows("本地配置"));
         assert!(!app.shows("label:选择 Test group · Example D"));
         for (w, h) in [(892., 600.), (1050., 600.), (1120., 740.), (1586., 992.)] {
             app.set_viewport(size(px(w), px(h)))?;
-            app.wait_for("label:查看 Discord 服务状态")?;
+            app.wait_for("label:查看 Gemini 服务状态")?;
             let visible = |query: &str| -> Result<_, String> {
                 let item = app
                     .screen()
@@ -2530,8 +2548,8 @@ fn sunset_preview_keeps_navigation_and_services_in_view() -> Result<(), String> 
             let toggle = visible("label:切换虚拟网卡")?;
             let active = visible("label:查看全部节点")?;
             let meter = visible("label:查看下载详情")?;
-            let node = visible("label:查看 Discord 服务状态")?;
-            let delay = visible("label:查看 Bilibili 服务状态")?;
+            let node = visible("label:查看 Gemini 服务状态")?;
+            let delay = visible("label:查看 Claude 服务状态")?;
             let apply = visible("使用主题")?;
             assert!(
                 nav.origin.y.0 < 58.
@@ -2586,9 +2604,9 @@ fn RouteFixture() -> impl IntoElement {
                         Ok(())
                     }
                 }
-                Action::Delay(names) if names == ["Example B"] => {
-                    s.receive(Event::Delay(names[0].clone(), 21));
-                    s.receive(Event::DelaysDone);
+                Action::Delay(serial, names) if names == ["Example B"] => {
+                    s.receive(Event::Delay(serial, names[0].clone(), 21));
+                    s.receive(Event::DelaysDone(serial));
                     Ok(())
                 }
                 _ => Err("意外的快捷操作".into()),
@@ -2830,10 +2848,12 @@ fn ServicesFixture() -> impl IntoElement {
                         "Tokyo · Example · long long long long name",
                         Support::Available,
                     ),
+                    Target::Gemini => ("SG", "203.0.113.32", "Singapore", Support::Restricted),
                     Target::Discord => ("SG", "203.0.113.32", "Singapore", Support::Restricted),
                     Target::Bilibili => ("HK", "192.0.2.90", "Hong Kong", Support::Reachable),
                     Target::Google => ("", "", "Example A", Support::Available),
-                    Target::GitHub => ("", "", "Unknown", Support::Reachable),
+                    Target::GitHub => ("HK", "192.0.2.90", "Unknown", Support::Reachable),
+                    Target::Antigravity => ("", "", "Isolated", Support::Reachable),
                     _ => ("", "", "", Support::Timeout),
                 };
                 let report = Report {
@@ -3032,11 +3052,11 @@ fn sunset_shows_per_service_flags_addresses_and_refreshes_shared_results() -> Re
             tile,
             all,
             refresh,
+            "GitHub",
             "ChatGPT",
+            "Gemini",
             "Claude",
-            "Discord",
-            "Bilibili",
-            "label:查看 Bilibili 服务状态",
+            "label:查看 Claude 服务状态",
             "label:查看全部节点",
             "🇯🇵 日本 · 东京",
             "商业网络 · 192.0.2.8",
@@ -3141,7 +3161,16 @@ fn ServiceLayoutFixture() -> impl IntoElement {
                 2 => assert_eq!(request.targets, [Spotify]),
                 3 => assert_eq!(
                     request.targets,
-                    [Discord, Bilibili, Google, Gemini, Disney, Prime, TikTok]
+                    [
+                        Gemini,
+                        Antigravity,
+                        Google,
+                        Bilibili,
+                        TikTok,
+                        Discord,
+                        Disney,
+                        Prime
+                    ]
                 ),
                 4 => assert_eq!(
                     request.targets,
@@ -3242,9 +3271,9 @@ fn sunset_service_order_updates_the_fixed_dashboard_and_survives_reopening() -> 
         892.,
         600.,
     );
-    let first = "label:查看 ChatGPT 服务状态";
-    let last = "label:查看 Bilibili 服务状态";
-    let added = "label:查看 GitHub 服务状态";
+    let first = "label:查看 GitHub 服务状态";
+    let last = "label:查看 Claude 服务状态";
+    let added = "label:查看 Google 服务状态";
     app.wait_for(first)?;
     app.set_viewport(size(px(892.), px(600.)))?;
     assert!(
@@ -3258,33 +3287,33 @@ fn sunset_service_order_updates_the_fixed_dashboard_and_survives_reopening() -> 
     assert_eq!(app.screen().layout(first)?.unwrap().bounds, before);
     app.press("label:查看全部服务")?;
     app.press("排序与展示")?;
-    app.wait_for("label:移入概览 GitHub")?;
-    assert!(!app.screen().enabled("label:上移ChatGPT")?);
+    app.wait_for("label:移入概览 Google")?;
+    assert!(!app.screen().enabled("label:上移GitHub")?);
     assert!(!app.screen().enabled("恢复默认顺序")?);
-    app.press("label:移入概览 GitHub")?;
-    app.wait_for("label:移出概览 GitHub")?;
-    app.press("label:下移GitHub")?;
-    app.wait_for("label:移入概览 Bilibili")?;
+    app.press("label:移入概览 Google")?;
+    app.wait_for("label:移出概览 Google")?;
+    app.press("label:下移Google")?;
+    app.wait_for("label:移入概览 Claude")?;
     app.press("完成")?;
     app.wait_for("重新检测全部")?;
     app.press_key("Escape")?;
     app.wait_for(added)?;
     assert!(!app.shows(last));
-    let github = app.screen().layout(added)?.unwrap().bounds;
-    assert_eq!(github.origin.y, before.origin.y);
-    assert!(github.origin.x > before.origin.x);
+    let google = app.screen().layout(added)?.unwrap().bounds;
+    assert_eq!(google.origin.y, before.origin.y);
+    assert!(google.origin.x > before.origin.x);
     app.press(added)?;
     app.press("排序与展示")?;
     let y = |query| app.screen().layout(query).unwrap().unwrap().bounds.origin.y;
     assert!(
-        y("label:上移ChatGPT") < y("label:上移GitHub")
-            && y("label:上移GitHub") < y("label:上移Claude")
+        y("label:上移GitHub") < y("label:上移Google")
+            && y("label:上移Google") < y("label:上移ChatGPT")
     );
-    app.press("label:移出概览 GitHub")?;
-    app.wait_for("label:移入概览 GitHub")?;
-    app.scroll("label:下移Claude", px(250.))?;
-    let end = app.screen().layout("label:下移TikTok")?.unwrap();
-    assert!(!end.hidden && !end.clipped && !app.screen().enabled("label:下移TikTok")?);
+    app.press("label:移出概览 Google")?;
+    app.wait_for("label:移入概览 Google")?;
+    app.scroll("label:下移ChatGPT", px(250.))?;
+    let end = app.screen().layout("label:下移Prime Video")?.unwrap();
+    assert!(!end.hidden && !end.clipped && !app.screen().enabled("label:下移Prime Video")?);
     app.press("恢复默认顺序")?;
     app.press("完成")?;
     app.press_key("Escape")?;
@@ -3683,6 +3712,9 @@ fn inactive_subscription_preview_and_test_stay_separate_from_activation() -> Res
         app.press("label:预览订阅 Offline")?;
         app.wait_for("Live endpoint")?;
         assert!(!app.shows("24 ms"));
+        app.press("label:预览订阅 Second")?;
+        app.wait_for("Other endpoint")?;
+        app.wait_for("24 ms")?;
     }
     Ok(())
 }
@@ -3706,12 +3738,22 @@ fn proxy_delay_reorders_before_batch_finishes() -> Result<(), String> {
         });
         cleanup(move || handle.cancel());
         on_key("f6", move |_| {
-            s.receive(Event::Delay("Example A".into(), 12))
+            s.receive(Event::Delay(
+                s.delay_serial.get_untracked(),
+                "Example A".into(),
+                12,
+            ))
         });
         on_key("f7", move |_| {
-            s.receive(Event::Delay("Example B".into(), 8))
+            s.receive(Event::Delay(
+                s.delay_serial.get_untracked(),
+                "Example B".into(),
+                8,
+            ))
         });
-        on_key("f8", move |_| s.receive(Event::DelaysDone));
+        on_key("f8", move |_| {
+            s.receive(Event::DelaysDone(s.delay_serial.get_untracked()))
+        });
         s.goto(Page::Proxies);
         crate::window(s)
     }
@@ -3744,6 +3786,219 @@ fn proxy_delay_reorders_before_batch_finishes() -> Result<(), String> {
     app.wait_for("label:测速中")?;
     assert_eq!(app.screen().layout(a)?.unwrap().bounds.origin, before);
     assert!(app.shows("8"));
+    Ok(())
+}
+
+#[test]
+fn settings_lists_keep_theme_navigation_and_align_controls() -> Result<(), String> {
+    #[component]
+    fn SystemFixture() -> impl IntoElement {
+        let s = running_state();
+        let (_, system) = crate::themes::EXAMPLES
+            .iter()
+            .find(|(_, p)| p.id == "example.system")
+            .unwrap();
+        s.themes
+            .saved(Arc::new(crate::themes::Store::default().select(system)));
+        crate::window(s)
+    }
+    for (root, theme, sidebar) in [
+        (Root::of::<SystemFixture>(), "系统原生", true),
+        (Root::of::<ThemePagesFixture>(), "日落橘猫", false),
+    ] {
+        let mut app = fixture_on(root, nsh_core::platform::Os::MacOs, 1120., 740.);
+        app.press("label:应用设置")?;
+        app.wait_for("外观与主题")?;
+        assert!(app.shows(theme));
+        assert_eq!(
+            app.screen().layout("label:前往Tailscale 组网")?.is_some(),
+            sidebar
+        );
+        for (w, h) in [(892., 600.), (1120., 740.), (1586., 992.)] {
+            app.set_viewport(size(px(w), px(h)))?;
+            app.wait_for("label:打开主题商店")?;
+            let visible = |name: &str| -> Result<_, String> {
+                let node = app.screen().layout(name)?.unwrap();
+                assert!(!node.clipped && !node.hidden, "{theme} {w} {name} {node:?}");
+                Ok(node.bounds)
+            };
+            let nav = visible("label:应用设置")?;
+            let store = visible("label:打开主题商店")?;
+            assert_eq!(nav.origin.x + nav.size.width < store.origin.x, sidebar);
+            assert_eq!(nav.origin.y < store.origin.y, !sidebar);
+            assert!(store.size.height.0 >= 46. && store.size.width.0 <= 940.);
+            let login = visible("label:登录时启动")?;
+            let speed = visible("label:托盘显示速率")?;
+            assert_eq!(login.origin.x, speed.origin.x);
+            assert!(login.origin.y + login.size.height < speed.origin.y);
+            assert!(speed.origin.x + speed.size.width <= store.origin.x + store.size.width);
+            visible("有订阅时自动运行，端口被占用时仍可选节点和测速")?;
+        }
+        app.press_at("label:管理 User-Agent", point(px(15.), px(24.)))?;
+        app.wait_for("label:新增 User-Agent")?;
+        app.press("label:管理 User-Agent")?;
+        app.wait_for_gone("label:新增 User-Agent", Duration::from_secs(1))?;
+        app.press("label:打开主题商店")?;
+        app.wait_for("已安装的主题")?;
+        app.press("label:返回应用设置")?;
+        app.wait_for("label:打开主题商店")?;
+        assert!(!app.shows("label:返回主题商店"));
+        app.set_viewport(size(px(892.), px(600.)))?;
+        app.wait_for("label:主题商店")?;
+        app.press("label:主题商店")?;
+        app.wait_for("已安装的主题")?;
+        assert!(!app.shows("label:返回应用设置"));
+    }
+    Ok(())
+}
+
+#[component]
+fn McpFixture() -> impl IntoElement {
+    let s = sunset_state();
+    let mut theme = s.themes.current(Clone::clone);
+    theme.settings_page = Some(vec![crate::themes::SettingsItem::Mcp]);
+    s.themes
+        .saved(Arc::new(crate::themes::Store::default().select(&theme)));
+    s.goto(Page::Settings);
+    let (client, mut actions) = crate::engine::service::Client::capture();
+    s.client.replace(Some(client));
+    let task = spawn(async move {
+        while let Some((action, ticket)) = actions.recv().await {
+            if let Action::Change(Change::Settings(patch)) = action {
+                let mut status = s.status.get_untracked().unwrap();
+                let app = &mut Arc::make_mut(&mut status.config).app;
+                crate::config::compile::merge(app, patch, false).unwrap();
+                status.revision += 1;
+                s.receive(Event::Ready(status));
+                if let Some(id) = ticket {
+                    s.receive(Event::Completed(id, Ok(())));
+                }
+            }
+        }
+    });
+    cleanup(move || task.cancel());
+    crate::window(s)
+}
+
+#[test]
+fn mcp_copy_menu_uses_saved_connection_and_keeps_the_address_public() -> Result<(), String> {
+    let mut app = fixture_on(
+        Root::of::<McpFixture>(),
+        nsh_core::platform::Os::MacOs,
+        892.,
+        600.,
+    );
+    app.wait_for("label:连接设置")?;
+    assert!(!app.shows("复制") && !app.shows("允许 MCP 编辑和操作"));
+    app.press("label:连接设置")?;
+    app.wait_for("label:保存并启用")?;
+    app.clear("label:MCP 端口")?;
+    app.type_text("label:MCP 端口", "80")?;
+    app.press("label:保存并启用")?;
+    app.wait_for("MCP 端口应为 1024 至 65535")?;
+    app.clear("label:MCP 端口")?;
+    app.type_text("label:MCP 端口", "19876")?;
+    app.press("label:保存并启用")?;
+    let url = "http://127.0.0.1:19876/mcp";
+    app.wait_for(&format!("text:{url}"))?;
+    app.wait_for_gone("label:MCP 端口", Duration::from_secs(2))?;
+    assert!(!app.shows("Codex 配置") && !app.shows("复制访问令牌"));
+    app.press("label:复制")?;
+    app.wait_for("label:复制服务地址")?;
+    for name in [
+        "复制服务地址",
+        "复制访问令牌",
+        "Codex 配置",
+        "Claude Code 配置",
+        "Cursor 配置",
+        "VS Code 配置",
+    ] {
+        let item = app.screen().layout(&format!("label:{name}"))?.unwrap();
+        assert!(!item.hidden && !item.clipped, "{name}: {item:?}");
+    }
+    assert_eq!(app.screen().clipboard(), None);
+    app.press("label:复制服务地址")?;
+    app.settle();
+    assert_eq!(app.screen().clipboard(), Some(url));
+    app.wait_for("已请求系统复制服务地址")?;
+    assert!(!app.shows("复制访问令牌"));
+    app.press("label:复制")?;
+    app.press("label:复制访问令牌")?;
+    app.wait_for("已请求系统复制，请仅交给可信客户端")?;
+    let token = app.screen().clipboard().unwrap().to_owned();
+    assert_eq!(token.len(), 64);
+    app.press("label:复制")?;
+    app.press("label:Codex 配置")?;
+    app.settle();
+    let snippet = app.screen().clipboard().unwrap();
+    assert!(snippet.contains(url) && snippet.contains(&token));
+    for (client, key, has_type) in [
+        ("Claude Code", "mcpServers", true),
+        ("Cursor", "mcpServers", false),
+        ("VS Code", "servers", true),
+    ] {
+        app.press("label:复制")?;
+        app.press(&format!("label:{client} 配置"))?;
+        app.settle();
+        let config: Value = serde_json::from_str(app.screen().clipboard().unwrap()).unwrap();
+        let server = &config[key]["clash-party"];
+        assert_eq!(server["url"], url);
+        assert_eq!(server.get("type").is_some(), has_type);
+        assert_eq!(
+            server["headers"]["Authorization"],
+            format!("Bearer {token}")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mcp_connection_edits_preserve_permissions_only_for_the_same_token() -> Result<(), String> {
+    let mut app = fixture_on(
+        Root::of::<McpFixture>(),
+        nsh_core::platform::Os::Windows,
+        892.,
+        600.,
+    );
+    app.wait_for("label:本机 MCP 服务")?;
+    app.press("label:本机 MCP 服务")?;
+    app.wait_for("text:http://127.0.0.1:28765/mcp")?;
+    let auto = "label:MCP 操作免确认";
+    assert!(!app.screen().enabled(auto)?);
+    app.press("label:允许 MCP 编辑和操作")?;
+    app.wait_for("label:允许本机操作")?;
+    app.press("label:允许本机操作")?;
+    app.wait_for_gone("role:alertdialog", Duration::from_secs(2))?;
+    app.press(auto)?;
+    app.wait_for("label:允许免确认写入")?;
+    app.press("label:允许免确认写入")?;
+    app.wait_for_gone("role:alertdialog", Duration::from_secs(2))?;
+    app.press("label:连接设置")?;
+    app.wait_for("label:保存")?;
+    app.clear("label:MCP 端口")?;
+    app.type_text("label:MCP 端口", "20001")?;
+    app.press("label:保存")?;
+    app.wait_for("text:http://127.0.0.1:20001/mcp")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
+    assert_eq!(
+        app.screen().accessibility_state(auto)?.checked,
+        Some(nsh_core::Checked::True)
+    );
+    app.press("label:连接设置")?;
+    app.clear("label:访问令牌")?;
+    app.press("label:返回")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
+    assert!(app.screen().enabled(auto)?);
+    app.press("label:连接设置")?;
+    app.clear("label:访问令牌")?;
+    app.press("label:保存")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
+    assert!(!app.screen().enabled(auto)?);
+    app.press("label:本机 MCP 服务")?;
+    app.wait_for_gone("label:复制", Duration::from_secs(2))?;
+    app.press("label:本机 MCP 服务")?;
+    app.wait_for("text:http://127.0.0.1:20001/mcp")?;
+    assert!(!app.screen().enabled(auto)?);
     Ok(())
 }
 
@@ -4134,5 +4389,46 @@ fn rule_edits_preserve_yaml_and_validate_from_overrides_and_rules() -> Result<()
         "IP-CIDR6,2001:db8::/32,DIRECT,no-resolve,src"
     );
     assert_eq!(rules["append"][0], "MATCH,DIRECT");
+    Ok(())
+}
+
+#[test]
+fn runtime_config_viewer_shows_text_and_yaml_buttons_stay_on_core_page() -> Result<(), String> {
+    #[component]
+    fn RuntimeViewerFixture() -> impl IntoElement {
+        let s = running_state();
+        s.goto(Page::Core);
+        on_key("f6", move |_| {
+            s.receive(Event::Editor(crate::engine::events::Editor {
+                document: Document::Runtime,
+                text: "tun:\n  congestion-controller: cubic\n".into(),
+                revision: 1,
+            }));
+        });
+        on_key("f7", move |_| s.goto(Page::Tun));
+        on_key("f8", move |_| s.goto(Page::Dns));
+        on_key("f9", move |_| s.goto(Page::Sniffer));
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<RuntimeViewerFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("label:编辑内核 YAML")?;
+    app.press_key("f6")?;
+    app.wait_for("label:详细内容")?;
+    assert_eq!(
+        app.screen().input_field_text("label:详细内容")?,
+        Some("tun:\n  congestion-controller: cubic\n")
+    );
+    app.press("label:返回")?;
+    app.wait_for_gone("label:详细内容", Duration::from_secs(1))?;
+    for key in ["f7", "f8", "f9"] {
+        app.press_key(key)?;
+        app.wait_for_gone("label:编辑内核 YAML", Duration::from_secs(1))?;
+    }
     Ok(())
 }

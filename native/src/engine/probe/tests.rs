@@ -102,7 +102,10 @@ async fn expanding_the_dashboard_shares_four_probe_slots() -> Result<()> {
     let (mut next, _) = timeout(Duration::from_secs(2), listener.accept()).await??;
     let mut line = String::new();
     BufReader::new(&mut next).read_line(&mut line).await?;
-    assert_eq!(line, "CONNECT www.google.com:443 HTTP/1.1\r\n");
+    assert_eq!(
+        line,
+        "CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n"
+    );
     worker.cancel();
     Ok(())
 }
@@ -247,6 +250,20 @@ fn trace_and_zone_take_only_the_service_reported_client_address() {
     assert_eq!(
         response(Target::Google, 200, "login").support,
         Support::Reachable
+    );
+    let gemini_cn = response(Target::Gemini, 200, r#"prefix,2,1,200,"CHN",suffix"#);
+    assert_eq!(gemini_cn.country.as_deref(), Some("CN"));
+    assert_eq!(gemini_cn.support, Support::Unsupported);
+    let gemini_jp = response(Target::Gemini, 200, r#"prefix,2,1,200,"JPN",suffix"#);
+    assert_eq!(gemini_jp.country.as_deref(), Some("JP"));
+    assert_eq!(gemini_jp.support, Support::Available);
+    assert_eq!(
+        response(Target::Antigravity, 404, "").support,
+        Support::Reachable
+    );
+    assert_eq!(
+        response(Target::Antigravity, 451, "").support,
+        Support::Unsupported
     );
     assert_eq!(
         response(Target::GitHub, 200, "").support,

@@ -87,7 +87,14 @@ function signingIdentity() {
     ...list.matchAll(/([0-9A-F]{40}) "(Developer ID Application|Apple Development):/g)
   ]
   if (matches.length > 1) throw new Error('Select one identity with NSH_MACOS_SIGN_IDENTITY')
-  if (!matches.length) console.warn('Ad hoc build. Set NSH_MACOS_SIGN_IDENTITY for signed builds.')
+  if (!matches.length) {
+    if (process.env.CI) {
+      throw new Error(
+        'Missing macOS signing identity in CI; set NSH_MACOS_SIGN_IDENTITY=- explicitly for ad hoc builds.'
+      )
+    }
+    console.warn('Ad hoc build. Set NSH_MACOS_SIGN_IDENTITY for signed builds.')
+  }
   return matches[0]?.[1] ?? '-'
 }
 const identity = signingIdentity()
@@ -126,12 +133,20 @@ async function sidecars(dir, arch) {
     copy(join(root, 'extra', 'sidecar', name), join(sidecar, name))
   }
 }
-function resources(dir) {
+async function resources(dir) {
+  const { geo } = JSON.parse(
+    readFileSync(new URL('./native-concord.json', import.meta.url), 'utf8')
+  )
   const files = join(dir, 'files')
   mkdirSync(files, { recursive: true })
   for (const name of ['country.mmdb', 'geoip.metadb', 'geosite.dat', 'ASN.mmdb']) {
     const src = join(root, 'extra', 'files', name)
-    copy(src, join(files, name))
+    const dest = join(files, name)
+    copy(src, dest)
+    const expected = geo?.files?.[name]?.sha256
+    if (!expected || (await fileSha256(dest)) !== expected) {
+      throw new Error('SHA-256 mismatch for ' + name + '. Run nub run prepare:native')
+    }
   }
   copy(join(root, 'LICENSE'), join(dir, 'LICENSE'))
   copy(join(native, 'assets', 'services', 'LICENSE.md'), join(dir, 'service-icons-LICENSE.md'))
@@ -326,9 +341,15 @@ export async function pack() {
     await sidecars(res, arch)
     if (mac) {
       const { buildConcordWorker } = await import('./build-concord-worker.mjs')
-      copy(buildConcordWorker(arch), join(res, 'sidecar', bundledCore), true)
+      const built = buildConcordWorker(arch)
+      const executable = typeof built === 'string' ? built : built.executable
+      const library = typeof built === 'string' ? null : built.library
+      copy(executable, join(res, 'sidecar', bundledCore), true)
+      if (library) {
+        copy(library, join(res, 'sidecar', 'libconcord_tsnet.dylib'))
+      }
     }
-    resources(res)
+    await resources(res)
     const { exe, manifest } = buildNative()
     const ext = mac ? '.pkg' : win ? '.zip' : '.tar.gz'
     const archive = `clash-club-${manifest.version}-${os}-${cpu}${ext}`

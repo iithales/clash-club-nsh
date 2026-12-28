@@ -71,13 +71,16 @@ impl Client {
                         .enable_all()
                         .build()?;
                     rt.block_on(async {
-                        let ws = Workspace::open(root)?;
+                        let (attempts, delay) = if std::env::args().any(|arg| arg == "--enable-tun")
+                        {
+                            (25, Duration::from_millis(200))
+                        } else {
+                            (10, Duration::from_millis(150))
+                        };
+                        let ws = Workspace::open_with_retry(root, attempts, delay)?;
                         let mut service = Service::new(ws, assets, events.clone(), visible)?;
-                        tokio::select! {
-                            biased;
-                            _ = shutdown_requested(shutdown) => {},
-                            _ = service.run(commands) => {},
-                        }
+                        service.shutdown = Some(shutdown);
+                        service.run(commands).await;
                         service.stop().await?;
                         Ok(())
                     })
@@ -142,6 +145,11 @@ type Command = (Action, Option<u64>);
 pub(super) struct Service {
     actions: mpsc::Receiver<Command>,
     barrier: Option<Command>,
+    shutdown: Option<watch::Receiver<bool>>,
+    #[cfg(target_os = "macos")]
+    network_refresh_at: Option<tokio::time::Instant>,
+    #[cfg(target_os = "macos")]
+    last_network_refresh: Option<tokio::time::Instant>,
     pending_proxy: Option<Arc<Lease>>,
     tun_override: Option<bool>,
     lan_watch: Option<lan::Watch>,
@@ -184,7 +192,7 @@ pub(super) struct Service {
     tool: Option<super::tools::Job>,
     http_test: Option<super::mitm::capture::Recorder>,
     app_update: Updater,
-    updating: HashSet<String>,
+    pub(super) updating: HashSet<String>,
     retry_at: HashMap<String, i64>,
     download_tx: mpsc::Sender<Fetched>,
     download_rx: mpsc::Receiver<Fetched>,
@@ -251,6 +259,11 @@ impl Service {
         Ok(Self {
             actions: mpsc::channel(1).1,
             barrier: None,
+            shutdown: None,
+            #[cfg(target_os = "macos")]
+            network_refresh_at: None,
+            #[cfg(target_os = "macos")]
+            last_network_refresh: None,
             pending_proxy: None,
             tun_override: None,
             lan_watch: None,
@@ -342,19 +355,17 @@ impl Service {
         self.emit(Event::Plugins(Arc::new(initial_plugins))).await;
         self.status().await;
         if !missing_mesl_icons.is_empty() {
-            let mut snap = self.plugins.snapshot(&self.ws);
             let events = self.events.clone();
             tokio::spawn(async move {
-                let mut changed = false;
+                let mut icons = HashMap::new();
                 for (id, icon_path) in missing_mesl_icons {
                     super::plugins::mesl::ensure_logo(&icon_path).await;
                     if icon_path.is_file() {
-                        snap.profile_icons.insert(id, icon_path);
-                        changed = true;
+                        icons.insert(id, icon_path);
                     }
                 }
-                if changed {
-                    let _ = events.send(Event::Plugins(Arc::new(snap))).await;
+                if !icons.is_empty() {
+                    let _ = events.send(Event::ProfileIcons(icons)).await;
                 }
             });
         }
@@ -372,13 +383,28 @@ impl Service {
             self.respond(result).await;
             self.emit(Event::Busy(false)).await;
         }
-        if self.catalog.app["autoCheckUpdate"] == true {
+        #[cfg(target_os = "windows")]
+        if std::env::args().any(|arg| arg == "--enable-tun")
+            && self.catalog.has_profile()
+            && self.core_authorized()
+        {
+            self.emit(Event::Busy(true)).await;
+            let result = self.set_tun(true).await;
+            self.respond(result).await;
+            self.emit(Event::Busy(false)).await;
+        }
+        // Startup update check is always enabled in production (even if an older
+        // config.yaml had `autoCheckUpdate: false`). Users can only skip a
+        // specific release tag via `skippedUpdateTag`.
+        // Integration tests link the debug library without cfg(test).
+        let check_update =
+            !cfg!(any(test, debug_assertions)) || self.catalog.app["autoCheckUpdate"] == true;
+        if check_update {
             let result = self.handle(Action::CheckAppUpdate).await;
             self.respond(result).await;
         }
         let mut last_recovery = None;
-        #[cfg(target_os = "macos")]
-        let mut network_refresh_at: Option<tokio::time::Instant> = None;
+        let mut shutdown = self.shutdown.take();
         let mut audit = tokio::time::interval(Duration::from_secs(1));
         audit.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut lan_events = None;
@@ -393,6 +419,13 @@ impl Service {
             }
             tokio::select! {
                 biased;
+                _ = async {
+                    if let Some(rx) = shutdown.as_mut() {
+                        shutdown_requested(rx.clone()).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => break,
                 action=async {
                     match self.barrier.take() {
                         Some(command) => Some(command),
@@ -494,21 +527,26 @@ impl Service {
                     }
                     #[cfg(target_os = "macos")]
                     if self.process.is_some() {
+                        const NETWORK_REFRESH_COOLDOWN: Duration = Duration::from_secs(10);
+                        let now = tokio::time::Instant::now();
                         if super::network::link_changed() {
                             if let Some(events) = &mut lan_events {
                                 events.schedule(Duration::from_secs(1));
                             }
-                            network_refresh_at =
-                                Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                            let earliest = self
+                                .last_network_refresh
+                                .map(|at| at + NETWORK_REFRESH_COOLDOWN)
+                                .unwrap_or(now);
+                            self.network_refresh_at =
+                                Some((now + Duration::from_secs(2)).max(earliest));
                         }
-                        if network_refresh_at
-                            .is_some_and(|at| tokio::time::Instant::now() >= at)
-                        {
-                            network_refresh_at = None;
+                        if self.network_refresh_at.is_some_and(|at| now >= at) {
+                            self.network_refresh_at = None;
+                            self.last_network_refresh = Some(now);
                             self.handle_network_change().await;
                         }
                     } else {
-                        network_refresh_at = None;
+                        self.network_refresh_at = None;
                     }
                     if let Some(live)=&self.live && live.routes.receiver_count()==0{
                         live.routes.send_if_modified(|routes|{routes.clear();false});
@@ -531,11 +569,16 @@ impl Service {
                 Some(sample)=self.sample_rx.recv()=>self.sample(sample).await,
                 batch=async{self.live.as_mut().unwrap().next().await},if self.live.is_some()=>{
                     let live=self.live.as_mut().unwrap();
+                    let record = live.record;
                     match batch {
                         Ok(deltas)=>{
                             for delta in deltas{
                                 if let Err(e)=live.apply(delta,self.usage.as_mut(),false){
-                                    self.record_error(e).await;
+                                    if record {
+                                        self.record_error(e).await;
+                                    } else {
+                                        let _ = live.resync(None).await;
+                                    }
                                     break
                                 }
                             }
@@ -551,6 +594,7 @@ impl Service {
                 logs=self.logs.next(), if self.page == Some(Page::Logs) => self.emit(logs).await,
             }
         }
+        self.cancel_preview();
     }
 
     async fn core_signal(
@@ -576,20 +620,23 @@ impl Service {
                 if array(&state, "faults") != process.faults
                     || (!process.standby && !process.mixed_ready)
                 {
-                    let result = process
-                        .verify(
-                            &effective_control(&self.catalog.control, self.tun_override),
-                            MixedPort::Optional,
-                        )
-                        .await;
+                    let mut cfg =
+                        effective_control(&self.catalog.control, self.tun_override).into_owned();
+                    if process.standby {
+                        isolate(&mut cfg);
+                    }
+                    let result = process.verify(&cfg, MixedPort::Optional).await;
                     self.status().await;
                     result?;
                 }
             }
             Signal::Resync => {
-                process
-                    .resync(&effective_control(&self.catalog.control, self.tun_override))
-                    .await?;
+                let mut cfg =
+                    effective_control(&self.catalog.control, self.tun_override).into_owned();
+                if process.standby {
+                    isolate(&mut cfg);
+                }
+                process.resync(&cfg).await?;
                 self.status().await;
                 self.refresh_after_change("已重新同步内核状态").await;
             }
@@ -700,7 +747,6 @@ impl Service {
             system_proxy: self.proxy.is_some(),
             standby: self.standby(),
             mixed_ready: self.mixed_available(),
-            #[cfg(target_os = "macos")]
             core_authorized: self.core_authorized(),
             dns_guarded: self.dns_guarded && self.process.is_some(),
             root: self.ws.root.clone(),
@@ -921,9 +967,15 @@ impl Service {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn core_authorized(&self) -> bool {
-        super::network::authorized()
+        #[cfg(target_os = "macos")]
+        {
+            super::network::authorized()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            core::binary(&self.assets).is_ok_and(|bin| super::privilege::authorized(&bin))
+        }
     }
 
     async fn prepare_core(&self, catalog: &Catalog, cfg: &Value) -> Result<(CoreFiles, String)> {
@@ -1026,6 +1078,16 @@ impl Service {
         } else {
             standby
         };
+        #[cfg(not(target_os = "macos"))]
+        let standby = if !standby && cfg["tun"]["enable"] == true && !self.core_authorized() {
+            self.emit(Event::Failure(
+                "虚拟网卡未启动，请重新开启虚拟网卡以授予管理员权限".into(),
+            ))
+            .await;
+            true
+        } else {
+            standby
+        };
         if standby {
             isolate(&mut cfg);
         }
@@ -1045,6 +1107,12 @@ impl Service {
             .await?,
         );
         self.tun_override = tun;
+        #[cfg(target_os = "macos")]
+        {
+            // Drain any stale link-change flag accumulated while the core was stopped.
+            let _ = super::network::link_changed();
+            self.network_refresh_at = None;
+        }
         self.preview_config(&cfg);
         drop(cfg);
         self.dns_guarded = guarded;
@@ -1103,6 +1171,35 @@ impl Service {
         if on {
             super::network::ensure_service(true).await?;
         }
+        #[cfg(target_os = "linux")]
+        if on && !self.core_authorized() {
+            let binary = core::binary(&self.assets)?;
+            super::privilege::authorize(binary).await?;
+            // An already-running child process does not inherit newly granted file capabilities.
+            if self.process.is_some() {
+                self.stop().await?;
+            }
+            self.status().await;
+        }
+        #[cfg(target_os = "windows")]
+        if on && !self.core_authorized() {
+            let was_running = self.process.is_some();
+            let had_proxy = self.proxy.is_some();
+            if was_running || had_proxy {
+                let _ = self.stop().await;
+            }
+            if let Err(err) = super::privilege::relaunch_elevated() {
+                if was_running {
+                    let _ = self.start().await;
+                }
+                if had_proxy {
+                    let _ = self.enable_proxy(false).await;
+                }
+                return Err(err);
+            }
+            self.emit(Event::QuitForElevation).await;
+            return Ok(());
+        }
         if on && self.process.is_none() {
             self.start().await?;
         }
@@ -1150,10 +1247,7 @@ impl Service {
                 "内核处于待机状态，请手动开启系统代理"
             );
             // A proxy request must never change the saved TUN preference.
-            #[cfg(target_os = "macos")]
             let suspend = !self.core_authorized();
-            #[cfg(not(target_os = "macos"))]
-            let suspend = false;
             let tun = if suspend {
                 Some(false)
             } else {
@@ -1277,7 +1371,11 @@ impl Service {
 
     async fn stop(&mut self) -> Result<()> {
         #[cfg(target_os = "macos")]
-        super::network::set_background_active(false);
+        {
+            super::network::set_background_active(false);
+            self.network_refresh_at = None;
+        }
+        self.cancel_preview();
         self.cancel_tool().await;
         let job = self.geo.take();
         self.cancel_geo(job).await;
@@ -1330,11 +1428,14 @@ impl Service {
         if !show_routes {
             self.probes.cancel();
         }
-        if page != Some(Page::Profiles) {
-            self.cancel_preview();
-        }
         if page != Some(Page::Core) {
             self.end_http_test().await;
+        }
+        if page != Some(Page::Profiles)
+            && self.preview_job.is_none()
+            && let Ok(mut guard) = self.preview_cache.try_lock()
+        {
+            *guard = None;
         }
         self.page = page;
         self.show_routes = show_routes;
@@ -1388,7 +1489,7 @@ impl Service {
                     let Some((action,ticket)) = command else { break };
                     if !matches!(action, Action::View(_) | Action::ViewRoutes | Action::Refresh
                         | Action::Read(_) | Action::RuleOverrides { .. } | Action::ConnectionRules { .. } | Action::Probe(_) | Action::ProxyStates(_) | Action::SelectProxy(..)
-                        | Action::Unfix(_) | Action::Delay(_)
+                        | Action::Unfix(_) | Action::Delay(_, _)
                         | Action::ProfileNodes(..))
                     {
                         self.barrier = Some((action,ticket));
@@ -1437,7 +1538,6 @@ impl Service {
             Some(page @ (Page::Overview | Page::Proxies))
                 if self.show_routes || page == Page::Proxies =>
             {
-                self.emit(Event::ResetDelays).await;
                 let route_mode =
                     (page == Page::Overview).then(|| string(&self.catalog.control, "mode"));
                 if route_mode != Some("direct")
@@ -1493,7 +1593,6 @@ impl Service {
             process.selection_seq = process.selection_seq.max(selection.seq);
         }
         if selection.changed
-            && !name.is_empty()
             && let Err(error) = self.close_previous(group).await
         {
             self.emit(Event::Failure(format!(
@@ -1667,7 +1766,7 @@ impl Service {
             .check_edits(&draft)
             .await
             .unwrap_or_else(|_| Some("分项检查未完成，可在内核设置中重新检查".into()));
-        let reload = reload || draft.active_source_changed();
+        let reload = (reload || draft.active_source_changed()) && draft.catalog.has_profile();
         self.apply_runtime(draft, reload, false, self.tun_override)
             .await?;
         if let Some(report) = report {
@@ -2189,7 +2288,13 @@ impl Service {
                 self.portrait.observe(None, self.proxy.is_some(), false);
                 self.portrait.save(&self.ws);
                 let previous = process.files.clone();
-                process.stop().await?;
+                if let Err(err) = process.stop().await {
+                    let _ = tx.rollback();
+                    let _ = self.release().await;
+                    self.status().await;
+                    self.refresh_preview().await;
+                    return Err(err);
+                }
                 match Process::start_verified(
                     files,
                     RuntimeConfig::Compiled(&cfg),
@@ -2203,7 +2308,12 @@ impl Service {
                 {
                     Ok(core) => self.process = Some(core),
                     Err(e) => {
-                        tx.rollback()?;
+                        if let Err(rb) = tx.rollback() {
+                            let _ = self.release().await;
+                            self.status().await;
+                            self.refresh_preview().await;
+                            return Err(rb);
+                        }
                         let mut old = effective_control(&self.catalog.control, self.tun_override)
                             .into_owned();
                         if was_standby {
@@ -2413,7 +2523,14 @@ impl Service {
             Change::Remove(kind, id) => {
                 d.remove(kind, &id)?;
                 let removal = crate::config::Removal::capture(&self.ws, &self.catalog, &d)?;
-                self.apply(d, true).await?;
+                let empty_profiles = kind == Kind::Profile && !d.catalog.has_profile();
+                if empty_profiles && self.process.is_some() {
+                    let stopped = self.stop().await;
+                    self.status().await;
+                    self.refresh_preview().await;
+                    stopped?;
+                }
+                self.apply(d, !empty_profiles).await?;
                 if kind == Kind::Profile {
                     let _ = std::fs::remove_file(super::plugins::PluginStore::profile_icon_path(
                         &self.ws, &id,
@@ -2824,12 +2941,16 @@ impl Service {
                                 self.apply_mesl_profile(&id, new_url, yaml).await
                             }
                             Err(err) => {
-                                session.auth_data = None;
-                                let _ = super::plugins::mesl::save_session(&path, &session);
-                                self.emit_plugins().await;
-                                Err(anyhow::anyhow!(
-                                    "MESL 登录状态已失效或临时订阅已过期，请点击该订阅的「登录更新」重新获取：{err:#}"
-                                ))
+                                if super::plugins::mesl::is_auth_error(&err) {
+                                    session.auth_data = None;
+                                    let _ = super::plugins::mesl::save_session(&path, &session);
+                                    self.emit_plugins().await;
+                                    Err(anyhow::anyhow!(
+                                        "MESL 登录状态已失效，请点击该订阅的「登录更新」重新登录：{err:#}"
+                                    ))
+                                } else {
+                                    Err(anyhow::anyhow!("MESL 订阅刷新失败，请稍后重试：{err:#}"))
+                                }
                             }
                         };
                         match res {
@@ -2853,7 +2974,7 @@ impl Service {
             SelectProxy(group, name) => self.select_proxy(&group, &name).await?,
             Unfix(group) => self.select_proxy(&group, "").await?,
             ProfileNodes(serial, id, names) => self.profile_nodes(serial, id, names).await,
-            Delay(names) => self.delay(names)?,
+            Delay(serial, names) => self.delay(serial, names)?,
             Purity(names, source) => self.start_purity(names, source).await?,
             CancelPurity => {
                 self.cancel_purity();
@@ -2881,38 +3002,65 @@ impl Service {
                 self.report = (range, dimension);
                 self.report().await?;
             }
-            DecodeQr(bytes) => self.emit(Event::Qr(wireguard::decode_qr(&bytes)?)).await,
+            DecodeQr(bytes) => {
+                let decoded = tokio::task::spawn_blocking(move || wireguard::decode_qr(&bytes))
+                    .await
+                    .context("二维码解析任务异常")??;
+                self.emit(Event::Qr(decoded)).await;
+            }
             Import(path) => {
                 ensure!(self.process.is_none(), "请先停止内核再导入备份");
-                let d = if path.is_dir() {
-                    backup::import_dir(&path, &self.catalog)?
-                } else {
-                    backup::import_zip(
-                        &storage::read_limited(&path, storage::ARCHIVE_LIMIT)?,
-                        &self.catalog,
-                    )?
-                };
+                let catalog = self.catalog.clone();
+                let d = tokio::task::spawn_blocking(move || {
+                    if path.is_dir() {
+                        backup::import_dir(&path, &catalog)
+                    } else {
+                        backup::import_zip(
+                            &storage::read_limited(&path, storage::ARCHIVE_LIMIT)?,
+                            &catalog,
+                        )
+                    }
+                })
+                .await
+                .context("导入备份任务异常")??;
                 self.restore(d).await?;
             }
             ExportOverride(id, path) => {
                 let text = self.catalog.read(&self.ws, &Document::Override(id))?;
-                storage::atomic_write(&path, text.as_bytes())?;
+                tokio::task::spawn_blocking(move || storage::export_new(&path, text.as_bytes()))
+                    .await
+                    .context("导出覆写任务异常")??;
                 self.emit(Event::Notice("已导出覆写".into())).await;
             }
             Backup(path) => {
-                ensure!(!path.try_exists()?, "备份文件已存在，请使用新文件名");
-                storage::atomic_write(&path, &backup::export(&self.ws, &self.catalog)?)?;
+                let root = self.ws.root.clone();
+                let catalog = self.catalog.clone();
+                tokio::task::spawn_blocking(move || {
+                    let bytes = backup::export_root(&root, &catalog)?;
+                    storage::export_new(&path, &bytes)
+                })
+                .await
+                .context("导出备份任务异常")??;
                 self.emit(Event::Notice("已导出备份".into())).await;
             }
             Upload => {
-                backup::upload(&self.catalog, backup::export(&self.ws, &self.catalog)?).await?;
+                let root = self.ws.root.clone();
+                let catalog = self.catalog.clone();
+                let bytes =
+                    tokio::task::spawn_blocking(move || backup::export_root(&root, &catalog))
+                        .await
+                        .context("打包备份任务异常")??;
+                backup::upload(&self.catalog, bytes).await?;
                 self.emit(Event::Notice("已上传 WebDAV 备份".into())).await;
             }
             Restore => {
                 ensure!(self.process.is_none(), "请先停止内核再恢复");
                 let zip = backup::download(&self.catalog).await?;
-                self.restore(backup::import_zip(&zip, &self.catalog)?)
-                    .await?;
+                let catalog = self.catalog.clone();
+                let d = tokio::task::spawn_blocking(move || backup::import_zip(&zip, &catalog))
+                    .await
+                    .context("解析备份任务异常")??;
+                self.restore(d).await?;
             }
             DnsQuery(host, kind) => {
                 ensure!(
@@ -3005,7 +3153,7 @@ impl Service {
         Ok(())
     }
 
-    fn delay(&mut self, names: Vec<String>) -> Result<()> {
+    fn delay(&mut self, serial: u64, names: Vec<String>) -> Result<()> {
         let api = self.api()?.clone();
         if let Some(task) = self.delay.take() {
             task.abort()
@@ -3013,24 +3161,28 @@ impl Service {
         let tx = self.events.clone();
         let (url, ms) = self.delay_settings();
         self.delay = Some(tokio::spawn(async move {
-            let mut pending = names.iter().cloned().collect::<HashSet<_>>();
-            if let Some(rpc) = api.rpc.as_ref().filter(|r| r.supports("delay.run"))
-                && !names.is_empty()
-            {
-                let _ = run_delays(rpc, &names, &url, ms, &mut pending, &tx, Event::Delay).await;
+            if let Some(rpc) = api.rpc.as_ref().filter(|r| r.supports("delay.run")) {
+                if !names.is_empty() {
+                    let mut pending = names.iter().cloned().collect::<HashSet<_>>();
+                    let _ = run_delays(rpc, &names, &url, ms, &mut pending, &tx, |name, ms| {
+                        Event::Delay(serial, name, ms)
+                    })
+                    .await;
+                }
+            } else {
+                stream::iter(names)
+                    .for_each_concurrent(DELAY_CONCURRENCY, |name| {
+                        let tx = tx.clone();
+                        let api = &api;
+                        let url = &url;
+                        async move {
+                            let result = api.test_delay(&name, url, ms).await.unwrap_or_default();
+                            let _ = tx.send(Event::Delay(serial, name, result)).await;
+                        }
+                    })
+                    .await;
             }
-            stream::iter(names.into_iter().filter(|name| pending.remove(name)))
-                .for_each_concurrent(DELAY_CONCURRENCY, |name| {
-                    let tx = tx.clone();
-                    let api = &api;
-                    let url = &url;
-                    async move {
-                        let result = api.test_delay(&name, url, ms).await.unwrap_or_default();
-                        let _ = tx.send(Event::Delay(name, result)).await;
-                    }
-                })
-                .await;
-            let _ = tx.send(Event::DelaysDone).await;
+            let _ = tx.send(Event::DelaysDone(serial)).await;
         }));
         Ok(())
     }
@@ -3937,12 +4089,12 @@ mod tests {
                 2000,
                 &mut pending,
                 &tx,
-                Event::Delay,
+                |name, ms| Event::Delay(1, name, ms),
             )
             .await?;
             assert!(pending.is_empty());
             let mut seen = HashSet::new();
-            while let Ok(Event::Delay(name, ms)) = rx.try_recv() {
+            while let Ok(Event::Delay(1, name, ms)) = rx.try_recv() {
                 assert!(ms > 0);
                 seen.insert(name);
             }
@@ -4082,7 +4234,7 @@ mod tests {
                         Event::Proxies(groups) => assert_eq!(groups.proxies["Local"].now, "REJECT"),
                         Event::Completed(2, Ok(())) => {
                             client.dispatch(Action::Tun(false), Some(3))?;
-                            client.dispatch(Action::Delay(vec![]), Some(4))?;
+                            client.dispatch(Action::Delay(1, vec![]), Some(4))?;
                             let _room = client.actions.reserve_many(7).await?;
                             return Ok(());
                         }
@@ -4100,7 +4252,7 @@ mod tests {
         ));
         assert!(matches!(
             s.actions.try_recv(),
-            Ok((Action::Delay(_), Some(4)))
+            Ok((Action::Delay(1, _), Some(4)))
         ));
         assert!(!s.views.has_changed()?);
         let revision = s.revision;

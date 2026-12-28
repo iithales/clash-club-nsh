@@ -965,7 +965,7 @@ pub(super) fn panel(s: State, book: Arc<Book>, global: bool) -> View {
                     button("导出覆写", move || {
                         let text = editor.full_text.get_untracked();
                         library::save_as(s, "override.yaml", move |path| {
-                            match std::fs::write(path, text) {
+                            match crate::storage::export_new(&path, text.as_bytes()) {
                                 Ok(()) => s.notify("已导出覆写"),
                                 Err(e) => s.error(format!("导出覆写失败：{e}")),
                             }

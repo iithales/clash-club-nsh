@@ -277,10 +277,10 @@ async fn lifecycle() -> Result<()> {
             }
         }
     }
-    client.send(Action::Delay(vec!["B".into()]))?;
+    client.send(Action::Delay(1, vec!["B".into()]))?;
     loop {
         match timeout(Duration::from_secs(5), rx.recv()).await? {
-            Some(Event::Delay(node, ms)) => {
+            Some(Event::Delay(1, node, ms)) => {
                 assert_eq!((node.as_str(), ms), ("B", 29));
                 break;
             }

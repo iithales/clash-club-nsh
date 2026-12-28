@@ -51,13 +51,24 @@ gtk4 = "0.11.5"
 nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
 nsh-platform-macos = { version = "=0.10.1", default-features = false, features = ["svg"] }
 objc2 = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "=0.10.1", default-features = false, features = ["svg"] }
 windows-registry = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Networking_WinInet", "Win32_Networking_WinSock", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 semver = "1"

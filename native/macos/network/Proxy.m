@@ -163,6 +163,7 @@ static NSDictionary *update(SCPreferencesRef prefs, NSDictionary *request, BOOL 
         changed |= differs;
     }
     if (request && !next.count && !reconcile) return failure(@"没有可接管的网络服务，请检查现有代理");
+    BOOL allRelinquished = request && reconcile && prior.count && !next.count && excluded.count;
     if (changed) {
         // A crash on either side of Commit must leave enough information to undo
         // both the incoming and outgoing settings, including a PAC mode switch.
@@ -182,6 +183,11 @@ static NSDictionary *update(SCPreferencesRef prefs, NSDictionary *request, BOOL 
         return failure(@"无法重新应用已恢复的代理设置");
     if ((changed || ![next isEqual:prior]) && !saveJournal(next))
         return failure(@"无法更新系统代理恢复记录");
+    if (allRelinquished) {
+        active = nil;
+        relinquished = nil;
+        return failure(@"系统代理已由其他程序修改");
+    }
     active = [request copy];
     relinquished = excluded;
     return @{@"ok":@YES};
@@ -194,14 +200,14 @@ static NSDictionary *run(NSDictionary *request, BOOL reconcile) {
     if (SCPreferencesLock(prefs,false)) {
         result = update(prefs,request,reconcile);
         SCPreferencesUnlock(prefs);
-    } else result = failure(@"系统网络配置忙，请重试");
+    } else result = @{@"error":@"系统网络配置忙，请重试", @"busy":@YES};
     CFRelease(prefs);
     return result;
 }
 
 NSDictionary *ClubProxyRecover(void) {
     if (!active && access(journalPath().fileSystemRepresentation,F_OK) && errno == ENOENT)
-        return @{@"ok":@YES};
+        return @{@"ok":@YES, @"noop":@YES};
     return run(nil,NO);
 }
 

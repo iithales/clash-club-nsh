@@ -35,7 +35,8 @@ pub(super) fn probe_layout(s: State) -> ProbeLayout {
             }
             Widget::Row { children, .. }
             | Widget::Stack { children, .. }
-            | Widget::Card { children, .. } => {
+            | Widget::Card { children, .. }
+            | Widget::Section { children, .. } => {
                 for child in children {
                     visit(s, child, layout);
                 }

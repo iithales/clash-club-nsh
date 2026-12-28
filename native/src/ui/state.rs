@@ -69,9 +69,11 @@ pub(super) enum Panel {
         Arc<activity::ConnectionDetail>,
     ),
     Services,
+    AppUpdate,
     Provider(Provider),
     RuleTools,
     WebDav,
+    McpConnection,
     UserAgent(Option<String>),
     MeshField(u64, crate::config::mesh::Field),
     MeshProxy(u64, Arc<[crate::config::mesh::Target]>),
@@ -81,7 +83,7 @@ pub(super) enum Panel {
 pub(crate) struct State {
     pub client: Stored<Option<Client>>,
     pub page: Signal<Page>,
-    pub(super) card_path: Stored<Vec<Page>>,
+    card_path: Stored<Vec<Page>>,
     pub open: Signal<bool>,
     pub hidden: Signal<bool>,
     pub focus: Signal<bool>,
@@ -98,6 +100,7 @@ pub(crate) struct State {
     pub(super) connection_owner: activity::owners::Selection,
     pub status: Signal<Option<Status>>,
     pub app_update: Signal<UpdateState>,
+    prompted_update: Signal<Option<String>>,
     pub approval: Signal<Option<(u64, String)>>,
     pub offline: Signal<bool>,
     pub busy: Signal<bool>,
@@ -128,6 +131,7 @@ pub(crate) struct State {
     pub expanded: Signal<Option<BTreeSet<String>>>,
     pub show_hidden: Signal<bool>,
     pub testing: Signal<bool>,
+    pub(super) delay_serial: Signal<u64>,
     pub(super) testing_nodes: Signal<DelayProgress>,
     pub rules: Signal<Arc<Vec<Rule>>>,
     pub providers: Signal<Arc<Vec<Provider>>>,
@@ -179,12 +183,13 @@ impl State {
             connection_owner: activity::owners::Selection::new(),
             status: live(None),
             app_update: signal(UpdateState::Idle),
+            prompted_update: signal(None),
             approval: signal(None),
             offline: signal(false),
             busy: signal(false),
             quitting: signal(false),
             notice: signal(None),
-            speed: live(Speed::default()),
+            speed: signal(Speed::default()),
             summary: signal(Summary::default()),
             diagnostics: signal(vec![]),
             plugins: signal(Arc::new(crate::engine::plugins::PluginSnapshot {
@@ -213,6 +218,7 @@ impl State {
             expanded: signal(None),
             show_hidden: signal(false),
             testing: signal(false),
+            delay_serial: signal(0),
             testing_nodes: signal(DelayProgress::default()),
             rules: live(Arc::default()),
             providers: live(Arc::default()),
@@ -234,11 +240,55 @@ impl State {
             tray_speed: signal(false),
         }
     }
+    pub(crate) fn connect_service(self) -> Option<impl FnOnce() + 'static> {
+        if self.client.with(|c| c.is_some()) {
+            return None;
+        }
+        let service = crate::storage::data_dir()
+            .and_then(|root| Client::start(root, crate::storage::assets()?));
+        match service {
+            Ok((client, mut events)) => {
+                // Wait for the login preferences on first launch, but keep manual retries visible.
+                if !self.offline.get_untracked() {
+                    self.open.set(false);
+                }
+                self.offline.set(false);
+                self.notice.set(None);
+                self.client.replace(Some(client));
+                let page = self.visible().then(|| self.page.get_untracked());
+                self.send(self.view_subscription(page));
+                let handle = spawn(async move {
+                    while let Some(event) = events.recv().await {
+                        self.receive(event)
+                    }
+                });
+                Some(move || handle.cancel())
+            }
+            Err(err) => {
+                self.offline.set(true);
+                self.error(format!("{err:#}"));
+                None
+            }
+        }
+    }
+    pub(super) fn retry_service(self) {
+        let _ = self.connect_service();
+    }
     // Normal app quits must finish cleanup before NSH's short termination grace period.
     pub fn quit(self) {
         self.exit(false);
     }
     fn exit(self, restart: bool) {
+        self.exit_with(
+            restart,
+            if restart {
+                "更新已安装，正在重启…"
+            } else {
+                "正在停止内核并保存数据…"
+            },
+        );
+    }
+    fn exit_with(self, restart: bool, notice: &'static str) {
         if self.quitting.get_untracked() {
             return;
         }
@@ -246,11 +296,7 @@ impl State {
         #[cfg(target_os = "macos")]
         self.open.set(false);
         self.busy.set(true);
-        self.notify(if restart {
-            "更新已安装，正在重启…"
-        } else {
-            "正在停止内核并保存数据…"
-        });
+        self.notify(notice);
         let client = self.client.get();
         spawn(async move {
             if let Some(client) = client {
@@ -273,6 +319,10 @@ impl State {
         }
         self.card_path.with(Vec::clear);
         self.show_page(page);
+    }
+
+    pub(super) fn parent_page(self) -> Option<Page> {
+        self.card_path.with(|path| path.last().copied())
     }
 
     pub(super) fn follow_card(self, page: Page) {
@@ -359,8 +409,15 @@ impl State {
     }
 
     pub(super) fn end_test(self) {
+        self.delay_serial.update(|n| *n = n.wrapping_add(1));
         self.testing_nodes.set(DelayProgress::default());
         self.testing.set(false);
+    }
+
+    pub(super) fn test_delays(self, names: Vec<String>) {
+        let serial = self.delay_serial.get_untracked().wrapping_add(1);
+        self.delay_serial.set(serial);
+        self.send(Action::Delay(serial, names));
     }
 
     pub fn send(self, action: Action) {
@@ -369,7 +426,7 @@ impl State {
         }
         if let Some(c) = self.client.get() {
             let testing = match &action {
-                Action::Delay(names) => Some(DelayProgress::new(names)),
+                Action::Delay(serial, names) => Some((*serial, DelayProgress::new(names))),
                 _ => None,
             };
             let intent = feedback::Intent::from_action(self, &action);
@@ -389,7 +446,8 @@ impl State {
             match c.dispatch(action, ticket) {
                 Err(e) => self.error(e.to_string()),
                 Ok(()) => {
-                    if let Some(nodes) = testing {
+                    if let Some((serial, nodes)) = testing {
+                        self.delay_serial.set(serial);
                         self.testing_nodes.set(nodes);
                         self.testing.set(true)
                     }
@@ -421,6 +479,11 @@ impl State {
     pub fn running(self) -> bool {
         self.status
             .with(|s| s.as_ref().is_some_and(|s| s.pid.is_some()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub fn core_authorized(self) -> bool {
+        self.status
+            .with(|s| s.as_ref().is_some_and(|s| s.core_authorized))
     }
     pub fn has_profile(self) -> bool {
         self.config().is_some_and(|c| c.has_profile())
@@ -563,16 +626,30 @@ impl State {
             Event::ThemePreview(plugin) => themes::preview(self, plugin),
             Event::AppUpdate(state) => {
                 if let UpdateState::Available { tag, .. } | UpdateState::Manual { tag, .. } = &state
-                    && self.page.get_untracked() != Page::Settings
-                    && self.panel.with_untracked(Option::is_none)
-                    && self.notice.with_untracked(Option::is_none)
                 {
-                    self.notify(format!("发现新版本 {tag}，请到「应用设置 → 软件更新」查看"));
+                    let skipped = self
+                        .config()
+                        .and_then(|c| c.app["skippedUpdateTag"].as_str().map(str::to_owned))
+                        .is_some_and(|s| s == *tag);
+                    let already = self
+                        .prompted_update
+                        .with_untracked(|last| last.as_deref() == Some(tag.as_str()));
+                    if !skipped && !already {
+                        self.prompted_update.set(Some(tag.clone()));
+                        if self.panel.with_untracked(Option::is_none) {
+                            self.panel.set(Some(Panel::AppUpdate));
+                        } else if self.notice.with_untracked(Option::is_none) {
+                            self.notify(format!(
+                                "发现新版本 {tag}，请到「应用设置 → 软件更新」查看"
+                            ));
+                        }
+                    }
                 }
                 self.app_update.set(state);
             }
             Event::OpenWindow => self.open.set(true),
             Event::RestartApp => self.exit(!cfg!(target_os = "macos")),
+            Event::QuitForElevation => self.exit_with(false, "正在以管理员身份重启…"),
             Event::Approval(request) => {
                 if request.is_some() {
                     self.show();
@@ -607,6 +684,11 @@ impl State {
                         )
                     })
                 });
+                let mode_changed = self.status.with_untracked(|old| {
+                    old.as_ref().is_some_and(|old| {
+                        old.config.control["mode"] != status.config.control["mode"]
+                    })
+                });
                 if self.status.with_untracked(|old| {
                     old.as_ref().is_none_or(|old| {
                         old.config.control["mode"] != status.config.control["mode"]
@@ -617,6 +699,37 @@ impl State {
                     || pid_changed
                 {
                     self.probes.set(themes::Results::default());
+                }
+                if !profile_changed
+                    && !pid_changed
+                    && mode_changed
+                    && self.counts.with_untracked(|c| c.0.is_some())
+                {
+                    let mode = string(&status.config.control, "mode");
+                    let show = self.show_hidden.get_untracked();
+                    let total = self
+                        .groups
+                        .with_untracked(|g| g.visible_groups_in_mode(show, mode).len());
+                    self.counts.update(|counts| counts.0 = Some(total));
+                }
+                if self.preview.delays.with_untracked(|d| {
+                    d.keys().any(|id| {
+                        !status
+                            .config
+                            .items(Kind::Profile)
+                            .iter()
+                            .any(|p| p["id"] == *id)
+                    })
+                }) {
+                    self.preview.delays.update(|d| {
+                        d.retain(|id, _| {
+                            status
+                                .config
+                                .items(Kind::Profile)
+                                .iter()
+                                .any(|p| p["id"] == *id)
+                        });
+                    });
                 }
                 if profile_changed || pid_changed {
                     self.end_test();
@@ -680,10 +793,29 @@ impl State {
                     self.profile_preview.set(report);
                 }
             }
-            Event::Detail(title, text) => self.panel.set(Some(Panel::Detail(title, text))),
+            Event::Detail(title, text) => {
+                if self
+                    .panel
+                    .with_untracked(|p| p.is_none() || matches!(p, Some(Panel::Detail(..))))
+                {
+                    self.panel.set(Some(Panel::Detail(title, text)));
+                }
+            }
             Event::Plugins(snapshot) => self.plugins.set(snapshot),
+            Event::ProfileIcons(icons) => {
+                self.plugins.update(|snap| {
+                    let mut next = (**snap).clone();
+                    next.profile_icons.extend(icons);
+                    *snap = Arc::new(next);
+                });
+            }
             Event::NodePluginResult(result) => {
-                self.panel.set(Some(Panel::NodePluginResult(result)));
+                if self
+                    .panel
+                    .with_untracked(|p| matches!(p, Some(Panel::NodePluginLoading { .. })))
+                {
+                    self.panel.set(Some(Panel::NodePluginResult(result)));
+                }
             }
             Event::MeslChallenge(challenge) => {
                 self.mesl_challenge.set(Some(challenge));
@@ -819,7 +951,14 @@ impl State {
                     self.delays
                         .update(|d| d.retain(|n, _| groups.proxies.contains_key(n)));
                 }
-                let names = groups.visible_groups(self.show_hidden.get_untracked());
+                let mode = self
+                    .status
+                    .with_untracked(|st| {
+                        st.as_ref()
+                            .map(|st| string(&st.config.control, "mode").to_owned())
+                    })
+                    .unwrap_or_default();
+                let names = groups.visible_groups_in_mode(self.show_hidden.get_untracked(), &mode);
                 self.counts.update(|counts| counts.0 = Some(names.len()));
                 if self.expanded.with_untracked(Option::is_none)
                     && let Some(first) = names.first()
@@ -847,26 +986,34 @@ impl State {
                     self.preview.partial.set(partial);
                     self.preview.loaded_id.set(self.preview.id.get_untracked());
                     self.preview.loaded.set(true);
-                    self.preview.finish(None);
+                    self.preview.finish_load(None);
                 }
             }
             Event::ProfileDelay(serial, name, ms) => {
-                if self.preview.serial.get_untracked() == serial {
+                if self.preview.delay_serial.get_untracked() == serial {
                     self.preview.progress.update(|v| {
                         v.pending.remove(&name);
                     });
-                    self.preview.delays.update(|v| {
-                        v.insert(name, ms);
-                    });
+                    let id = self.preview.delay_id.get_untracked();
+                    if !id.is_empty() {
+                        self.preview.delays.update(|v| {
+                            v.entry(id).or_default().insert(name, ms);
+                        });
+                    }
                 }
             }
             Event::ProfileDone(serial, error) => {
-                if self.preview.serial.get_untracked() == serial {
-                    self.preview.finish(error);
+                if self.preview.delay_serial.get_untracked() == serial {
+                    self.preview.finish_delay(error);
+                } else if self.preview.serial.get_untracked() == serial {
+                    self.preview.finish_load(error);
                 }
             }
             Event::Purity(update) => self.purity.receive(update),
-            Event::Delay(name, ms) => {
+            Event::Delay(serial, name, ms) => {
+                if self.delay_serial.get_untracked() != serial {
+                    return;
+                }
                 self.testing_nodes.update(|nodes| {
                     nodes.pending.remove(&name);
                 });
@@ -884,8 +1031,11 @@ impl State {
                     self.delays.update(|d| d.extend(changes));
                 }
             }
-            Event::ResetDelays => self.delays.set(HashMap::new()),
-            Event::DelaysDone => self.end_test(),
+            Event::DelaysDone(serial) => {
+                if self.delay_serial.get_untracked() == serial {
+                    self.end_test();
+                }
+            }
             Event::Usage(report) => self.report.set(report),
             Event::DnsResult(text) => self.dns_result.set(text),
             Event::RefreshFailed(page, message) => {

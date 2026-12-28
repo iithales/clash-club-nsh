@@ -55,5 +55,27 @@
       "library": "libconcord_tsnet.so",
       "librarySha256": "67ac73785f30c662ad1309f70f88d77d709e7708d70058eaa95abaf118c17d0c"
     }
+  },
+  "geo": {
+    "repository": "MetaCubeX/meta-rules-dat",
+    "commit": "4f81db400b04d08fc61fe1c525f1cc432fc00fb7",
+    "files": {
+      "country.mmdb": {
+        "source": "country-lite.mmdb",
+        "sha256": "1f683b49a3ef9e3d23366bd4409076f472878a276688855098af4390b5646fce"
+      },
+      "geoip.metadb": {
+        "source": "geoip.metadb",
+        "sha256": "b81c3e34f5eda4d2c079bb21393bee87e6375c92f090d910709660af250aa503"
+      },
+      "geosite.dat": {
+        "source": "geosite.dat",
+        "sha256": "1539862baf6ba6116a7021f47cc1966da4df3f8422f38fb7d17791e81b7a2cd6"
+      },
+      "ASN.mmdb": {
+        "source": "GeoLite2-ASN.mmdb",
+        "sha256": "397f7c0549849a70463779c0710aa17c098ab705d98d0231f97e4cf4127a88c8"
+      }
+    }
   }
 }

@@ -68,7 +68,7 @@ fn defaults() -> Value {
         "sysProxy":{"enable":false,"mode":"manual"},"mcpEnabled":false,"mcpAllowWrites":false,
         "mcpPort":28765,"appTheme":"system","subscriptionTimeout":30000,"autoStartCore":true,
         "silentStart":false,"loginSystemProxy":false,"loginTun":false,
-        "autoCloseConnection":true,"enableSmartOverride":false,"autoCheckUpdate":false
+        "autoCloseConnection":true,"enableSmartOverride":false,"autoCheckUpdate":true,"skippedUpdateTag":""
     })
 }
 

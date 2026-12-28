@@ -67,6 +67,7 @@ impl Owner {
 pub(in crate::ui) struct Selection {
     by_process: Signal<bool>,
     selected: Signal<Option<Owner>>,
+    icons: Icons,
 }
 
 impl Selection {
@@ -74,6 +75,7 @@ impl Selection {
         Self {
             by_process: signal(false),
             selected: signal(None),
+            icons: stored(HashMap::new()),
         }
     }
 
@@ -274,7 +276,7 @@ fn item(
 
 pub(super) fn panel(s: State) -> View {
     let selection = s.connection_owner;
-    let cache = stored(HashMap::new());
+    let cache = selection.icons;
     let owners = computed(move || {
         s.connections
             .with(|data| groups(data, selection.by_process.get(), selection.selected.get()))

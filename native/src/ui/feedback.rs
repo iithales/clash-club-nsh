@@ -56,6 +56,12 @@ impl Intent {
                 | Change::WireGuard { .. },
             ) => Self::Save,
             A::Change(Change::Settings(p)) if p.get("webdavUrl").is_some() => Self::Save,
+            A::Change(Change::Settings(p))
+                if p.get("mcpPort").is_some()
+                    && matches!(s.panel.get_untracked(), Some(Panel::McpConnection)) =>
+            {
+                Self::Save
+            }
             A::Fetch(Kind::Profile, _) if s.panel.with_untracked(Option::is_none) => {
                 Self::QuickDownload
             }
@@ -85,7 +91,7 @@ impl Intent {
             A::Usage(..) => Self::Load(Page::Traffic),
             A::ViewRoutes => Self::Load(Page::Overview),
             A::Refresh => Self::Load(s.page.get_untracked()),
-            A::Delay(_) => Self::Test,
+            A::Delay(_, _) => Self::Test,
             _ => return None,
         })
     }
@@ -316,6 +322,24 @@ impl State {
         if on && page == Page::Proxy && self.mixed_port().is_none() {
             self.goto(Page::Proxy);
             self.show();
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if on && page == Page::Tun && !self.core_authorized() {
+            self.confirm(
+                "需要管理员权限",
+                "开启虚拟网卡需要管理员权限。确认后将请求 UAC 授权并以管理员身份重新启动应用，重启后自动开启虚拟网卡。",
+                Action::Tun(true),
+            );
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if on && page == Page::Tun && !self.core_authorized() {
+            self.confirm(
+                "需要网络权限",
+                "开启虚拟网卡需要为内核授予网络能力（cap_net_admin）。确认后将弹出系统认证窗口，授权后无需重复输入密码。",
+                Action::Tun(true),
+            );
             return;
         }
         if f.core_pending() {

@@ -16,8 +16,8 @@ import { pathToFileURL } from 'node:url'
 
 const lock = new URL('../../scripts/native-concord.json', import.meta.url)
 
-test('Concord pins each supported target to its archive, core and tsnet SHA-256 values', () => {
-  const { sources, targets } = JSON.parse(readFileSync(lock, 'utf8'))
+test('Concord and Geo assets pin every target and file to SHA-256 values', () => {
+  const { sources, targets, geo } = JSON.parse(readFileSync(lock, 'utf8'))
   assert.equal(sources.desktop.repository, 'concord-net/concord')
   for (const target of [
     'darwin-arm64',
@@ -38,6 +38,12 @@ test('Concord pins each supported target to its archive, core and tsnet SHA-256 
     assert.match(asset.librarySha256, /^[a-f0-9]{64}$/)
     assert.match(asset.sha256, /^[a-f0-9]{64}$/)
     assert.match(asset.binarySha256, /^[a-f0-9]{64}$/)
+  }
+  assert.equal(geo.repository, 'MetaCubeX/meta-rules-dat')
+  assert.match(geo.commit, /^[a-f0-9]{40}$/)
+  for (const file of ['country.mmdb', 'geoip.metadb', 'geosite.dat', 'ASN.mmdb']) {
+    assert.ok(geo.files[file]?.source)
+    assert.match(geo.files[file].sha256, /^[a-f0-9]{64}$/)
   }
 })
 
@@ -66,9 +72,11 @@ test('native setup needs no JS packages and preserves existing assets on failure
   for (const file of cores) writeFileSync(file, payload)
   execFileSync('tar', [win ? '-acf' : '-czf', asset.name, ...cores])
   let binary = readFileSync(asset.name)
+  const payloadHash = createHash('sha256').update(payload).digest('hex')
   asset.sha256 = createHash('sha256').update(binary).digest('hex')
-  asset.binarySha256 = createHash('sha256').update(payload).digest('hex')
-  asset.librarySha256 = asset.binarySha256
+  asset.binarySha256 = payloadHash
+  asset.librarySha256 = payloadHash
+  for (const entry of Object.values(pins.geo.files)) entry.sha256 = payloadHash
   writeFileSync('native-concord.json', JSON.stringify(pins))
   let fail = false
   t.mock.method(console, 'log', () => {})
@@ -116,6 +124,14 @@ test('native setup needs no JS packages and preserves existing assets on failure
   await assert.rejects(import(entry + '?corrupt'), /SHA-256 mismatch for concord-/)
   assert.deepEqual(readdirSync('extra/sidecar').sort(), [...cores].sort())
   assert.equal(readFileSync(join('extra/sidecar', targetFile), 'utf8'), payload)
+
+  binary = readFileSync(asset.name)
+  asset.binarySha256 = payloadHash
+  pins.geo.files['country.mmdb'].sha256 = '0'.repeat(64)
+  writeFileSync('native-concord.json', JSON.stringify(pins))
+  await assert.rejects(import(entry + '?wrong-geo'), /SHA-256 mismatch for country\.mmdb/)
+  assert.equal(readFileSync('extra/files/country.mmdb', 'utf8'), payload)
+  pins.geo.files['country.mmdb'].sha256 = payloadHash
 
   delete asset.sha256
   writeFileSync('native-concord.json', JSON.stringify(pins))

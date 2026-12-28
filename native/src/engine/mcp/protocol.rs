@@ -8,7 +8,7 @@ use hyper::{
     server::conn::http1,
     service::service_fn,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
 use std::{convert::Infallible, time::Duration};
 use subtle::ConstantTimeEq;
@@ -59,7 +59,12 @@ impl Server {
                                     Ok::<_,Infallible>(r)
                                 }
                             });
-                            let conn=http1::Builder::new().keep_alive(false).max_buf_size(32*1024).serve_connection(TokioIo::new(socket),f);
+                            let conn = http1::Builder::new()
+                                .keep_alive(false)
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(Duration::from_secs(5))
+                                .max_buf_size(32 * 1024)
+                                .serve_connection(TokioIo::new(socket), f);
                             let _=timeout(Duration::from_secs(175),conn).await;
                         });
                     }

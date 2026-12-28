@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -32,11 +33,25 @@ bool ClubLaunchedAtLogin(void) {
 // 0 ready, 1 needs approval, 2 missing/unsigned, 3 registration failed,
 // 4 service metadata is not available to SMAppService.
 static BOOL ClubLegacyServiceAvailable(void) {
+    if (!ClubRequirement(@CLUB_NETWORK)) return NO;
     if (access("/Library/PrivilegedHelperTools/" CLUB_NETWORK, X_OK) ||
         access("/Library/LaunchDaemons/" CLUB_NETWORK ".plist", F_OK)) return NO;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions)) return NO;
+    if (posix_spawnattr_init(&attr)) {
+        posix_spawn_file_actions_destroy(&actions);
+        return NO;
+    }
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
     pid_t pid = 0;
     char *const args[] = {"/bin/launchctl", "print", "system/" CLUB_NETWORK, NULL};
-    if (posix_spawn(&pid, args[0], NULL, NULL, args, environ)) return NO;
+    int rc = posix_spawn(&pid, args[0], &actions, &attr, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    if (rc) return NO;
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;

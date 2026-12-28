@@ -2,7 +2,7 @@ use super::*;
 use crate::engine::events::ProfileNode;
 
 pub(super) struct WarmPreview {
-    key: (String, u64),
+    key: (String, u64, Option<String>),
     inspector: Arc<Inspector>,
 }
 
@@ -109,7 +109,7 @@ async fn live_has_all(rpc: &crate::engine::process::rpc::Rpc, names: &[String]) 
 
 async fn warm_inspector(
     cache: &Arc<tokio::sync::Mutex<Option<WarmPreview>>>,
-    key: &(String, u64),
+    key: &(String, u64, Option<String>),
     assets: &std::path::Path,
     config: &Value,
 ) -> Result<Arc<Inspector>> {
@@ -146,7 +146,9 @@ impl Service {
     }
 
     pub(super) async fn profile_nodes(&mut self, serial: u64, id: String, names: Vec<String>) {
-        if let Some(task) = self.preview_job.take() {
+        if !names.is_empty()
+            && let Some(task) = self.preview_job.take()
+        {
             task.abort();
         }
         let Ok((config, nodes, partial)) = self
@@ -162,7 +164,18 @@ impl Service {
             .await;
             return;
         };
-        let key = (id.clone(), self.revision);
+        #[cfg(all(target_os = "macos", not(test)))]
+        let bypass_interface = if self.tun_enabled() {
+            tokio::task::spawn_blocking(crate::engine::network::primary_interface)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        let bypass_interface: Option<String> = None;
+        let key = (id.clone(), self.revision, bypass_interface.clone());
         if names.is_empty() {
             if let Ok(mut guard) = self.preview_cache.try_lock()
                 && guard.as_ref().is_some_and(|w| w.key != key)
@@ -172,15 +185,11 @@ impl Service {
             self.emit(Event::ProfileNodes(serial, nodes, partial)).await;
             return;
         }
-        #[cfg(all(target_os = "macos", not(test)))]
-        let bypass_interface = self
-            .tun_enabled()
-            .then(crate::engine::network::primary_interface)
-            .flatten();
-        #[cfg(not(all(target_os = "macos", not(test))))]
-        let bypass_interface: Option<String> = None;
-        let runtime_config =
-            preview_runtime_config(config, &self.catalog.control, bypass_interface.as_deref());
+        let runtime_config = preview_runtime_config(
+            config,
+            &effective_control(&self.catalog.control, self.tun_override),
+            bypass_interface.as_deref(),
+        );
         let live_rpc = (id == self.catalog.current())
             .then_some(self.process.as_ref())
             .flatten()

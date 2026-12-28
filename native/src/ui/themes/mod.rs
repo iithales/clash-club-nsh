@@ -342,13 +342,12 @@ pub(super) fn preview(s: State, plugin: Arc<Plugin>) {
     s.goto(page);
 }
 
-pub(super) fn settings_link(s: State, page: Page) -> View {
-    pages::link_card(s, page)
-}
-
 pub(super) fn classic_settings(s: State) -> View {
     s.themes.current(|current| {
-        scrolled(stack().child(section("主题配色").child(color_picker(s, current))))
+        scrolled(stack().child(settings::list::group(
+            "主题配色",
+            color_picker(s, current).py(px(14.)),
+        )))
     })
 }
 

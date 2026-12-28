@@ -40,6 +40,8 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
         Panel::MeshField(_, field) => (field.title().into(), 510., 275.),
         Panel::MeshProxy(..) => ("前置代理".into(), 560., 590.),
         Panel::WebDav => ("WebDAV 设置".into(), 620., 540.),
+        Panel::McpConnection => ("MCP 连接设置".into(), 500., 346.),
+        Panel::AppUpdate => ("软件更新".into(), 580., 480.),
         Panel::UserAgent(id) => (
             if id.is_some() {
                 "编辑 User-Agent"
@@ -233,7 +235,7 @@ fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
                 Document::Runtime => "运行配置",
             };
             if editor.document == Document::Runtime {
-                return detail(s, title.into(), editor.text, view());
+                return detail(s, title.into(), s.draft.get_untracked(), view());
             }
             let hint = match &editor.document {
                 Document::Control => {
@@ -262,9 +264,11 @@ fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
                 };
                 actions = actions.child(button("导出覆写", move || {
                     let text = s.draft.get_untracked();
-                    library::save_as(s, filename, move |path| match std::fs::write(path, text) {
-                        Ok(()) => s.notify("已导出覆写"),
-                        Err(e) => s.error(format!("导出覆写失败：{e}")),
+                    library::save_as(s, filename, move |path| {
+                        match crate::storage::export_new(&path, text.as_bytes()) {
+                            Ok(()) => s.notify("已导出覆写"),
+                            Err(e) => s.error(format!("导出覆写失败：{e}")),
+                        }
                     });
                 }));
             }
@@ -313,11 +317,27 @@ fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
                 Action::Restore => "恢复并替换配置",
                 Action::Upload => "覆盖远程备份",
                 Action::Import(_) => "导入并替换配置",
-                Action::Change(Change::Settings(p)) if p.get("mcpAutoApprove").is_some() => {
+                Action::Change(Change::Settings(p)) if p["mcpAutoApprove"] == true => {
                     "允许免确认写入"
                 }
                 Action::Change(Change::Settings(_)) => "允许本机操作",
-                Action::Change(Change::Remove(..)) => "删除并切换订阅",
+                Action::Change(Change::Remove(kind, _)) => {
+                    if *kind == Kind::Profile
+                        && s.config()
+                            .is_some_and(|c| c.items(Kind::Profile).len() <= 1)
+                    {
+                        "删除并停止内核"
+                    } else {
+                        "删除并切换订阅"
+                    }
+                }
+                Action::Tun(true) => {
+                    if cfg!(target_os = "windows") {
+                        "以管理员身份重启"
+                    } else {
+                        "授予权限并开启"
+                    }
+                }
                 _ => "继续",
             };
             let destructive_action = matches!(
@@ -382,9 +402,11 @@ fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
             rule_edits::connection_panel(s, book, connection)
         }
         Panel::Services => themes::service_panel(s),
+        Panel::AppUpdate => settings::update_modal(s),
         Panel::Provider(p) => activity::provider(s, p),
         Panel::RuleTools => activity::rule_tools(s),
         Panel::WebDav => webdav(s),
+        Panel::McpConnection => mcp::editor(s),
         Panel::WireGuard => wg(s),
     }
 }
@@ -406,20 +428,31 @@ fn detail(s: State, title: String, body: String, action: View) -> View {
                 }
             });
         })),
-        view().flex_1().gap_2().child(secondary("只读")).child(
-            view().flex_1().bg(surface()).p_3().rounded(px(12.)).child(
-                nsh_base::input()
-                    .multiline(true)
-                    .label("详细内容")
-                    .readonly(true)
-                    .value(move || value.get())
+        view()
+            .flex_1()
+            .min_h(px(0.))
+            .gap_2()
+            .child(secondary("只读"))
+            .child(
+                view()
                     .flex_1()
-                    .w_full()
-                    .text_size(px(13.))
-                    .text_color(ink())
-                    .font_family("monospace"),
+                    .min_h(px(0.))
+                    .bg(surface())
+                    .p_3()
+                    .rounded(px(12.))
+                    .child(
+                        nsh_base::input()
+                            .multiline(true)
+                            .label("详细内容")
+                            .readonly(true)
+                            .value(move || value.get())
+                            .flex_1()
+                            .w_full()
+                            .text_size(px(13.))
+                            .text_color(ink())
+                            .font_family("monospace"),
+                    ),
             ),
-        ),
     )
 }
 
@@ -1014,12 +1047,14 @@ fn webdav(s: State) -> View {
     let dir = field_value("webdavDir");
     let user = field_value("webdavUsername");
     let password = field_value("webdavPassword");
+    let passphrase = field_value("webdavPassphrase");
     content(s,"WebDAV 设置",submit(s,"保存",move||s.change(Change::Settings(json!({
-        "webdavUrl":url.get_untracked(),"webdavDir":dir.get_untracked(),"webdavUsername":user.get_untracked(),"webdavPassword":password.get_untracked()
+        "webdavUrl":url.get_untracked(),"webdavDir":dir.get_untracked(),"webdavUsername":user.get_untracked(),"webdavPassword":password.get_untracked(),"webdavPassphrase":passphrase.get_untracked()
     })))),scrolled(stack().child(card()
         .child(field("服务器","https://…",url,false)).child(field("备份目录","clash-party",dir,false))
         .child(field("用户名","用户名",user,false)).child(field("密码","应用专用密码",password,true))
-        .child(secondary("连接信息保存在本机私有配置目录。上传的 ZIP 包含订阅地址和节点配置，请使用受信任的 WebDAV 服务。")))))
+        .child(field("备份加密口令（可选）","留空则不加密，填写后上传时使用 age 加密",passphrase,true))
+        .child(secondary("连接信息和加密口令仅保存在本机私有配置目录，不会写入备份文件。填写加密口令后，上传到 WebDAV 的备份会先经 age 加密。")))))
 }
 
 fn revealable_url_field(s: State, value: Signal<String>, auto_focus: bool) -> View {

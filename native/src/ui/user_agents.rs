@@ -18,75 +18,88 @@ fn name(app: &Value, id: &str) -> String {
 }
 
 pub(super) fn settings(s: State) -> View {
+    use settings::list::{self, Badge};
     let expanded = signal(false);
-    section("订阅下载")
-        .child(setting(
+    let preset = secondary(move || {
+        s.config()
+            .map_or_else(String::new, |c| name(&c.app, user_agent::selected(&c.app)))
+    })
+    .max_w(px(230.))
+    .truncate();
+    let toggle = list::action("管理 User-Agent", move || {
+        transitions::disclosure();
+        expanded.update(|v| *v = !*v)
+    })
+    .accessibility_state(move || nsh_core::AccessibilityState {
+        expanded: Some(expanded.get()),
+        ..Default::default()
+    })
+    .child(list::entry(
+        Badge::Teal.icon("M12 3v12M7 10l5 5 5-5M4 14v5q0 2 2 2h12q2 0 2-2v-5"),
+        list::item(
             "默认 User-Agent",
-            "单个订阅可覆盖此设置",
-            row()
-                .child(secondary(move || {
-                    s.config()
-                        .map_or_else(String::new, |c| name(&c.app, user_agent::selected(&c.app)))
-                }))
-                .child(disclosure(
-                    "管理 User-Agent",
-                    move || expanded.get(),
-                    move || expanded.update(|open| *open = !*open),
-                )),
-        ))
-        .child(when(
-            move || expanded.get(),
-            move || {
-                dynamic(move || {
-                    let Some(c) = s.config() else { return view() };
-                    let pick = |id: &str, title: &str| {
-                        let key = stored(id.to_owned());
-                        chip(
-                            title,
-                            move || {
-                                s.config().is_some_and(|c| {
-                                    key.with(|id| user_agent::selected(&c.app) == id)
+            "用于订阅下载，单个订阅可覆盖此设置",
+            row().child(preset).child(
+                list::chevron()
+                    .rotate(move || deg(if expanded.get() { 90. } else { 0. }))
+                    .transition_transform()
+                    .duration(185.)
+                    .ease_out(),
+            ),
+        ),
+    ));
+    view().child(toggle).child(when(
+        move || expanded.get(),
+        move || {
+            dynamic(move || {
+                let Some(c) = s.config() else { return view() };
+                let pick = |id: &str, title: &str| {
+                    let key = stored(id.to_owned());
+                    chip(
+                        title,
+                        move || {
+                            s.config()
+                                .is_some_and(|c| key.with(|id| user_agent::selected(&c.app) == id))
+                        },
+                        move || s.change(Change::Settings(json!({"userAgentPreset":key.get()}))),
+                    )
+                };
+                let mut built_ins = row()
+                    .flex_wrap()
+                    .child(pick("auto", "自动（Clash Party）"))
+                    .children(user_agent::BUILT_INS.map(|(id, name)| pick(id, name)));
+                if !string(&c.app, "userAgent").is_empty() {
+                    built_ins = built_ins.child(pick("legacy", "原有自定义值"));
+                }
+                view()
+                    .gap_3()
+                    .pb(px(14.))
+                    .child(list::icon_separator())
+                    .child(built_ins)
+                    .children(user_agent::saved(&c.app).iter().map(|entry| {
+                        let id = string(entry, "id").to_owned();
+                        let name = string(entry, "name");
+                        row()
+                            .flex_wrap()
+                            .child(pick(&id, name))
+                            .child(
+                                secondary(string(entry, "value").to_owned())
+                                    .flex_1()
+                                    .truncate(),
+                            )
+                            .child(
+                                button("编辑", move || {
+                                    s.panel.set(Some(Panel::UserAgent(Some(id.clone()))))
                                 })
-                            },
-                            move || {
-                                s.change(Change::Settings(json!({"userAgentPreset":key.get()})))
-                            },
-                        )
-                    };
-                    let mut built_ins = row()
-                        .flex_wrap()
-                        .child(pick("auto", "自动（Clash Party）"))
-                        .children(user_agent::BUILT_INS.map(|(id, name)| pick(id, name)));
-                    if !string(&c.app, "userAgent").is_empty() {
-                        built_ins = built_ins.child(pick("legacy", "原有自定义值"));
-                    }
-                    view()
-                        .gap_3()
-                        .child(built_ins)
-                        .children(user_agent::saved(&c.app).iter().map(|entry| {
-                            let id = string(entry, "id").to_owned();
-                            let name = string(entry, "name");
-                            row()
-                                .flex_wrap()
-                                .child(pick(&id, name))
-                                .child(
-                                    secondary(string(entry, "value").to_owned())
-                                        .flex_1()
-                                        .truncate(),
-                                )
-                                .child(
-                                    button("编辑", move || {
-                                        s.panel.set(Some(Panel::UserAgent(Some(id.clone()))))
-                                    })
-                                    .label(format!("编辑 User-Agent {name}")),
-                                )
-                        }))
-                        .child(row().child(button("新增 User-Agent", move || {
-                            s.panel.set(Some(Panel::UserAgent(None)))
-                        })))
-                })
-            },
-        ))
+                                .label(format!("编辑 User-Agent {name}")),
+                            )
+                    }))
+                    .child(row().child(button("新增 User-Agent", move || {
+                        s.panel.set(Some(Panel::UserAgent(None)))
+                    })))
+            })
+        },
+    ))
 }
 
 pub(super) fn editor(s: State, id: Option<String>) -> View {

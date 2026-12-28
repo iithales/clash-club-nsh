@@ -156,7 +156,7 @@ fn route(s: State, group: &str, name: &str, current: Memo<String>, busy: Memo<bo
             .text_size(|| scaled(0.016, 16., 25.)),
     );
     let speed = control(format!("测速 {group} · {name}"), move || {
-        s.send(Action::Delay(vec![test.clone()]))
+        s.test_delays(vec![test.clone()])
     })
     .h_full()
     .px(px(10.))

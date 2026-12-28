@@ -118,6 +118,10 @@ globalThis.compileTheme = function (source, defaultSettings) {
   let calls = 0
   let plugin
   const stringify = JSON.stringify
+  const parseJson = JSON.parse
+  const objectEntries = Object.entries
+  const objectFromEntries = Object.fromEntries
+  const isArray = Array.isArray
   new Function('defineTheme', '"use strict";\n' + source)((spec) => {
     calls++
     plugin = spec
@@ -128,17 +132,17 @@ globalThis.compileTheme = function (source, defaultSettings) {
   const { dashboard, shell, nodes, pages, settingsPage, ...data } = plugin
   if (settingsPage !== undefined) {
     if (typeof settingsPage !== 'function') throw new Error('settingsPage 需要是函数')
-    const items = settingsPage(JSON.parse(defaultSettings))
-    if (!Array.isArray(items)) throw new Error('settingsPage 需要返回设置项列表')
+    const items = settingsPage(parseJson(defaultSettings))
+    if (!isArray(items)) throw new Error('settingsPage 需要返回设置项列表')
     data.settingsPage = items
   }
   data.chart = api.plot(data.chart)
   if (pages !== undefined) {
-    if (!pages || typeof pages !== 'object' || Array.isArray(pages)) {
+    if (!pages || typeof pages !== 'object' || isArray(pages)) {
       throw new Error('pages 需要是按页面 ID 索引的对象')
     }
-    data.pages = Object.fromEntries(
-      Object.entries(pages).map(([id, { render, ...info }]) => [
+    data.pages = objectFromEntries(
+      objectEntries(pages).map(([id, { render, ...info }]) => [
         id,
         { ...info, layouts: api.responsive(render) }
       ])

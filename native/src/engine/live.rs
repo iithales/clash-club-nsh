@@ -184,10 +184,13 @@ pub(super) struct Live {
     pub interruptions: u64,
     pub audit_pending: bool,
     next_audit: Instant,
+    next_resync: Instant,
+    resync_backoff: Duration,
 }
 
 impl Live {
     pub async fn start(rpc: Rpc, mut db: Option<&mut Recorder>, details: bool) -> Result<Self> {
+        let now_instant = Instant::now();
         let mut live = Self {
             rpc,
             feed: None,
@@ -202,7 +205,9 @@ impl Live {
             last_end: String::new(),
             interruptions: 0,
             audit_pending: false,
-            next_audit: Instant::now() + Duration::from_secs(5),
+            next_audit: now_instant + Duration::from_secs(5),
+            next_resync: now_instant,
+            resync_backoff: Duration::from_secs(1),
         };
         let result = async {
             if let Some(db) = db.as_deref_mut() {
@@ -234,6 +239,8 @@ impl Live {
         self.feed = Some(feed);
         self.restore_pending = false;
         self.dirty = self.details;
+        self.resync_backoff = Duration::from_secs(1);
+        self.next_resync = Instant::now();
         Ok(())
     }
 
@@ -416,11 +423,21 @@ impl Live {
     }
 
     pub async fn check(&mut self, mut db: Option<&mut Recorder>) -> Result<()> {
-        if !self.connected() {
-            let _ = self.resync(db.as_deref_mut()).await;
+        let now_instant = Instant::now();
+        if !self.connected()
+            && now_instant >= self.next_resync
+            && self.resync(db.as_deref_mut()).await.is_err()
+        {
+            self.next_resync = Instant::now() + self.resync_backoff;
+            self.resync_backoff = (self.resync_backoff * 2).min(Duration::from_secs(30));
         }
-        if self.restore_pending && self.connected() {
-            let _ = self.restore_details().await;
+        if self.restore_pending && self.connected() && Instant::now() >= self.next_resync {
+            if self.restore_details().await.is_err() {
+                self.next_resync = Instant::now() + self.resync_backoff;
+                self.resync_backoff = (self.resync_backoff * 2).min(Duration::from_secs(30));
+            } else {
+                self.resync_backoff = Duration::from_secs(1);
+            }
         }
         if self.record
             && let Some(db) = db

@@ -2,6 +2,9 @@
 #import <SystemConfiguration/SystemConfiguration.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <errno.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/if_utun.h>
@@ -333,6 +336,32 @@ static NSDictionary *resolver(NSArray *dns) {
     return @{@"ServerAddresses":dns, @"SupplementalMatchDomains":@[@""], @"SupplementalMatchOrders":@[@1]};
 }
 
+extern char **environ;
+
+static void flushDNSCacheAsync(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        posix_spawn_file_actions_t actions;
+        posix_spawnattr_t attr;
+        if (posix_spawn_file_actions_init(&actions)) return;
+        if (posix_spawnattr_init(&attr)) {
+            posix_spawn_file_actions_destroy(&actions);
+            return;
+        }
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        pid_t pid = 0;
+        char *const args[] = {"/usr/bin/dscacheutil", "-flushcache", NULL};
+        int rc = posix_spawn(&pid, args[0], &actions, &attr, args, environ);
+        posix_spawn_file_actions_destroy(&actions);
+        posix_spawnattr_destroy(&attr);
+        if (!rc) {
+            int status = 0;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+    });
+}
+
 static NSDictionary *syncDNS(void) {
     if (!servers.count) return @{@"ok":@YES};
     NSDictionary *value = resolver(servers);
@@ -347,6 +376,7 @@ static NSDictionary *syncDNS(void) {
     if (!dnsStore || !SCDynamicStoreAddTemporaryValue(dnsStore, (__bridge CFStringRef)dnsKey,
                                                      (__bridge CFDictionaryRef)value))
         return failure(@"无法注册虚拟网卡 DNS");
+    flushDNSCacheAsync();
     return @{@"ok":@YES};
 }
 
@@ -392,9 +422,11 @@ NSDictionary *ClubTunActivate(void) {
 
 NSDictionary *ClubTunClose(void) {
     active = NO;
+    BOOL hadDNS = dnsStore != NULL;
     if (dnsStore) CFRelease(dnsStore);
     dnsStore = NULL;
     dnsKey = nil;
+    if (hadDNS) flushDNSCacheAsync();
     NSDictionary *result = @{@"ok":@YES};
     if (deviceFD >= 0) {
         if (if_nametoindex(deviceName.UTF8String) == deviceIndex) result = syncRoutes(NO);

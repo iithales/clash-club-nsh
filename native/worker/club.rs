@@ -2,11 +2,13 @@
 // the resolved network plan, never a profile, subscription or filesystem path.
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use concord_tun::route::{IfaceInfo, Os, Step, plan_desktop};
-use concord_tun::{StartError, StartStep, TunOptions};
+use concord_tun::{SelfExclusion, StartError, StartStep, TunOptions};
 use serde_json::{Value, json};
 
 #[cfg(not(test))]
@@ -14,6 +16,7 @@ unsafe extern "C" {
     fn ClubNetworkRequest(json: *const c_char, out_fd: *mut c_int) -> *mut c_char;
     fn ClubNetworkSetDisconnectHandler(callback: extern "C" fn());
     fn free(ptr: *mut c_void);
+    fn _exit(status: c_int) -> !;
 }
 
 #[cfg(test)]
@@ -28,6 +31,9 @@ mod isolated {
     pub(super) fn free(_: *mut c_void) {
         unreachable!()
     }
+    pub(super) unsafe fn _exit(_: c_int) -> ! {
+        unreachable!()
+    }
 }
 #[cfg(test)]
 use isolated::*;
@@ -37,12 +43,13 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 extern "C" fn disconnected() {
     if ACTIVE.load(Ordering::Acquire) {
         // A descriptor without its route owner is no longer a healthy TUN.
-        // Let the existing supervisor reapply the entire generation.
-        std::process::exit(75);
+        // Use _exit to avoid running C/C++ destructors concurrently with live
+        // Tokio and Go tsnet threads; the supervisor reapplies the generation.
+        unsafe { _exit(75) };
     }
 }
 
-fn plan(options: &TunOptions) -> Value {
+fn plan(options: &TunOptions) -> (Value, Vec<IpAddr>) {
     let address: Vec<_> = options
         .inet4_address
         .iter()
@@ -56,7 +63,7 @@ fn plan(options: &TunOptions) -> Value {
         name: String::new(),
         index: 0,
     };
-    let plan = plan_desktop(Os::MacOs, options, &iface);
+    let plan = plan_desktop(Os::Mac, options, &iface);
     for warning in plan.warnings {
         tracing::warn!("{warning}");
     }
@@ -67,17 +74,17 @@ fn plan(options: &TunOptions) -> Value {
             _ => {}
         }
     }
+    let mtu = options.mtu.clamp(576, 65535);
     let mut request =
-        json!({"op":"tun.open", "mtu":options.mtu, "address":address, "routes":routes, "dns":dns});
+        json!({"op":"tun.open", "mtu":mtu, "address":address, "routes":routes, "dns":dns});
     if let Some(device) = options.device.as_deref()
         && let Some(unit) = device.strip_prefix("utun")
-        && !unit.is_empty()
-        && unit.bytes().all(|c| c.is_ascii_digit())
+        && (unit == "0" || (!unit.starts_with('0') && unit.parse::<u16>().is_ok()))
         && let Some(fields) = request.as_object_mut()
     {
         fields.insert("device".into(), json!(device));
     }
-    request
+    (request, dns)
 }
 
 fn request(message: Value) -> io::Result<Option<OwnedFd>> {
@@ -107,7 +114,11 @@ fn request(message: Value) -> io::Result<Option<OwnedFd>> {
     Ok(fd)
 }
 
-pub(super) struct Lease;
+pub(super) struct Lease {
+    dns: Vec<IpAddr>,
+    exclusion: Arc<dyn SelfExclusion>,
+    activated: bool,
+}
 
 fn failure(step: StartStep, error: io::Error) -> StartError {
     StartError {
@@ -118,14 +129,20 @@ fn failure(step: StartStep, error: io::Error) -> StartError {
 }
 
 impl Lease {
-    pub(super) async fn open(options: &TunOptions) -> Result<(Self, OwnedFd), StartError> {
-        let message = plan(options);
+    pub(super) async fn open(
+        options: &TunOptions,
+        exclusion: Arc<dyn SelfExclusion>,
+    ) -> Result<(Self, OwnedFd), StartError> {
+        let (message, dns) = plan(options);
         tokio::task::spawn_blocking(move || {
             // SAFETY: this callback has static lifetime and never unwinds.
             unsafe { ClubNetworkSetDisconnectHandler(disconnected) };
             let fd = request(message)?;
-            ACTIVE.store(true, Ordering::Release);
-            let lease = Lease;
+            let lease = Lease {
+                dns,
+                exclusion,
+                activated: false,
+            };
             Ok((
                 lease,
                 fd.ok_or_else(|| io::Error::other("missing utun descriptor"))?,
@@ -137,15 +154,18 @@ impl Lease {
         .map_err(|err| failure(StartStep::Device, err))
     }
 
-    pub(super) async fn activate(self) -> Result<Self, StartError> {
-        tokio::task::spawn_blocking(move || {
-            request(json!({"op":"tun.activate"}))?;
-            Ok(self)
-        })
-        .await
-        .map_err(io::Error::other)
-        .and_then(|result| result)
-        .map_err(|err| failure(StartStep::Routes, err))
+    pub(super) async fn activate(&mut self) -> Result<(), StartError> {
+        tokio::task::spawn_blocking(|| request(json!({"op":"tun.activate"})))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(|err| failure(StartStep::Routes, err))?;
+        ACTIVE.store(true, Ordering::Release);
+        self.activated = true;
+        if !self.dns.is_empty() {
+            self.exclusion.dns_published(&self.dns);
+        }
+        Ok(())
     }
 
     pub(super) async fn release(self) {
@@ -156,6 +176,9 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         ACTIVE.store(false, Ordering::Release);
+        if self.activated && !self.dns.is_empty() {
+            self.exclusion.dns_published(&[]);
+        }
         if let Err(error) = request(json!({"op":"tun.close"})) {
             tracing::error!("network service could not release TUN: {error}");
         }
@@ -178,19 +201,24 @@ mod tests {
             route_exclude_address: Prefix::parse("10.0.0.0/9").into_iter().collect(),
             ..Default::default()
         };
+        let (req, dns) = plan(&options);
         assert_eq!(
-            plan(&options),
+            req,
             json!({
                 "op":"tun.open","device":"utun1500","mtu":1500,"address":["198.18.0.1/30"],
                 "routes":["10.128.0.0/9","198.18.0.0/30"],"dns":["198.18.0.2"]
             })
         );
-        options.device = Some("not-a-utun".into());
+        assert_eq!(dns, vec!["198.18.0.2".parse::<IpAddr>().unwrap()]);
+        options.device = Some("utun01".into());
+        options.mtu = 100;
         options.auto_route = false;
         options.route_address.clear();
-        let request = plan(&options);
+        let (request, dns) = plan(&options);
         assert!(request.get("device").is_none());
+        assert_eq!(request.get("mtu"), Some(&json!(576)));
         assert_eq!(request.get("dns"), Some(&json!([])));
         assert_eq!(request.get("routes"), Some(&json!([])));
+        assert!(dns.is_empty());
     }
 }

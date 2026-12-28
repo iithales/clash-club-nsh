@@ -7,10 +7,24 @@
 #import <Network/Network.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 
+static bool isVirtualInterfaceName(const char *name) {
+    if (!name || !name[0]) return true;
+    static const char *const prefixes[] = {
+        "utun", "lo", "feth", "bridge", "awdl", "llw", "anpi", "ap",
+        "ipsec", "ppp", "gif", "stf", "vmenet", "vmnet", "tap", "tun", "nan",
+    };
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        size_t len = strlen(prefixes[i]);
+        if (strncmp(name, prefixes[i], len) == 0) return true;
+    }
+    return false;
+}
+
 static NSArray<NSString *> *interfaceAddresses(NSSet<NSString *> *names) {
-    NSMutableArray<NSString *> *addrs = [NSMutableArray array];
+    NSMutableSet<NSString *> *v4 = [NSMutableSet set];
+    NSMutableSet<NSString *> *v6 = [NSMutableSet set];
     struct ifaddrs *list = NULL;
-    if (getifaddrs(&list) != 0) return addrs;
+    if (getifaddrs(&list) != 0) return @[];
     for (struct ifaddrs *cur = list; cur; cur = cur->ifa_next) {
         if (!cur->ifa_name || !cur->ifa_addr) continue;
         NSString *name = [NSString stringWithUTF8String:cur->ifa_name];
@@ -24,44 +38,74 @@ static NSArray<NSString *> *interfaceAddresses(NSSet<NSString *> *names) {
         if (inet_ntop(family, src, buf, sizeof(buf))) {
             // Skip link-local addresses to avoid noise on transient interface churn.
             if (strncmp(buf, "fe80:", 5) == 0 || strncmp(buf, "169.254.", 8) == 0) continue;
-            [addrs addObject:[NSString stringWithFormat:@"a=%@:%s", name, buf]];
+            NSString *entry = [NSString stringWithFormat:@"a=%@:%s", name, buf];
+            if (family == AF_INET) {
+                [v4 addObject:entry];
+            } else {
+                [v6 addObject:entry];
+            }
         }
     }
     freeifaddrs(list);
-    [addrs sortUsingSelector:@selector(compare:)];
-    return addrs;
+    // Prefer IPv4 addresses when present so periodic IPv6 privacy address
+    // rotations do not trigger false physical network resets.
+    NSSet<NSString *> *chosen = v4.count ? v4 : v6;
+    return [chosen.allObjects sortedArrayUsingSelector:@selector(compare:)];
+}
+
+static NSString *physicalRouter(NSSet<NSString *> *ifaces) {
+    if (!ifaces.count) return nil;
+    SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("ClubNetworkRouter"), NULL, NULL);
+    if (!store) return nil;
+    NSString *router = nil;
+    for (NSString *key in @[@"State:/Network/Global/IPv4", @"State:/Network/Global/IPv6"]) {
+        NSDictionary *info = CFBridgingRelease(SCDynamicStoreCopyValue(store, (__bridge CFStringRef)key));
+        NSString *iface = info[@"PrimaryInterface"];
+        NSString *gw = info[@"Router"];
+        if ([iface isKindOfClass:NSString.class] && [ifaces containsObject:iface] &&
+            [gw isKindOfClass:NSString.class] && gw.length) {
+            router = [NSString stringWithFormat:@"r=%@:%@", iface, gw];
+            break;
+        }
+    }
+    CFRelease(store);
+    return router;
 }
 
 static NSString *physicalPathSignature(nw_path_t path) {
     nw_path_status_t status = nw_path_get_status(path);
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    NSMutableSet<NSString *> *ifaces = [NSMutableSet set];
+    NSMutableOrderedSet<NSString *> *orderedIfaces = [NSMutableOrderedSet orderedSet];
     [parts addObject:[NSString stringWithFormat:@"s=%d", (int)status]];
     nw_path_enumerate_interfaces(path, ^bool(nw_interface_t iface) {
-        if (nw_interface_get_type(iface) == nw_interface_type_loopback) return true;
-        const char *name = nw_interface_get_name(iface);
-        if (!name || strncmp(name, "utun", 4) == 0) return true;
-        [ifaces addObject:[NSString stringWithUTF8String:name]];
-        [parts addObject:[NSString stringWithFormat:@"i=%u:%s", nw_interface_get_index(iface), name]];
-        return true;
-    });
-    if (ifaces.count) {
-        [parts addObjectsFromArray:interfaceAddresses(ifaces)];
-    }
-    nw_path_enumerate_gateways(path, ^bool(nw_endpoint_t gw) {
-        const char *desc = nw_endpoint_copy_address_string(gw);
-        if (desc) {
-            [parts addObject:[NSString stringWithFormat:@"g=%s", desc]];
-            free((void *)desc);
+        nw_interface_type_t type = nw_interface_get_type(iface);
+        if (type != nw_interface_type_wifi &&
+            type != nw_interface_type_wired &&
+            type != nw_interface_type_cellular) {
+            return true;
         }
+        const char *name = nw_interface_get_name(iface);
+        if (isVirtualInterfaceName(name)) return true;
+        [orderedIfaces addObject:[NSString stringWithUTF8String:name]];
         return true;
     });
+    for (NSString *name in orderedIfaces) {
+        [parts addObject:[NSString stringWithFormat:@"i=%@", name]];
+    }
+    if (orderedIfaces.count) {
+        NSSet<NSString *> *ifaceSet = orderedIfaces.set;
+        [parts addObjectsFromArray:interfaceAddresses(ifaceSet)];
+        NSString *router = physicalRouter(ifaceSet);
+        if (router) [parts addObject:router];
+    }
     return [parts componentsJoinedByString:@"|"];
 }
 
 static atomic_bool pathChangedFlag;
 static atomic_bool linkChangedFlag;
 static io_connect_t powerRoot;
+static NSString *lastSatisfiedPath;
+static BOOL sawUnsatisfiedPath;
 
 static void powerCallback(void *ctx, io_service_t service, natural_t type, void *arg) {
     (void)ctx;
@@ -69,6 +113,10 @@ static void powerCallback(void *ctx, io_service_t service, natural_t type, void 
     if (type == kIOMessageCanSystemSleep || type == kIOMessageSystemWillSleep) {
         IOAllowPowerChange(powerRoot, (long)arg);
     } else if (type == kIOMessageSystemHasPoweredOn) {
+        // Clear cached signature on pathQueue so a Wi-Fi re-association returning
+        // the same IP after wake still notifies Concord once satisfied.
+        lastSatisfiedPath = nil;
+        sawUnsatisfiedPath = YES;
         atomic_store(&pathChangedFlag, true);
         atomic_store(&linkChangedFlag, true);
     }
@@ -83,15 +131,18 @@ static void ensureNetworkMonitors(void) {
         dispatch_queue_t pathQueue = dispatch_queue_create(CLUB_NETWORK ".path", NULL);
         monitor = nw_path_monitor_create();
         nw_path_monitor_set_queue(monitor, pathQueue);
-        __block NSString *lastSatisfied = nil;
         nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
-            if (nw_path_get_status(path) != nw_path_status_satisfied) return;
+            if (nw_path_get_status(path) != nw_path_status_satisfied) {
+                sawUnsatisfiedPath = YES;
+                return;
+            }
             NSString *sig = physicalPathSignature(path);
-            if (lastSatisfied && ![lastSatisfied isEqualToString:sig]) {
+            if (sawUnsatisfiedPath || (lastSatisfiedPath && ![lastSatisfiedPath isEqualToString:sig])) {
                 atomic_store(&pathChangedFlag, true);
                 atomic_store(&linkChangedFlag, true);
             }
-            lastSatisfied = sig;
+            sawUnsatisfiedPath = NO;
+            lastSatisfiedPath = sig;
         });
         nw_path_monitor_start(monitor);
 
@@ -161,7 +212,9 @@ char *ClubNetworkRequest(const char *json, int *outFD) {
                 NSString *requirement = ClubRequirement(@CLUB_NETWORK);
                 if (!requirement) return;
                 channel = xpc_connection_create_mach_service(CLUB_NETWORK, NULL, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
-                if (!channel || xpc_connection_set_peer_code_signing_requirement(channel, requirement.UTF8String)) {
+                if (!channel) return;
+                if (xpc_connection_set_peer_code_signing_requirement(channel, requirement.UTF8String)) {
+                    xpc_connection_cancel(channel);
                     channel = nil;
                     return;
                 }

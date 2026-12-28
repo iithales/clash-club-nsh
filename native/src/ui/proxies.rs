@@ -75,7 +75,14 @@ fn display_menu(s: State) -> View {
                 let show = !s.show_hidden.get_untracked();
                 s.show_hidden.set(show);
                 if s.has_profile() {
-                    let total = s.groups.with_untracked(|p| p.visible_groups(show).len());
+                    let mode = if s.mode_is("global") {
+                        "global"
+                    } else {
+                        "rule"
+                    };
+                    let total = s
+                        .groups
+                        .with_untracked(|p| p.visible_groups_in_mode(show, mode).len());
                     s.counts.update(|counts| counts.0 = Some(total));
                 }
             },
@@ -290,7 +297,12 @@ impl Layout {
             let mut rows = vec![];
             let global = s.filter.get().trim().to_lowercase();
             let searching = !global.is_empty();
-            for group in model.visible_groups(s.show_hidden.get()) {
+            let mode = if s.mode_is("global") {
+                "global"
+            } else {
+                "rule"
+            };
+            for group in model.visible_groups_in_mode(s.show_hidden.get(), mode) {
                 let open = is_open(s, collapsed, &group, searching);
                 if !searching && !open {
                     rows.push(Line::Header(group));
@@ -430,7 +442,7 @@ impl Layout {
                 .collect::<Vec<_>>()
         });
         if !targets.is_empty() {
-            s.send(Action::Delay(targets))
+            s.test_delays(targets)
         }
     }
 }
@@ -834,7 +846,7 @@ fn node(
     };
     card.child(
         control(format!("测速 {group} · {name}"), move || {
-            s.send(Action::Delay(vec![name.clone()]));
+            s.test_delays(vec![name.clone()]);
         })
         .absolute()
         .bottom(px(bottom))

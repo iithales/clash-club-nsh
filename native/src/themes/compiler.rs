@@ -3,6 +3,7 @@ use crate::storage::read_limited;
 use anyhow::{Context, Result, ensure};
 use std::{
     path::Path,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -28,17 +29,24 @@ pub(super) fn compile(source: &str) -> Result<Plugin> {
     let rt = rquickjs::Runtime::new().map_err(|_| anyhow::anyhow!("无法创建主题脚本环境"))?;
     rt.set_memory_limit(16 * 1024 * 1024);
     rt.set_max_stack_size(256 * 1024);
-    let deadline = Instant::now() + Duration::from_millis(250);
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+    let deadline = Arc::new(OnceLock::<Instant>::new());
+    let limit = Arc::clone(&deadline);
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        limit.get().is_some_and(|at| Instant::now() >= *at)
+    })));
     let context =
         rquickjs::Context::full(&rt).map_err(|_| anyhow::anyhow!("无法初始化主题脚本"))?;
     let text = context.with(|ctx| -> Result<String> {
         let run: rquickjs::Function = ctx
             .eval(include_str!("runtime.js"))
             .map_err(|_| anyhow::anyhow!("无法加载主题 API"))?;
+        // Start the 250 ms execution budget after VM + runtime.js initialization
+        // so cold-start CPU load never drops bundled themes.
+        let at = Instant::now() + Duration::from_millis(250);
+        let _ = deadline.set(at);
         run.call((source, serde_json::to_string(super::DEFAULT_SETTINGS)?))
             .map_err(|_| {
-                if Instant::now() >= deadline {
+                if Instant::now() >= at {
                     return anyhow::anyhow!("主题脚本运行超时，请检查循环或简化计算");
                 }
                 let message = ctx

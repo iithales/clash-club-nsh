@@ -3,7 +3,32 @@ use super::*;
 use crate::{config::aggregate::is_aggregate, storage};
 use nsh_core::file_dialog::{OpenDialog, SaveDialog};
 pub(super) use preview::Preview;
-use std::path::PathBuf;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    io::Cursor,
+    path::{Path, PathBuf},
+};
+
+thread_local! {
+    static PROFILE_ICONS: RefCell<HashMap<PathBuf, Option<nsh_core::element::ImageSrc>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn decode_profile_icon(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = storage::read_limited(path, 2 * 1024 * 1024).ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w, h, rgba.into_raw()))
+}
 
 pub(super) fn pick(
     s: State,
@@ -228,7 +253,11 @@ fn more_actions(
                         action,
                     );
                 } else {
-                    s.error("这是正在使用的唯一订阅，请先停止内核。".into());
+                    s.confirm(
+                        format!("删除「{name}」"),
+                        "这是最后一份订阅。删除后会停止内核并释放代理，现有连接会中断。",
+                        action,
+                    );
                 }
             } else {
                 s.send(action)
@@ -559,28 +588,51 @@ fn entry(
     }
     let icon_id = id.clone();
     let avatar = dynamic_view(move || {
-        if kind == Kind::Profile
-            && let Some(path) = s.plugins.get().profile_icons.get(&icon_id).cloned()
-            && let Ok(bytes) = std::fs::read(&path)
-            && let Ok(img) = image::load_from_memory(&bytes)
-        {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            return view()
-                .size(px(40.))
-                .rounded(px(12.))
-                .bg(if active { tint() } else { inset() })
-                .items_center()
-                .justify_center()
-                .overflow_hidden()
-                .flex_shrink_0()
-                .child(
-                    image(nsh_core::element::ImageSrc::rgba(w, h, rgba.into_raw()))
-                        .size(px(26.))
-                        .rounded(px(6.)),
-                );
+        let path = (kind == Kind::Profile)
+            .then(|| s.plugins.get().profile_icons.get(&icon_id).cloned())
+            .flatten();
+        let Some(path) = path else {
+            return emblem(glyph, active);
+        };
+        let cached = PROFILE_ICONS.with(|cache| cache.borrow().get(&path).cloned());
+        let src = state::live(cached.clone().flatten());
+        if cached.is_none() {
+            let load_path = path.clone();
+            let job = spawn(async move {
+                let decoded = blocking(move || {
+                    let pixels = decode_profile_icon(&load_path);
+                    (load_path, pixels)
+                })
+                .await;
+                if let Ok((path, pixels)) = decoded {
+                    let icon =
+                        pixels.map(|(w, h, raw)| nsh_core::element::ImageSrc::rgba(w, h, raw));
+                    PROFILE_ICONS.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        if cache.len() >= 128 {
+                            cache.clear();
+                        }
+                        cache.insert(path, icon.clone());
+                    });
+                    src.set(icon);
+                }
+            });
+            cleanup(move || job.cancel());
         }
-        emblem(glyph, active)
+        dynamic_view(move || {
+            if let Some(icon) = src.get() {
+                return view()
+                    .size(px(40.))
+                    .rounded(px(12.))
+                    .bg(if active { tint() } else { inset() })
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .flex_shrink_0()
+                    .child(image(icon).size(px(26.)).rounded(px(6.)));
+            }
+            emblem(glyph, active)
+        })
     });
     entry_card
         .key(id)

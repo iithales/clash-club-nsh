@@ -2,8 +2,11 @@
 //! A different proxy is left alone, even on shutdown.
 use crate::config::{Catalog, array, string};
 use anyhow::{Context, Result, ensure};
+use std::sync::Arc;
+#[cfg(all(target_os = "macos", not(test)))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle, time::timeout};
 
 #[derive(Clone, PartialEq, Debug)]
 enum Setting {
@@ -18,6 +21,8 @@ pub struct Lease {
     resume: bool,
     #[cfg(any(not(target_os = "macos"), test))]
     previous: Setting,
+    #[cfg(all(target_os = "macos", not(test)))]
+    applied: AtomicBool,
     server: Option<JoinHandle<()>>,
 }
 
@@ -49,34 +54,48 @@ async fn serve_pac(body: String) -> Result<(String, JoinHandle<()>)> {
     let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}/pac", socket.local_addr()?);
     let body = Bytes::from(body);
+    let permits = Arc::new(Semaphore::new(32));
     let task = tokio::spawn(async move {
-        while let Ok((stream, _)) = socket.accept().await {
-            let bytes = body.clone();
-            let service = service_fn(move |req: Request<Incoming>| {
-                let bytes = bytes.clone();
-                async move {
-                    let mut response = Response::new(Full::new(Bytes::new()));
-                    if req.method() == hyper::Method::GET && req.uri().path() == "/pac" {
-                        response.headers_mut().insert(
-                            "Content-Type",
-                            hyper::header::HeaderValue::from_static(
-                                "application/x-ns-proxy-autoconfig",
-                            ),
-                        );
-                        *response.body_mut() = Full::new(bytes);
-                    } else {
-                        *response.status_mut() = StatusCode::NOT_FOUND;
-                    }
-                    Ok::<_, std::convert::Infallible>(response)
+        loop {
+            let (stream, _) = match socket.accept().await {
+                Ok(conn) => conn,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
                 }
+            };
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                continue;
+            };
+            let bytes = body.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let bytes = bytes.clone();
+                    async move {
+                        let mut response = Response::new(Full::new(Bytes::new()));
+                        if req.method() == hyper::Method::GET && req.uri().path() == "/pac" {
+                            response.headers_mut().insert(
+                                "Content-Type",
+                                hyper::header::HeaderValue::from_static(
+                                    "application/x-ns-proxy-autoconfig",
+                                ),
+                            );
+                            *response.body_mut() = Full::new(bytes);
+                        } else {
+                            *response.status_mut() = StatusCode::NOT_FOUND;
+                        }
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
+                });
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service),
+                )
+                .await;
             });
-            let _ = timeout(
-                Duration::from_secs(2),
-                http1::Builder::new()
-                    .keep_alive(false)
-                    .serve_connection(TokioIo::new(stream), service),
-            )
-            .await;
         }
     });
     Ok((url, task))
@@ -143,6 +162,8 @@ impl Lease {
             setting,
             #[cfg(any(not(target_os = "macos"), test))]
             previous,
+            #[cfg(all(target_os = "macos", not(test)))]
+            applied: AtomicBool::new(false),
             server,
         })
     }
@@ -177,6 +198,8 @@ impl Lease {
             // Preserve the existing bypass list when resuming a verified listener.
             if !self.resume {
                 platform::set(&self.setting, bypass).await?;
+                #[cfg(all(target_os = "macos", not(test)))]
+                self.applied.store(true, Ordering::Release);
             }
             timing.mark("proxy.apply");
             #[cfg(target_os = "macos")]
@@ -209,6 +232,10 @@ impl Lease {
     }
 
     pub async fn rollback(&self) -> Result<()> {
+        #[cfg(all(target_os = "macos", not(test)))]
+        if !self.applied.load(Ordering::Acquire) {
+            return Ok(());
+        }
         #[cfg(any(not(target_os = "macos"), test))]
         if self.previous == self.setting {
             return Ok(());
@@ -237,6 +264,13 @@ mod platform {
     use super::*;
     // configd updates the effective proxy after accepting the new preferences.
     pub(super) async fn verify_state(ours: &Setting, enable: bool) -> Result<()> {
+        #[cfg(not(test))]
+        if enable && crate::engine::network::primary_interface().is_none() {
+            // When offline or routed through a VPN primary service, SCPreferences
+            // already persisted our settings to enabled physical services while
+            // State:/Network/Global/Proxies reflects no managed primary interface.
+            return Ok(());
+        }
         for wait in [0, 25, 50, 100, 150, 250, 400] {
             if wait != 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;

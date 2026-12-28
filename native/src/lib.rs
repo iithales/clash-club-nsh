@@ -15,12 +15,11 @@ const DISPLAY_VERSION: &str = concat!(
     env!("CLASH_CLUB_BUILD")
 );
 
-use engine::service::Client;
 #[cfg(target_os = "linux")]
 use gtk4::prelude::{Cast, GtkWindowExt};
-use nsh_core::desktop::{
-    TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind,
-};
+#[cfg(target_os = "linux")]
+use nsh_core::desktop::TitleBarControls;
+use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind};
 use nsh_core::element::desktop::{
     current_window, on_app_quit, on_quit_request, on_reopen, window as app_window,
 };
@@ -36,29 +35,20 @@ pub fn App() -> impl IntoElement {
     #[cfg(target_os = "linux")]
     set_linux_window_icon();
     let state = ui::State::new();
-    let service = storage::data_dir().and_then(|root| Client::start(root, storage::assets()?));
-    match service {
-        Ok((client, mut events)) => {
-            state.open.set(false);
-            state.client.replace(Some(client.clone()));
-            on_app_quit(move || {
-                let client = client.clone();
-                async move {
-                    client.shutdown().await;
-                }
-            });
-            let handle = spawn(async move {
-                while let Some(event) = events.recv().await {
-                    state.receive(event)
-                }
-            });
-            cleanup(move || handle.cancel());
+    let cancel_events = state.connect_service();
+    cleanup(move || {
+        if let Some(cancel) = cancel_events {
+            cancel();
         }
-        Err(err) => {
-            state.offline.set(true);
-            state.error(format!("{err:#}"));
+    });
+    on_app_quit(move || {
+        let client = state.client.get();
+        async move {
+            if let Some(client) = client {
+                client.shutdown().await;
+            }
         }
-    }
+    });
     on_quit_request(move || state.quit());
     // Let AppKit keep system termination pending until the service has restored networking.
     #[cfg(target_os = "macos")]

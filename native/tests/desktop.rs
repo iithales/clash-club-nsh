@@ -217,6 +217,12 @@ fn native_desktop() -> Result<(), String> {
     const RESTART: &str = "PARTY_TEST_RESTORE_THEME";
     if env::var_os(CHILD).is_none() {
         let folder = tempfile::tempdir().unwrap();
+        // A live release notification would cover the controls under test.
+        fs::write(
+            folder.path().join("config.yaml"),
+            "autoCheckUpdate: false\n",
+        )
+        .unwrap();
         fs::write(
             folder.path().join("mihomo.yaml"),
             "mixed-port: 0\nport: 0\nsocks-port: 0\n",

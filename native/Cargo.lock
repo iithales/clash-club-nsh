@@ -494,6 +494,7 @@ dependencies = [
  "age",
  "anyhow",
  "base64 0.22.1",
+ "block2",
  "chrono",
  "dirs",
  "dunce",
