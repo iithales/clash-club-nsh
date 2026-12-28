@@ -336,6 +336,52 @@ impl Service {
         head.starts_with("<!doctype") || head.starts_with("<html") || head.starts_with("<head")
     }
 
+    fn server_error_json(text: &str) -> Option<String> {
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
+        if !trimmed.starts_with('{') || trimmed.len() > 8192 {
+            return None;
+        }
+        let val: Value = serde_json::from_str(trimmed).ok()?;
+        let obj = val.as_object()?;
+        if [
+            "proxies",
+            "proxy-groups",
+            "proxy-providers",
+            "rules",
+            "rule-providers",
+            "listeners",
+            "outbounds",
+        ]
+        .iter()
+        .any(|k| obj.contains_key(*k))
+        {
+            return None;
+        }
+        let msg = ["errmsg", "message", "error", "msg", "detail"]
+            .iter()
+            .find_map(|k| {
+                obj.get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })?;
+        let code = ["errcode", "code", "status"]
+            .iter()
+            .find_map(|k| match obj.get(*k) {
+                Some(Value::Number(n)) => Some(n.to_string()),
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            });
+        let detail = if let Some(code) = code {
+            format!("{code}: {msg}")
+        } else {
+            msg.to_owned()
+        };
+        Some(format!(
+            "服务器返回错误响应（{detail}），可能是订阅链接已失效或 User-Agent 被服务端拒绝"
+        ))
+    }
+
     async fn normalize_profile_value(
         &self,
         item: &Value,
@@ -356,6 +402,9 @@ impl Service {
         }
         if Self::looks_like_html(text) {
             anyhow::bail!("服务器返回了网页内容而非 Clash 配置，请检查订阅链接或切换 User-Agent");
+        }
+        if let Some(err_msg) = Self::server_error_json(text) {
+            anyhow::bail!("{err_msg}");
         }
         let value = subscription::profile(text, item)?;
         config::validate_profile(&value)?;
@@ -393,6 +442,9 @@ impl Service {
                 anyhow::bail!(
                     "服务器返回了网页内容而非 Clash 配置，请检查订阅链接或切换 User-Agent"
                 );
+            }
+            if let Some(err_msg) = Self::server_error_json(text) {
+                anyhow::bail!("{err_msg}");
             }
             if let Some(fields) = item.as_object_mut() {
                 fields.remove("linkImport");
@@ -541,5 +593,28 @@ impl Service {
         };
         self.emit(event).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_error_json_reports_decoy_and_api_errors_without_affecting_profiles() {
+        let decoy = r#"{"errcode":40001,"errmsg":"invalid credential, access_token is invalid or not latest"}"#;
+        let msg = Service::server_error_json(decoy).expect("error json detected");
+        assert!(msg.contains("40001"));
+        assert!(msg.contains("invalid credential"));
+
+        let api_err = r#"{"code":403,"message":"subscription expired"}"#;
+        let msg2 = Service::server_error_json(api_err).expect("api error detected");
+        assert!(msg2.contains("403: subscription expired"));
+
+        assert!(
+            Service::server_error_json(r#"{"proxies":[],"rules":["MATCH,DIRECT"],"message":"ok"}"#)
+                .is_none()
+        );
+        assert!(Service::server_error_json(r#"{"outbounds":[],"message":"ok"}"#).is_none());
     }
 }

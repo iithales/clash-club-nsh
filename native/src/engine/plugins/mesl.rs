@@ -16,7 +16,7 @@ pub const LOGO_URL: &str = "https://panel.meslcloud.com/site/logo.png";
 
 const API_BASE: &str = "https://client.meslapp.com/api/v1/";
 const VERSION: &str = "2.0.4";
-const USER_AGENT: &str = "MeslClientForLinux/v2.0.4";
+pub const USER_AGENT: &str = "MeslClientForLinux/v2.0.4";
 const MAX_YAML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOGO_BYTES: usize = 256 * 1024;
 

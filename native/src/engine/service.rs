@@ -1710,22 +1710,22 @@ impl Service {
             self.retry_at.insert(id.clone(), now() + 5 * 60_000);
         }
         let mut d = self.catalog.draft();
-        let mut download = match job.result {
-            Ok(download) => download,
-            Err(err) => {
-                if job.kind == Kind::Profile
-                    && self.plugins.mesl_enabled()
-                    && super::plugins::mesl::matches_url(string(&job.item, "url"))
-                {
-                    return Err(anyhow::anyhow!(
-                        "MESL 临时订阅链接可能已过期（仅 10 分钟有效），请点击该订阅的「登录更新」重新获取订阅地址：{err:#}"
-                    ));
-                }
-                return Err(err);
+        let is_mesl = job.kind == Kind::Profile
+            && super::plugins::mesl::matches_url(string(&job.item, "url"));
+        let mesl_wrap = |err: anyhow::Error| {
+            if is_mesl {
+                anyhow::anyhow!(
+                    "MESL 订阅需要专用客户端 UA 且临时链接仅 10 分钟有效，请通过「MESL 登录」添加或点击「登录更新」刷新：{err:#}"
+                )
+            } else {
+                err
             }
         };
+        let mut download = job.result.map_err(mesl_wrap)?;
         if job.kind == Kind::Profile {
-            self.finalize_download(&mut download).await?;
+            self.finalize_download(&mut download)
+                .await
+                .map_err(mesl_wrap)?;
         }
         let updated = download.apply(&mut d, job.kind)?;
         let active = match job.kind {
@@ -1815,14 +1815,21 @@ impl Service {
         profile_id: Option<&str>,
         profile_name: &str,
         new_url: String,
-        yaml_text: String,
+        mut yaml_text: String,
     ) -> Result<String> {
         let mut draft = self.catalog.draft();
         let id = if let Some(pid) = profile_id {
+            let mut item_copy = draft.catalog.item(Kind::Profile, pid)?.clone();
+            self.convert_profile(&mut item_copy, &mut yaml_text).await?;
             draft.edit(&Document::Profile(pid.to_owned()), yaml_text)?;
             if let Ok(item) = draft.catalog.item_mut(Kind::Profile, pid) {
                 item["url"] = json!(new_url);
                 item["updated"] = json!(now());
+                if let Some(summary) = item_copy.get("mergeSummary") {
+                    item["mergeSummary"] = summary.clone();
+                } else if let Some(obj) = item.as_object_mut() {
+                    obj.remove("mergeSummary");
+                }
             }
             pid.to_owned()
         } else {

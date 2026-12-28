@@ -444,8 +444,15 @@ impl Download {
 
             // In auto mode, if FlClash did not return a full Clash YAML profile (tier < 4),
             // fall back through Clash Party (clash.meta) and Mihomo within the timeout budget.
+            // MESL hosts enforce a client UA whitelist at Cloudflare edge, so include MESL's
+            // client UA when probing a MESL subscription URL directly.
             if best.as_ref().is_none_or(|(tier, _, _)| *tier < 4) {
-                for fallback in user_agent::fallback_agents() {
+                let mut fallbacks: Vec<String> =
+                    user_agent::fallback_agents().into_iter().collect();
+                if crate::engine::plugins::mesl::matches_url(url.as_str()) {
+                    fallbacks.insert(0, crate::engine::plugins::mesl::USER_AGENT.to_owned());
+                }
+                for fallback in fallbacks {
                     let remaining = timeout.saturating_sub(started.elapsed());
                     if remaining.is_zero() {
                         break;
