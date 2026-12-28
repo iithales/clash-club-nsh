@@ -233,12 +233,14 @@ fn maintenance(s: State) -> View {
 fn network_tools(s: State) -> View {
     use crate::engine::maintenance::Maintenance::*;
     let servers = signal(String::new());
+    let advanced = signal(false);
     list::group(
         "DNS 与网络维护",
         list::form()
             .child(
                 row()
                     .flex_wrap()
+                    .gap(px(8.))
                     .child(button("清除 DNS 缓存", move || {
                         s.send(Action::Maintain(ClearDns))
                     }))
@@ -253,40 +255,50 @@ fn network_tools(s: State) -> View {
                         )
                     })),
             )
-            .child(field(
-                "临时系统 DNS",
-                "可选，IP:端口，多个用逗号分隔",
-                servers,
-                false,
-            ))
-            .child(secondary(
-                "仅通知当前内核，留空保留现有 DNS。重启内核可恢复系统自动识别。",
-            ))
-            .child(
-                row()
-                    .flex_wrap()
-                    .children([false, true].map(move |interface| {
-                        let label = if interface {
-                            "切换网络并断开连接"
-                        } else {
-                            "刷新网络信息"
-                        };
-                        button(label, move || {
-                            s.confirm(
-                                label,
-                                if interface {
-                                    "关闭内核全部连接、重置出站会话和 DNS 缓存，并更新网络信息。"
+            .child(row().child(disclosure(
+                "临时系统 DNS 与网络切换",
+                move || advanced.get(),
+                move || advanced.update(|v| *v = !*v),
+            )))
+            .child(when(
+                move || advanced.get(),
+                move || {
+                    view()
+                        .gap(px(10.))
+                        .child(field(
+                            "临时系统 DNS",
+                            "可选，IP:端口，多个用逗号分隔",
+                            servers,
+                            false,
+                        ))
+                        .child(secondary(
+                            "仅通知当前内核，留空保留现有 DNS。重启内核可恢复系统自动识别。",
+                        ))
+                        .child(row().flex_wrap().gap(px(8.)).children([false, true].map(
+                            move |interface| {
+                                let label = if interface {
+                                    "切换网络并断开连接"
                                 } else {
-                                    "刷新内核的网络接口信息、DNS 上游连接和解析缓存。"
-                                },
-                                Action::Maintain(Network {
-                                    servers: servers.get_untracked(),
-                                    interface,
-                                }),
-                            )
-                        })
-                    })),
-            ),
+                                    "刷新网络信息"
+                                };
+                                button(label, move || {
+                                    s.confirm(
+                                        label,
+                                        if interface {
+                                            "关闭内核全部连接、重置出站会话和 DNS 缓存，并更新网络信息。"
+                                        } else {
+                                            "刷新内核的网络接口信息、DNS 上游连接和解析缓存。"
+                                        },
+                                        Action::Maintain(Network {
+                                            servers: servers.get_untracked(),
+                                            interface,
+                                        }),
+                                    )
+                                })
+                            },
+                        )))
+                },
+            )),
     )
 }
 
@@ -533,21 +545,38 @@ fn tun(s: State) -> View {
                             .child(field("MTU", "1500", mtu, false).flex_1()),
                     )
                     .child(field("额外排除网段", "以逗号分隔的 IPv4 或 IPv6 CIDR", exclude, false))
-                    .child(secondary("配置生成时会合并订阅和覆写中的排除网段。"))
-                    .child(row().child(primary_button("应用设置", move || {
-                        let Ok(mtu) = mtu.get_untracked().trim().parse::<u16>() else {
-                            s.error("请输入有效 MTU".into());
-                            return;
-                        };
-                        let nets = csv(&exclude.get_untracked());
-                        if mtu < 576 || nets.iter().any(|n| n.parse::<ipnet::IpNet>().is_err()) {
-                            s.error("请检查 MTU 和排除网段格式".into());
-                            return;
-                        }
-                        s.change(Change::Set(
-                            json!({"tun":{"device":device.get_untracked(),"mtu":mtu,"route-exclude-address":nets}}),
-                        ))
-                    }))),
+                    .child(secondary(
+                        "配置生成时会合并订阅与覆写中的排除网段，并自动扣减规则中指向代理的私有 IP-CIDR。",
+                    ))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .child(primary_button("应用设置", move || {
+                                let Ok(mtu) = mtu.get_untracked().trim().parse::<u16>() else {
+                                    s.error("请输入有效 MTU".into());
+                                    return;
+                                };
+                                let nets = csv(&exclude.get_untracked());
+                                if mtu < 576 || nets.iter().any(|n| n.parse::<ipnet::IpNet>().is_err())
+                                {
+                                    s.error("请检查 MTU 和排除网段格式".into());
+                                    return;
+                                }
+                                s.change(Change::Set(
+                                    json!({"tun":{"device":device.get_untracked(),"mtu":mtu,"route-exclude-address":nets}}),
+                                ))
+                            }))
+                            .child(button("填入常见私网", move || {
+                                let mut items = csv(&exclude.get_untracked());
+                                for preset in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+                                    if !items.iter().any(|v| v.eq_ignore_ascii_case(preset)) {
+                                        items.push(preset.to_owned());
+                                    }
+                                }
+                                exclude.set(items.join(", "));
+                            })),
+                    ),
             )),
     )
 }
@@ -679,96 +708,333 @@ fn proxy(s: State) -> View {
     )
 }
 
+fn dns_status_banner(s: State) -> View {
+    dynamic_view(move || {
+        let managed = s.config().is_some_and(|c| c.app["controlDns"] == true);
+        let guarded = s
+            .status
+            .with(|v| v.as_ref().is_some_and(|st| st.dns_guarded));
+        let (dot_color, title, detail) = if !managed {
+            (
+                muted(),
+                "当前沿用订阅 DNS",
+                "内核直接使用当前订阅与覆写中的 DNS 和 hosts；开启上方覆写后才使用内核 DNS 参数。",
+            )
+        } else if guarded {
+            (
+                accent(),
+                "订阅 DNS 保护已生效",
+                "当前订阅自带独立解析策略，已自动沿用订阅 DNS；如需强制替换，请开启「停用订阅 DNS 保护」。",
+            )
+        } else {
+            (
+                good(),
+                "内核 DNS 覆写已生效",
+                "当前运行配置使用下方内核 DNS 参数，并自动合并已启用的解析策略。",
+            )
+        };
+        view().pt(px(14.)).pb(px(6.)).child(
+            row()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .bg(inset())
+                .items_start()
+                .child(
+                    view()
+                        .size(px(8.))
+                        .mt(px(5.))
+                        .rounded(px(99.))
+                        .bg(dot_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(
+                            label(title)
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(secondary(detail)),
+                ),
+        )
+    })
+}
+
 fn dns(s: State) -> View {
     let c = s.config().unwrap();
-    let nameservers = signal(join(&c.control["dns"], "nameserver"));
+    let cfg = &c.control["dns"];
+    let nameservers = signal(join(cfg, "nameserver"));
+    let direct_nameservers = signal(join(cfg, "direct-nameserver"));
+    let proxy_nameservers = signal(join(cfg, "proxy-server-nameserver"));
+    let default_nameservers = signal(join(cfg, "default-nameserver"));
+    let fake_ip_filter = signal(join(cfg, "fake-ip-filter"));
+    let advanced_dns = signal(false);
     let query = signal(String::new());
     let record = signal("A");
+
+    let control_dns_on = move || s.config().is_some_and(|c| c.app["controlDns"] == true);
+
     scrolled(
         stack()
             .child(list::group(
                 "DNS 覆写",
                 view()
+                    .child(dns_status_banner(s))
+                    .child(list::entries([
+                        list::entry(
+                            Badge::Blue.icon(Page::Dns.path()),
+                            flag(
+                                s,
+                                "使用内核 DNS 设置",
+                                "关闭时沿用订阅中的 DNS 和 hosts",
+                                "controlDns",
+                                true,
+                            ),
+                        ),
+                        list::entry(
+                            Badge::Teal.icon(
+                                "M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20ZM2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20",
+                            ),
+                            flag(
+                                s,
+                                "局域网域名使用系统 DNS",
+                                "将 .lan / .local / .home.arpa 放行 Fake-IP 并由 system:// 解析，不泄漏公网查询",
+                                "lanDnsToSystem",
+                                true,
+                            ),
+                        ),
+                    ]))
+                    .child(when(control_dns_on, move || {
+                        view()
+                            .child(list::icon_separator())
+                            .child(list::entries([
+                                list::entry(
+                                    Badge::Amber.icon(
+                                        "M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7l8-4Z",
+                                    ),
+                                    flag(
+                                        s,
+                                        "停用订阅 DNS 保护",
+                                        "开启后允许覆盖自带解析策略的订阅，请确认配置相容",
+                                        "disableDnsOverrideGuard",
+                                        true,
+                                    ),
+                                ),
+                                list::entry(
+                                    Badge::Violet.icon(Page::Rules.path()),
+                                    flag(
+                                        s,
+                                        "使用 nameserver-policy",
+                                        "合并内核 YAML 中的自定义域名分流解析策略",
+                                        "useNameserverPolicy",
+                                        true,
+                                    ),
+                                ),
+                            ]))
+                    })),
+            ))
+            .child(when(control_dns_on, move || {
+                list::group(
+                    "内核 DNS 参数",
+                    view()
+                        .child(list::rows([
+                            nested(s, "dns", "enable", "DNS 服务", "开启内核内置 DNS 服务"),
+                            list::item(
+                                "解析模式",
+                                "Fake-IP 响应更快并减少 DNS 泄漏，Redir-Host 返回真实 IP",
+                                list::picker(
+                                    [("fake-ip", "Fake-IP"), ("redir-host", "Redir-Host")],
+                                    move |mode| {
+                                        s.config().is_some_and(|c| {
+                                            let cur = string(&c.control["dns"], "enhanced-mode");
+                                            (cur.is_empty() && mode == "fake-ip") || cur == mode
+                                        })
+                                    },
+                                    move |mode| {
+                                        s.change(Change::Set(
+                                            json!({"dns":{"enhanced-mode":mode}}),
+                                        ))
+                                    },
+                                    || false,
+                                ),
+                            ),
+                            nested(
+                                s,
+                                "dns",
+                                "respect-rules",
+                                "按规则分流解析",
+                                "直连域名走国内上游，代理域名走海外上游",
+                            ),
+                            nested(
+                                s,
+                                "dns",
+                                "use-system-hosts",
+                                "使用系统 hosts",
+                                "解析本机 /etc/hosts 中的自定义域名",
+                            ),
+                            nested(s, "dns", "ipv6", "IPv6 解析", "返回 AAAA 记录"),
+                        ]))
+                        .child(list::separator())
+                        .child(
+                            list::form()
+                                .child(field(
+                                    "海外 / 默认上游 DNS",
+                                    "https://1.1.1.1/dns-query, https://8.8.8.8/dns-query",
+                                    nameservers,
+                                    false,
+                                ))
+                                .child(field(
+                                    "国内直连上游 DNS",
+                                    "https://doh.pub/dns-query, https://dns.alidns.com/dns-query",
+                                    direct_nameservers,
+                                    false,
+                                ))
+                                .child(row().child(disclosure(
+                                    "高级上游与 Fake-IP 过滤",
+                                    move || advanced_dns.get(),
+                                    move || advanced_dns.update(|v| *v = !*v),
+                                )))
+                                .child(when(
+                                    move || advanced_dns.get(),
+                                    move || {
+                                        view()
+                                            .gap(px(10.))
+                                            .child(field(
+                                                "节点域名解析 DNS",
+                                                "https://doh.pub/dns-query, https://dns.alidns.com/dns-query",
+                                                proxy_nameservers,
+                                                false,
+                                            ))
+                                            .child(field(
+                                                "引导 DNS（default-nameserver）",
+                                                "223.5.5.5, 119.29.29.29",
+                                                default_nameservers,
+                                                false,
+                                            ))
+                                            .child(field(
+                                                "Fake-IP 放行名单",
+                                                "+.lan, +.local, +.home.arpa",
+                                                fake_ip_filter,
+                                                false,
+                                            ))
+                                    },
+                                ))
+                                .child(secondary(
+                                    "多个地址用逗号分隔，支持 DoH / DoT / UDP 与 system://。",
+                                ))
+                                .child(
+                                    row()
+                                        .flex_wrap()
+                                        .gap(px(8.))
+                                        .child(primary_button("保存 DNS 设置", move || {
+                                            let ns = csv(&nameservers.get_untracked());
+                                            if ns.is_empty() {
+                                                s.error("请至少填写一个海外 / 默认上游 DNS".into());
+                                                return;
+                                            }
+                                            s.change(Change::Set(json!({
+                                                "dns": {
+                                                    "nameserver": ns,
+                                                    "direct-nameserver": csv(&direct_nameservers.get_untracked()),
+                                                    "proxy-server-nameserver": csv(&proxy_nameservers.get_untracked()),
+                                                    "default-nameserver": csv(&default_nameservers.get_untracked()),
+                                                    "fake-ip-filter": csv(&fake_ip_filter.get_untracked()),
+                                                }
+                                            })));
+                                        }))
+                                        .child(button("恢复推荐默认", move || {
+                                            let rec = crate::config::recommended_dns();
+                                            nameservers.set(join(&rec, "nameserver"));
+                                            direct_nameservers.set(join(&rec, "direct-nameserver"));
+                                            proxy_nameservers
+                                                .set(join(&rec, "proxy-server-nameserver"));
+                                            default_nameservers
+                                                .set(join(&rec, "default-nameserver"));
+                                            fake_ip_filter.set(join(&rec, "fake-ip-filter"));
+                                            s.change(Change::Set(json!({"dns": rec})));
+                                        }))
+                                        .child(button("编辑内核 YAML", move || {
+                                            s.send(Action::Read(Document::Control))
+                                        })),
+                                ),
+                        ),
+                )
+            }))
+            .child(list::group(
+                "DNS 查询与活动",
+                view()
+                    .child(
+                        list::form()
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(input_box("域名", "example.com", query, false).flex_1())
+                                    .children(["A", "AAAA", "CNAME", "TXT"].map(|t| {
+                                        chip(
+                                            t,
+                                            move || record.get() == t,
+                                            move || record.set(t),
+                                        )
+                                    }))
+                                    .child(
+                                        primary_button("查询", move || {
+                                            s.send(Action::DnsQuery(
+                                                query.get_untracked(),
+                                                record.get_untracked().to_owned(),
+                                            ))
+                                        })
+                                        .disabled(move || !s.running()),
+                                    ),
+                            )
+                            .child(when(
+                                move || !s.dns_result.with(String::is_empty),
+                                move || {
+                                    view()
+                                        .px(px(12.))
+                                        .py(px(10.))
+                                        .rounded(px(10.))
+                                        .bg(inset())
+                                        .child(
+                                            label(move || s.dns_result.get())
+                                                .text_size(px(12.5))
+                                                .font_family("monospace"),
+                                        )
+                                },
+                            )),
+                    )
                     .child(when(
                         move || s.dns_activity.with(|idx| !idx.is_empty()),
                         move || {
-                            secondary(move || {
-                                s.dns_activity
-                                    .with(|idx| format!("最近查询（60 秒内）\n{}", idx.recent()))
-                            })
-                            .pt(px(12.))
+                            view()
+                                .child(list::separator())
+                                .child(
+                                    list::form()
+                                        .child(secondary("最近查询（60 秒内）"))
+                                        .child(
+                                            view()
+                                                .px(px(12.))
+                                                .py(px(10.))
+                                                .rounded(px(10.))
+                                                .bg(inset())
+                                                .child(
+                                                    label(move || {
+                                                        s.dns_activity.with(|idx| idx.recent())
+                                                    })
+                                                    .text_size(px(12.5))
+                                                    .text_color(muted())
+                                                    .font_family("monospace"),
+                                                ),
+                                        ),
+                                )
                         },
-                    ))
-                    .child(when(
-                        move || s.status.with(|v| v.as_ref().is_some_and(|st| st.dns_guarded)),
-                        || {
-                            label("当前订阅提供了独立解析策略。订阅 DNS 保护已生效，内核沿用订阅的 DNS 和 hosts。")
-                                .text_color(accent())
-                                .pt(px(12.))
-                        },
-                    ))
-                    .child(list::rows([
-                        flag(
-                            s,
-                            "使用内核 DNS 设置",
-                            "关闭时沿用订阅中的 DNS 和 hosts",
-                            "controlDns",
-                            true,
-                        ),
-                        nested(s, "dns", "enable", "DNS 服务", "启用 DNS 覆写时生效"),
-                        nested(s, "dns", "ipv6", "IPv6 解析", "返回 AAAA 记录"),
-                        flag(
-                            s,
-                            "使用 nameserver-policy",
-                            "合并自定义解析策略",
-                            "useNameserverPolicy",
-                            true,
-                        ),
-                        flag(
-                            s,
-                            "停用订阅 DNS 保护",
-                            "开启后允许覆盖订阅提供的解析策略，请确认配置相容",
-                            "disableDnsOverrideGuard",
-                            true,
-                        ),
-                    ]))
-                    .child(list::separator())
-                    .child(
-                        list::form()
-                            .child(field("上游 DNS", "多个服务器使用逗号分隔", nameservers, false))
-                            .child(secondary(
-                                "保存后替换上游列表。如需同时使用系统 DNS，请在列表中加入 system://。",
-                            ))
-                            .child(row().child(primary_button("保存上游 DNS", move || {
-                                s.change(Change::Set(
-                                    json!({"dns":{"nameserver":csv(&nameservers.get_untracked())}}),
-                                ))
-                            }))),
-                    ),
+                    )),
             ))
-            .child(when(move || s.running(), move || network_tools(s)))
-            .child(list::group(
-                "DNS 查询",
-                list::form()
-                    .child(
-                        row()
-                            .child(input_box("域名", "example.com", query, false).flex_1())
-                            .children(
-                                ["A", "AAAA", "CNAME", "TXT"]
-                                    .map(|t| chip(t, move || record.get() == t, move || record.set(t))),
-                            )
-                            .child(
-                                button("查询", move || {
-                                    s.send(Action::DnsQuery(
-                                        query.get_untracked(),
-                                        record.get_untracked().to_owned(),
-                                    ))
-                                })
-                                .disabled(move || !s.running()),
-                            ),
-                    )
-                    .child(label(move || s.dns_result.get())),
-            )),
+            .child(when(move || s.running(), move || network_tools(s))),
     )
 }
 

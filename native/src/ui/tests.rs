@@ -4812,3 +4812,67 @@ fn first_subscription_supports_mesl_login_and_session_add() -> Result<(), String
     );
     Ok(())
 }
+
+#[test]
+fn dns_page_discloses_kernel_params_and_resets_recommended_dns() -> Result<(), String> {
+    use std::sync::Mutex;
+
+    static RESET_CALLED: Mutex<bool> = Mutex::new(false);
+    *RESET_CALLED.lock().unwrap() = false;
+
+    #[component]
+    fn DnsPageFixture() -> impl IntoElement {
+        let s = running_state();
+        s.goto(Page::Dns);
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        let handle = spawn(async move {
+            while let Some((action, _ticket)) = actions.recv().await {
+                match action {
+                    Action::Change(Change::Settings(patch)) => {
+                        let mut st = s.status.get_untracked().unwrap();
+                        let mut cfg = (*st.config).clone();
+                        crate::config::compile::merge(&mut cfg.app, patch, false).unwrap();
+                        st.config = Arc::new(cfg);
+                        s.receive(Event::Ready(st));
+                    }
+                    Action::Change(Change::Set(patch))
+                        if patch.get("dns").and_then(|d| d.get("respect-rules"))
+                            == Some(&json!(true))
+                            && patch["dns"]["nameserver"]
+                                == json!([
+                                    "https://1.1.1.1/dns-query",
+                                    "https://8.8.8.8/dns-query"
+                                ]) =>
+                    {
+                        *RESET_CALLED.lock().unwrap() = true;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<DnsPageFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("DNS 覆写")?;
+    app.wait_for("当前沿用订阅 DNS")?;
+    app.wait_for("局域网域名使用系统 DNS")?;
+    app.wait_for("DNS 查询与活动")?;
+    assert!(!app.shows("内核 DNS 参数"));
+
+    app.press("label:使用内核 DNS 设置")?;
+    app.wait_for("内核 DNS 覆写已生效")?;
+    app.wait_for("内核 DNS 参数")?;
+    app.wait_for("label:恢复推荐默认")?;
+    app.press("label:恢复推荐默认")?;
+    app.settle();
+    assert!(*RESET_CALLED.lock().unwrap());
+    Ok(())
+}

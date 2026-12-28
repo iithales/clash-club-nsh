@@ -1,7 +1,7 @@
 use super::{Document, Draft, Kind, array, parse, string, validate_profile};
 use crate::storage::Workspace;
 use anyhow::{Context, Result, ensure};
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -285,6 +285,246 @@ fn smart(profile: &mut Value, explicit: &[bool]) -> Result<HashMap<String, Strin
     Ok(changes)
 }
 
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                // RFC 6598 CGNAT / Tailscale 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+fn is_non_public_net(net: IpNet) -> bool {
+    net.prefix_len() > 0 && is_non_public_ip(net.network()) && is_non_public_ip(net.broadcast())
+}
+
+fn subtract_v4(base: Ipv4Net, cut: Ipv4Net) -> Vec<Ipv4Net> {
+    if cut.prefix_len() <= base.prefix_len() && cut.contains(&base.network()) {
+        return Vec::new();
+    }
+    if !base.contains(&cut.network()) {
+        return vec![base];
+    }
+    let mut out = Vec::new();
+    let mut cur = base;
+    while cur.prefix_len() < cut.prefix_len() {
+        let next_len = cur.prefix_len() + 1;
+        let step = 1u32 << (32 - next_len);
+        let left_ip = cur.network();
+        let right_ip = std::net::Ipv4Addr::from(u32::from(left_ip) | step);
+        let left = Ipv4Net::new(left_ip, next_len).unwrap();
+        let right = Ipv4Net::new(right_ip, next_len).unwrap();
+        if left.contains(&cut.network()) {
+            out.push(right);
+            cur = left;
+        } else {
+            out.push(left);
+            cur = right;
+        }
+    }
+    out
+}
+
+fn subtract_v6(base: Ipv6Net, cut: Ipv6Net) -> Vec<Ipv6Net> {
+    if cut.prefix_len() <= base.prefix_len() && cut.contains(&base.network()) {
+        return Vec::new();
+    }
+    if !base.contains(&cut.network()) {
+        return vec![base];
+    }
+    let mut out = Vec::new();
+    let mut cur = base;
+    while cur.prefix_len() < cut.prefix_len() {
+        let next_len = cur.prefix_len() + 1;
+        let step = 1u128 << (128 - next_len);
+        let left_ip = cur.network();
+        let right_ip = std::net::Ipv6Addr::from(u128::from(left_ip) | step);
+        let left = Ipv6Net::new(left_ip, next_len).unwrap();
+        let right = Ipv6Net::new(right_ip, next_len).unwrap();
+        if left.contains(&cut.network()) {
+            out.push(right);
+            cur = left;
+        } else {
+            out.push(left);
+            cur = right;
+        }
+    }
+    out
+}
+
+fn subtract_net(base: IpNet, cut: IpNet) -> Vec<IpNet> {
+    match (base, cut) {
+        (IpNet::V4(b), IpNet::V4(c)) => subtract_v4(b, c).into_iter().map(IpNet::V4).collect(),
+        (IpNet::V6(b), IpNet::V6(c)) => subtract_v6(b, c).into_iter().map(IpNet::V6).collect(),
+        _ => vec![base],
+    }
+}
+
+/// Keeps explicitly proxied private/CGNAT/ULA `IP-CIDR` rules reachable through TUN
+/// even when the user excludes broader RFC1918 ranges in `tun.route-exclude-address`.
+fn subtract_proxied_private_cidrs(profile: &Value, exclude: &mut Vec<String>) {
+    if exclude.is_empty() {
+        return;
+    }
+    let mut direct_seen = HashSet::new();
+    let mut proxied = Vec::new();
+    for rule in array(profile, "rules").iter().filter_map(Value::as_str) {
+        let mut parts = rule.split(',').map(str::trim);
+        let Some(kind) = parts.next() else { continue };
+        if !kind.eq_ignore_ascii_case("IP-CIDR") && !kind.eq_ignore_ascii_case("IP-CIDR6") {
+            continue;
+        }
+        let (Some(raw_cidr), Some(target)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(net) = raw_cidr.parse::<IpNet>().map(|n| n.trunc()) else {
+            continue;
+        };
+        if !is_non_public_net(net) {
+            continue;
+        }
+        if target.eq_ignore_ascii_case("DIRECT")
+            || target.eq_ignore_ascii_case("REJECT")
+            || target.eq_ignore_ascii_case("REJECT-DROP")
+            || target.eq_ignore_ascii_case("PASS")
+        {
+            direct_seen.insert(net);
+            continue;
+        }
+        if !direct_seen.contains(&net) {
+            proxied.push(net);
+        }
+    }
+    if proxied.is_empty() {
+        return;
+    }
+    let proxied = IpNet::aggregate(&proxied);
+    let mut next = Vec::with_capacity(exclude.len());
+    for raw in exclude.drain(..) {
+        let parsed = raw
+            .trim()
+            .parse::<IpNet>()
+            .ok()
+            .or_else(|| raw.trim().parse::<IpAddr>().ok().map(IpNet::from))
+            .map(|n| n.trunc());
+        let Some(net) = parsed else {
+            next.push(raw);
+            continue;
+        };
+        if !proxied.iter().any(|cut| match (net, *cut) {
+            (IpNet::V4(a), IpNet::V4(b)) => a.contains(&b.network()) || b.contains(&a.network()),
+            (IpNet::V6(a), IpNet::V6(b)) => a.contains(&b.network()) || b.contains(&a.network()),
+            _ => false,
+        }) {
+            next.push(raw);
+            continue;
+        }
+        let mut pieces = vec![net];
+        for cut in &proxied {
+            pieces = pieces
+                .into_iter()
+                .flat_map(|piece| subtract_net(piece, *cut))
+                .collect();
+            if pieces.is_empty() {
+                break;
+            }
+        }
+        for piece in IpNet::aggregate(&pieces) {
+            next.push(piece.to_string());
+        }
+    }
+    *exclude = next;
+}
+
+fn is_local_dns_server(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("system://") {
+        return true;
+    }
+    let stripped = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(left, _)| left)
+        .trim();
+    let host = if let Some((_, rest)) = stripped.split_once("://") {
+        rest.split('/').next().unwrap_or("")
+    } else {
+        stripped
+    };
+    let ip_str = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if host.matches(':').count() == 1 {
+        host.split(':').next().unwrap_or("")
+    } else {
+        host
+    };
+    ip_str.parse::<IpAddr>().is_ok_and(is_non_public_ip)
+}
+
+fn policy_has_local_server(value: &Value) -> bool {
+    match value {
+        Value::String(s) => is_local_dns_server(s),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(is_local_dns_server),
+        _ => false,
+    }
+}
+
+fn apply_lan_dns_to_system(profile: &mut Value) {
+    if profile["dns"]["enable"] != true {
+        return;
+    }
+    let Some(dns) = profile.get_mut("dns").and_then(Value::as_object_mut) else {
+        return;
+    };
+    const LAN_SUFFIXES: [&str; 3] = ["+.lan", "+.local", "+.home.arpa"];
+    let enhanced = dns
+        .get("enhanced-mode")
+        .and_then(Value::as_str)
+        .unwrap_or("fake-ip");
+    if enhanced == "fake-ip" {
+        let filter = dns
+            .entry("fake-ip-filter")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(list) = filter.as_array_mut() {
+            let has_wildcard = list
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "*");
+            if !has_wildcard {
+                for domain in LAN_SUFFIXES {
+                    if !list
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|s| s.trim().eq_ignore_ascii_case(domain))
+                    {
+                        list.push(json!(domain));
+                    }
+                }
+            }
+        }
+    }
+    let policy = dns.entry("nameserver-policy").or_insert_with(|| json!({}));
+    if let Some(map) = policy.as_object_mut() {
+        for domain in LAN_SUFFIXES {
+            if !map.get(domain).is_some_and(policy_has_local_server) {
+                map.insert(domain.into(), json!(["system://"]));
+            }
+        }
+        // Subscriptions often route `*.lan` to public DoH; override only if not already local.
+        if let Some(existing) = map.get("*.lan")
+            && !policy_has_local_server(existing)
+        {
+            map.insert("*.lan".into(), json!(["system://"]));
+        }
+    }
+}
+
 fn exclude_proxy_servers(profile: &Value, exclude: &mut Vec<String>) {
     // Concord appends both legacy lists. Index their union for lookups, but
     // leave every explicit prefix (and any invalid input) for the core.
@@ -407,6 +647,12 @@ fn merge_control(
     migrate_system_dns(profile);
     migrate_system_dns(&mut control);
     merge(profile, control, false)?;
+    if app["lanDnsToSystem"] == true {
+        apply_lan_dns_to_system(profile);
+    }
+    if profile["tun"]["enable"] == true {
+        subtract_proxied_private_cidrs(profile, &mut exclude);
+    }
     if smart && profile["tun"]["enable"] == true {
         exclude_proxy_servers(profile, &mut exclude);
     }
@@ -1010,6 +1256,103 @@ mod tests {
         assert!(cfg["dns"].get("listen").is_none());
         assert_eq!(cfg["listeners"].as_array().unwrap().len(), 1);
         assert_eq!(cfg["listeners"][0]["name"], "local");
+        Ok(())
+    }
+
+    #[test]
+    fn lan_dns_routes_local_suffixes_to_system_without_overwriting_custom_local_dns() -> Result<()>
+    {
+        let mut cfg = json!({
+            "dns": {
+                "enable": true,
+                "enhanced-mode": "fake-ip",
+                "fake-ip-filter": ["*.lan"],
+                "nameserver-policy": {
+                    "*.lan": ["https://doh.pub/dns-query"],
+                    "+.local": "192.168.0.2",
+                    "+.nz.com": "192.168.0.2"
+                }
+            }
+        });
+        merge_control(
+            &mut cfg,
+            json!({}),
+            &json!({"controlDns": false, "lanDnsToSystem": true}),
+            false,
+            false,
+        )?;
+        assert_eq!(
+            cfg["dns"]["nameserver-policy"]["*.lan"],
+            json!(["system://"])
+        );
+        assert_eq!(
+            cfg["dns"]["nameserver-policy"]["+.lan"],
+            json!(["system://"])
+        );
+        assert_eq!(
+            cfg["dns"]["nameserver-policy"]["+.home.arpa"],
+            json!(["system://"])
+        );
+        // Custom private DNS servers must be preserved.
+        assert_eq!(
+            cfg["dns"]["nameserver-policy"]["+.local"],
+            json!("192.168.0.2")
+        );
+        assert_eq!(
+            cfg["dns"]["nameserver-policy"]["+.nz.com"],
+            json!("192.168.0.2")
+        );
+        let filter = array(&cfg["dns"], "fake-ip-filter");
+        for expected in ["+.lan", "+.local", "+.home.arpa"] {
+            assert!(filter.iter().any(|v| v == expected), "missing {expected}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tun_route_exclude_subtracts_proxied_private_cidrs_only() -> Result<()> {
+        let mut cfg = json!({
+            "rules": [
+                "IP-CIDR,192.168.9.0/24,TAILSCALE,no-resolve",
+                "IP-CIDR,10.0.0.0/24,HK,no-resolve",
+                "IP-CIDR,10.1.0.0/24,DIRECT,no-resolve",
+                "IP-CIDR,0.0.0.0/0,Proxy,no-resolve"
+            ],
+            "tun": {
+                "route-exclude-address": ["10.0.0.0/8", "192.168.0.0/16"]
+            }
+        });
+        merge_control(
+            &mut cfg,
+            json!({"tun": {"enable": true}}),
+            &json!({}),
+            false,
+            false,
+        )?;
+        let excluded: Vec<IpNet> = array(&cfg["tun"], EXCLUDE)
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.parse::<IpNet>().unwrap())
+            .collect();
+        // Proxied private subnets must NOT be excluded from TUN.
+        let proxied_tailscale: IpNet = "192.168.9.0/24".parse().unwrap();
+        let proxied_hk: IpNet = "10.0.0.0/24".parse().unwrap();
+        let direct_lan: IpNet = "10.1.0.0/24".parse().unwrap();
+        assert!(!excluded.iter().any(|n| n.contains(&proxied_tailscale)));
+        assert!(!excluded.iter().any(|n| n.contains(&proxied_hk)));
+        // Direct LAN subnet must remain excluded.
+        assert!(excluded.iter().any(|n| n.contains(&direct_lan)));
+        // Exact partition: excluded + proxied == original RFC1918 ranges.
+        let mut combined = excluded;
+        combined.push(proxied_tailscale);
+        combined.push(proxied_hk);
+        assert_eq!(
+            IpNet::aggregate(&combined),
+            vec![
+                "10.0.0.0/8".parse::<IpNet>().unwrap(),
+                "192.168.0.0/16".parse::<IpNet>().unwrap(),
+            ]
+        );
         Ok(())
     }
 }

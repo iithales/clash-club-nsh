@@ -62,11 +62,53 @@ pub(crate) fn valid_name(name: &str) -> Result<&str> {
 
 fn defaults() -> Value {
     json!({
-        "core":core::ID,"controlDns":false,"controlSniff":true,"enableTrafficLogger":true,
+        "core":core::ID,"controlDns":false,"lanDnsToSystem":true,"controlSniff":true,"enableTrafficLogger":true,
         "sysProxy":{"enable":false,"mode":"manual"},"mcpEnabled":false,"mcpAllowWrites":false,
         "mcpPort":28765,"appTheme":"system","subscriptionTimeout":30000,"autoStartCore":true,
         "silentStart":false,"loginSystemProxy":false,"loginTun":false,
         "autoCloseConnection":true,"autoCloseConnectionOnlyGroup":true,"enableSmartOverride":false,"autoCheckUpdate":true,"skippedUpdateTag":""
+    })
+}
+
+pub(crate) fn recommended_dns() -> Value {
+    json!({
+        "enable": true,
+        "ipv6": false,
+        "enhanced-mode": "fake-ip",
+        "fake-ip-range": "198.18.0.1/16",
+        "use-hosts": true,
+        "use-system-hosts": true,
+        "respect-rules": true,
+        "fake-ip-filter": [
+            "+.lan",
+            "+.local",
+            "+.home.arpa",
+            "time.*.com",
+            "ntp.*.com",
+            "*.msftconnecttest.com",
+            "*.msftncsi.com",
+            "+.stun.*.*",
+            "+.stun.*.*.*",
+            "+.market.xiaomi.com",
+            "+.ts.net"
+        ],
+        "default-nameserver": [
+            "223.5.5.5",
+            "119.29.29.29"
+        ],
+        "nameserver": [
+            "https://1.1.1.1/dns-query",
+            "https://8.8.8.8/dns-query"
+        ],
+        "direct-nameserver": [
+            "https://doh.pub/dns-query",
+            "https://dns.alidns.com/dns-query"
+        ],
+        "proxy-server-nameserver": [
+            "https://doh.pub/dns-query",
+            "https://dns.alidns.com/dns-query"
+        ],
+        "fallback": []
     })
 }
 
@@ -91,10 +133,7 @@ fn control_defaults() -> Value {
         "tun":{"enable":false,"stack":"mixed","auto-route":true,"auto-detect-interface":true,
            "auto-redirect":false,"device":TUN_DEVICE,
            "dns-hijack":["any:53"],"route-exclude-address":[],"mtu":TUN_MTU},
-        "dns":{"enable":true,"ipv6":false,"enhanced-mode":"fake-ip","fake-ip-range":"198.18.0.1/16",
-          "fake-ip-filter":["*","+.lan","+.local","time.*.com","ntp.*.com","+.market.xiaomi.com"],
-          "default-nameserver":["tls://223.5.5.5"],"nameserver":["https://doh.pub/dns-query","https://dns.alidns.com/dns-query"],
-          "proxy-server-nameserver":["https://doh.pub/dns-query","https://dns.alidns.com/dns-query"]},
+        "dns":recommended_dns(),
         "sniffer":{"enable":true,"parse-pure-ip":true,"force-dns-mapping":true,
           "override-destination":false,"sniff":{"HTTP":{"ports":[80,443],"override-destination":false},
              "TLS":{"ports":[443]}},
@@ -697,6 +736,33 @@ mod tests {
         )?;
         let overridden = Catalog::load(&ws)?;
         assert_eq!(overridden.app["autoCloseConnectionOnlyGroup"], json!(false));
+        Ok(())
+    }
+
+    #[test]
+    fn recommended_dns_uses_split_resolution_without_wildcard_fake_ip_filter() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = Workspace::open(dir.path().into())?;
+        let fresh = Catalog::load(&ws)?;
+        assert_eq!(fresh.app["lanDnsToSystem"], json!(true));
+        let dns = &fresh.control["dns"];
+        assert_eq!(dns["respect-rules"], json!(true));
+        assert_eq!(dns["use-hosts"], json!(true));
+        assert_eq!(dns["use-system-hosts"], json!(true));
+        assert_eq!(
+            dns["nameserver"],
+            json!(["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"])
+        );
+        assert_eq!(
+            dns["direct-nameserver"],
+            json!([
+                "https://doh.pub/dns-query",
+                "https://dns.alidns.com/dns-query"
+            ])
+        );
+        let filter = array(dns, "fake-ip-filter");
+        assert!(!filter.iter().any(|v| v == "*"));
+        assert!(filter.iter().any(|v| v == "+.home.arpa"));
         Ok(())
     }
 }

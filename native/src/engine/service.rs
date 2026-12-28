@@ -2516,6 +2516,7 @@ impl Service {
                     "smartPolicies",
                     "diffWorkDir",
                     "controlDns",
+                    "lanDnsToSystem",
                     "controlSniff",
                     "useNameserverPolicy",
                     "disableDnsOverrideGuard",
