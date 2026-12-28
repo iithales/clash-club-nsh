@@ -236,6 +236,36 @@ impl State {
             tray_speed: signal(false),
         }
     }
+    pub(crate) fn connect_service(self) -> Option<impl FnOnce() + 'static> {
+        if self.client.with(|c| c.is_some()) {
+            return None;
+        }
+        let service = crate::storage::data_dir()
+            .and_then(|root| Client::start(root, crate::storage::assets()?));
+        match service {
+            Ok((client, mut events)) => {
+                self.offline.set(false);
+                self.notice.set(None);
+                self.client.replace(Some(client));
+                let page = self.visible().then(|| self.page.get_untracked());
+                self.send(self.view_subscription(page));
+                let handle = spawn(async move {
+                    while let Some(event) = events.recv().await {
+                        self.receive(event)
+                    }
+                });
+                Some(move || handle.cancel())
+            }
+            Err(err) => {
+                self.offline.set(true);
+                self.error(format!("{err:#}"));
+                None
+            }
+        }
+    }
+    pub(super) fn retry_service(self) {
+        let _ = self.connect_service();
+    }
     // Normal app quits must finish cleanup before NSH's short termination grace period.
     pub fn quit(self) {
         self.exit(false);

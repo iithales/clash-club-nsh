@@ -686,12 +686,15 @@ fn styled_shell(s: State) -> View {
                 .child(card().w(px(500.)).child(heading("无法打开工作目录"))
                     .child(secondary("检查配置文件和目录权限，并确认没有另一个 Clash Club 实例在使用此目录。"))
                     .child(feedback_bar(s))
-                    .child(row().child(button("打开数据目录",move||{
-                        match crate::storage::data_dir() {
-                            Ok(path)=>{spawn(async move{if let Err(e)=open_path(path).await{s.error(e)}});},
-                            Err(err)=>s.error(err.to_string()),
-                        }
-                    })).child(button("退出",move||s.quit()))))
+                    .child(row()
+                        .child(primary_button("重试", move || s.retry_service()))
+                        .child(button("打开数据目录",move||{
+                            match crate::storage::data_dir() {
+                                Ok(path)=>{spawn(async move{if let Err(e)=open_path(path).await{s.error(e)}});},
+                                Err(err)=>s.error(err.to_string()),
+                            }
+                        }))
+                        .child(button("退出",move||s.quit()))))
         }).otherwise(move||{
             when(move||s.status.with(Option::is_some), move||workspace(s))
                 .otherwise(move||empty("正在读取配置…","正在打开本地订阅和设置。").child(feedback_bar(s)))

@@ -70,7 +70,13 @@ impl Client {
                         .enable_all()
                         .build()?;
                     rt.block_on(async {
-                        let ws = Workspace::open(root)?;
+                        let (attempts, delay) = if std::env::args().any(|arg| arg == "--enable-tun")
+                        {
+                            (25, Duration::from_millis(200))
+                        } else {
+                            (10, Duration::from_millis(150))
+                        };
+                        let ws = Workspace::open_with_retry(root, attempts, delay)?;
                         let mut service = Service::new(ws, assets, events.clone(), visible)?;
                         service.shutdown = Some(shutdown);
                         service.run(commands).await;
@@ -1113,8 +1119,20 @@ impl Service {
         }
         #[cfg(target_os = "windows")]
         if on && !self.core_authorized() {
-            super::privilege::relaunch_elevated()?;
-            let _ = self.stop().await;
+            let was_running = self.process.is_some();
+            let had_proxy = self.proxy.is_some();
+            if was_running || had_proxy {
+                let _ = self.stop().await;
+            }
+            if let Err(err) = super::privilege::relaunch_elevated() {
+                if was_running {
+                    let _ = self.start().await;
+                }
+                if had_proxy {
+                    let _ = self.enable_proxy(false).await;
+                }
+                return Err(err);
+            }
             self.emit(Event::QuitForElevation).await;
             return Ok(());
         }

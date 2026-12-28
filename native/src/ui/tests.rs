@@ -1101,6 +1101,7 @@ fn network_switches_share_pending_state_with_sidebar_and_clear_on_exit() -> Resu
     );
     app.press_key("f10")?;
     app.wait_for("无法打开工作目录")?;
+    app.wait_for("重试")?;
     Ok(())
 }
 
