@@ -1,6 +1,7 @@
 //! Read-only dashboard probes. Only fixed public HTTPS destinations, through
 //! the running core's HTTP listener. Never retry via the OS default route.
 pub(crate) mod parse;
+pub mod purity;
 mod selected;
 use super::{
     api::{Api, Connections},
@@ -149,9 +150,78 @@ pub enum Network {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskLevel {
+    VeryClean,
+    Clean,
+    Neutral,
+    LowRisk,
+    MediumRisk,
+    HighRisk,
+}
+
+impl RiskLevel {
+    pub fn from_risk(risk: u8) -> Self {
+        match risk {
+            0..15 => Self::VeryClean,
+            15..25 => Self::Clean,
+            25..40 => Self::Neutral,
+            40..50 => Self::LowRisk,
+            50..70 => Self::MediumRisk,
+            _ => Self::HighRisk,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VeryClean => "极度纯净",
+            Self::Clean => "纯净",
+            Self::Neutral => "中性",
+            Self::LowRisk => "轻度风险",
+            Self::MediumRisk => "中度风险",
+            Self::HighRisk => "极度风险",
+        }
+    }
+
+    pub fn color(self) -> u32 {
+        match self {
+            Self::VeryClean => 0x166534ff,
+            Self::Clean => 0x269444ff,
+            Self::Neutral => 0x9acb19ff,
+            Self::LowRisk => 0xeab308ff,
+            Self::MediumRisk => 0xf97316ff,
+            Self::HighRisk => 0xdc2626ff,
+        }
+    }
+
+    pub fn is_clean(self) -> bool {
+        matches!(self, Self::VeryClean | Self::Clean)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Risk {
     IpPure(u8),
     Estimated(u8),
+}
+
+impl Risk {
+    pub fn value(self) -> u8 {
+        match self {
+            Self::IpPure(v) | Self::Estimated(v) => v.min(100),
+        }
+    }
+
+    pub fn purity(self) -> u8 {
+        100 - self.value()
+    }
+
+    pub fn level(self) -> RiskLevel {
+        RiskLevel::from_risk(self.value())
+    }
+
+    pub fn is_estimated(self) -> bool {
+        matches!(self, Self::Estimated(_))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -164,6 +234,12 @@ pub struct Report {
     pub network: Option<Network>,
     pub risk: Option<Risk>,
     pub secondary_ipv6: Option<std::net::Ipv6Addr>,
+    pub operator: Option<String>,
+    pub vpn: Option<bool>,
+    pub proxy: Option<bool>,
+    pub tor: Option<bool>,
+    pub abuse: Option<bool>,
+    pub listed: Option<bool>,
     pub node: Option<String>,
 }
 
@@ -476,11 +552,21 @@ pub(in crate::engine) const EXIT_BACKUPS: [&str; 3] = [
 pub(in crate::engine) async fn lookup_exit<F: Future<Output = Report>>(
     query: impl Fn(&'static str) -> F,
 ) -> Report {
+    lookup_exit_with(false, query).await
+}
+
+pub(in crate::engine) async fn lookup_exit_with<F: Future<Output = Report>>(
+    stop_on_score: bool,
+    query: impl Fn(&'static str) -> F,
+) -> Report {
     // Each host sees only its own request. Smart routing can change both the
     // address family and the outbound node between consecutive lookups.
     let mut observations = vec![query(Target::Exit.url()).await];
     let mut result = observations[0].clone();
     for url in EXIT_BACKUPS {
+        if stop_on_score && result.ip.is_some() && result.risk.is_some() {
+            break;
+        }
         // If two sources disagree, allow the next one to break the tie.
         let conflict = observations.iter().any(|r| {
             r.ip == result.ip
@@ -488,7 +574,8 @@ pub(in crate::engine) async fn lookup_exit<F: Future<Output = Report>>(
                     || (r.region.is_some() && r.region != result.region))
                 && (r.country.is_none() || r.country == result.country)
         });
-        if !conflict
+        if !stop_on_score
+            && !conflict
             && result.ip.is_some_and(|ip| ip.is_ipv4())
             && result.country.is_some()
             && result.city.is_some()

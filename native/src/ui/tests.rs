@@ -1566,6 +1566,92 @@ fn proxy_grid_queries_only_new_cards_on_expand_search_and_reveal() -> Result<(),
 }
 
 #[test]
+fn purity_checks_cache_filter_and_keep_unmeasured_cards_clean() -> Result<(), String> {
+    #[component]
+    fn PurityFixture() -> impl IntoElement {
+        use crate::engine::probe::{
+            Report, Risk,
+            purity::{Measurement, Update},
+        };
+        let s = running_state();
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        let handle = spawn(async move {
+            let mut cached = std::collections::HashSet::<String>::new();
+            while let Some((action, _)) = actions.recv().await {
+                match action {
+                    Action::SelectProxy(..) => panic!("检测不应切换节点"),
+                    Action::ClearPurityCache => {
+                        cached.clear();
+                        s.receive(Event::Purity(Update::Reset));
+                    }
+                    Action::Purity {
+                        mut names, force, ..
+                    } => {
+                        if !force {
+                            names.retain(|name| !cached.contains(name));
+                            if names.is_empty() {
+                                s.receive(Event::Notice(
+                                    "全部节点已有近期结果，可点击分数重新检测".into(),
+                                ));
+                                continue;
+                            }
+                        }
+                        s.receive(Event::Purity(Update::Started(names.clone())));
+                        for name in names {
+                            let risk = if name == "Example A" { 4 } else { 75 };
+                            let exit = Report {
+                                risk: Some(Risk::IpPure(risk)),
+                                ..Report::default()
+                            };
+                            let measured = Measurement::from_report(exit);
+                            cached.insert(name.clone());
+                            s.receive(Event::Purity(Update::Measured(
+                                name,
+                                Ok(Box::new(measured)),
+                            )));
+                        }
+                        s.receive(Event::Purity(Update::Done));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+        s.goto(Page::Proxies);
+        crate::window(s)
+    }
+    let mut app = fixture_on(
+        Root::of::<PurityFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    let badge_a = "label:纯净度 Test group · Example A";
+    app.wait_for("label:选择 Test group · Example A")?;
+    // Progressive disclosure: unmeasured cards do not show a permanent purity button.
+    assert!(!app.shows(badge_a));
+    app.press("label:节点纯净度")?;
+    app.press("label:检测全部")?;
+    app.wait_for(badge_a)?;
+    app.wait_for("96")?;
+    app.wait_for("25")?;
+    app.press(badge_a)?;
+    app.wait_for("纯净度 96 / 100   ·   风险 4% 极度纯净")?;
+    app.press_key("Escape")?;
+    app.press("label:节点纯净度")?;
+    app.press("label:检测全部")?;
+    app.wait_for("全部节点已有近期结果，可点击分数重新检测")?;
+    app.press("label:节点显示设置")?;
+    app.press("仅显示纯净节点（≥ 76）")?;
+    app.press_key("Escape")?;
+    app.wait_for("取消纯净度筛选")?;
+    app.wait_for(badge_a)?;
+    app.wait_for_gone("label:选择 Test group · Example B", Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
 fn proxy_grid_uses_available_width() -> Result<(), String> {
     for (w, h, cols) in [
         (892., 600., 2),
@@ -2818,6 +2904,7 @@ fn ServicesFixture() -> impl IntoElement {
                     network: (t == Target::Exit).then_some(Network::Business),
                     risk: (t == Target::Exit).then_some(Risk::IpPure(10)),
                     secondary_ipv6: (t == Target::Exit).then(|| "2001:db8::2".parse().unwrap()),
+                    ..Report::default()
                 };
                 s.receive(Event::Probe(request.id, t, report));
             }

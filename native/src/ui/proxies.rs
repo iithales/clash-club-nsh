@@ -93,10 +93,17 @@ fn display_menu(s: State) -> View {
             hide,
             move || s.change(Change::Settings(json!({"hideUnavailableProxies":!hide()}))),
         ))
+        .child(choice(
+            "仅显示纯净节点（≥ 76）",
+            purity::SHIELD,
+            move || s.purity.filter.get(),
+            move || s.purity.filter.update(|enabled| *enabled = !*enabled),
+        ))
         .child(separator())
         .child(group("排序"))
         .child(order("default", "默认", "M4 6h16M4 12h12M4 18h8"))
         .child(order("delay", "延迟", TEST_ICON))
+        .child(order("purity", "纯净度优先", purity::SHIELD))
         .child(order(
             "name",
             "名称",
@@ -116,6 +123,10 @@ pub(super) fn options(s: State) -> View {
             move || {
                 row()
                     .gap(px(2.))
+                    .child(when(
+                        move || s.running() && !s.groups.with(|model| model.is_preview()),
+                        move || purity::toolbar(s),
+                    ))
                     .child(icon_button(
                         "搜索全部节点",
                         SEARCH_ICON,
@@ -305,7 +316,7 @@ impl Layout {
                 } else {
                     String::new()
                 };
-                let nodes = if hide || order == "delay" {
+                let mut nodes = if hide || order == "delay" {
                     s.testing_nodes.with(|testing| {
                         s.delays.with(|results| {
                             members(&model, &group, &query, order, hide, results, testing)
@@ -322,6 +333,7 @@ impl Layout {
                         &Default::default(),
                     )
                 };
+                s.purity.arrange(&mut nodes, order);
                 if searching && nodes.is_empty() && !group_matches {
                     continue;
                 }
@@ -337,7 +349,7 @@ impl Layout {
                 } else if nodes.is_empty() {
                     rows.push(Line::NoMatches(
                         group.clone(),
-                        hide && query.trim().is_empty(),
+                        hide && !s.purity.filter.get() && query.trim().is_empty(),
                     ));
                 }
                 for chunk in nodes.chunks(columns.get()) {
@@ -670,6 +682,11 @@ fn node(
     let channel = group.to_owned();
     let choose = name.clone();
     let inline = template.is_some() || simple;
+    let eligible = live
+        && s.groups
+            .with_untracked(|model| crate::engine::probe::purity::eligible(model, &name));
+    let badge_name = name.clone();
+    let has_badge = computed(move || eligible && s.purity.has_badge(&badge_name));
     let solid = move || template.is_some_and(|t| t.solid) && active.get();
     let mut target = if live {
         control(format!("选择 {group} · {name}"), move || {
@@ -724,7 +741,17 @@ fn node(
     );
     let mut line = row()
         .gap(px(if template.is_some() { 9. } else { 3. }))
-        .pr(px(if inline && live { 65. } else { 0. }));
+        .pr(move || {
+            px(if !inline {
+                0.
+            } else if has_badge.get() {
+                108.
+            } else if live {
+                65.
+            } else {
+                0.
+            })
+        });
     for field in fields {
         line = match field {
             NodeField::Name => line.child(
@@ -785,7 +812,15 @@ fn node(
         target = target.child(
             row()
                 .gap(px(4.))
-                .pr(px(if live { 62. } else { 0. }))
+                .pr(move || {
+                    px(if has_badge.get() {
+                        108.
+                    } else if live {
+                        62.
+                    } else {
+                        0.
+                    })
+                })
                 .child(secondary(protocol).text_size(px(11.5)).truncate()),
         )
     }
@@ -810,18 +845,24 @@ fn node(
     if !live {
         return card;
     }
+    let bottom = if simple {
+        6.
+    } else if inline {
+        9.
+    } else {
+        3.
+    };
+    let card = if eligible {
+        card.child(purity::badge(s, group, name.clone(), bottom, solid))
+    } else {
+        card
+    };
     card.child(
         control(format!("测速 {group} · {name}"), move || {
             s.test_delays(vec![name.clone()]);
         })
         .absolute()
-        .bottom(px(if simple {
-            6.
-        } else if inline {
-            9.
-        } else {
-            3.
-        }))
+        .bottom(px(bottom))
         .right(px(5.))
         .min_w(px(50.))
         .h(px(27.))
@@ -907,6 +948,7 @@ fn row_view(layout: Layout, line: Line, live: bool) -> View {
                 button("清除筛选", move || {
                     layout.close_search();
                     s.filter.set(String::new());
+                    s.purity.filter.set(false);
                 })
             }),
     }
@@ -918,9 +960,13 @@ pub(super) fn context_menu(s: State) -> impl IntoElement {
             return view();
         };
         let plugins = s.plugins.get().enabled_node_plugins();
+        let purity_eligible = s
+            .groups
+            .with_untracked(|model| crate::engine::probe::purity::eligible(model, &proxy));
+        let item_count = plugins.len() + usize::from(purity_eligible);
         let win = window();
         let menu_w = 224.;
-        let menu_h = (plugins.len().max(1) as f32 * 34. + 38.).min(380.);
+        let menu_h = (item_count.max(1) as f32 * 34. + 38.).min(380.);
         let x = pos.x.0.min((win.width.0 - menu_w - 12.).max(8.)).max(8.);
         let y = pos.y.0.min((win.height.0 - menu_h - 12.).max(8.)).max(8.);
         let close = move || s.node_menu.set(None);
@@ -940,7 +986,27 @@ pub(super) fn context_menu(s: State) -> impl IntoElement {
                     .truncate(),
             );
 
-        if plugins.is_empty() {
+        if purity_eligible {
+            let target_proxy = proxy.clone();
+            menu = menu.child(
+                control(format!("检测纯净度 · {target_proxy}"), move || {
+                    close();
+                    purity::start_single(s, target_proxy.clone());
+                })
+                .disabled(move || s.purity.busy() || !s.running())
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .min_h(px(32.))
+                .rounded(px(6.))
+                .hover(|h| h.bg(hover()))
+                .child(icon(purity::SHIELD, 13.5, accent()))
+                .child(label("检测纯净度").flex_1().truncate()),
+            );
+        }
+
+        if plugins.is_empty() && !purity_eligible {
             menu = menu.child(secondary("暂无已启用的节点插件").px(px(8.)).py(px(6.)));
         } else {
             for plugin in plugins {
@@ -1028,6 +1094,34 @@ pub(super) fn page(s: State) -> View {
                     .min_h(px(0.))
                     .gap(px(7.))
                     .child(when(move || !live.get(), move || preview_bar(s)))
+                    .child(when(
+                        move || s.purity.filter.get(),
+                        move || {
+                            row()
+                                .child(secondary("仅显示纯净度 ≥ 76 的已评分节点").flex_1())
+                                .child(button("取消纯净度筛选", move || {
+                                    s.purity.filter.set(false)
+                                }))
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            live.get()
+                                && !s.purity.filter.get()
+                                && !s.purity.has_entries()
+                                && !s.purity.busy()
+                                && s.config().is_some_and(|c| {
+                                    string(&c.app, "proxyDisplayOrder") == "purity"
+                                })
+                        },
+                        move || {
+                            row()
+                                .child(secondary("尚未检测纯净度，当前按默认顺序显示").flex_1())
+                                .child(button("检测全部", move || {
+                                    s.panel.set(Some(Panel::Purity(None)))
+                                }))
+                        },
+                    ))
                     .child(when(
                         move || s.find_nodes.get(),
                         move || {

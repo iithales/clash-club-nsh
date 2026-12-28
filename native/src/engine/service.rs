@@ -2,6 +2,7 @@ mod preview;
 use super::{
     api::{Api, Connections, Proxies, ProxyWatch, Rule, Summary},
     events::{Action, Change, CoreProgress, Editor, Event, Page, Status},
+    probe::purity,
     process::{CoreFiles, Inspector, MixedPort, Process, RuntimeConfig, Signal},
     proxy::Lease,
     streams::{Sample, Streams},
@@ -183,6 +184,10 @@ pub(super) struct Service {
     record_from: i64,
     report: (Range, Dimension),
     delay: Option<JoinHandle<()>>,
+    purity: Option<JoinHandle<()>>,
+    purity_store: purity::Store,
+    purity_tx: mpsc::Sender<purity::Progress>,
+    purity_rx: mpsc::Receiver<purity::Progress>,
     preview_job: Option<JoinHandle<()>>,
     preview_cache: Arc<tokio::sync::Mutex<Option<preview::WarmPreview>>>,
     last_inspected_theme: Option<(String, PathBuf)>,
@@ -254,6 +259,7 @@ impl Service {
         let catalog = Catalog::load_for_service(&ws)?;
         let (sample_tx, sample_rx) = mpsc::channel(6);
         let (download_tx, download_rx) = mpsc::channel(2);
+        let (purity_tx, purity_rx) = mpsc::channel(16);
         Ok(Self {
             actions: mpsc::channel(1).1,
             barrier: None,
@@ -297,6 +303,10 @@ impl Service {
             record_from: now(),
             report: Default::default(),
             delay: None,
+            purity: None,
+            purity_store: purity::Store::default(),
+            purity_tx,
+            purity_rx,
             preview_job: None,
             preview_cache: Arc::new(tokio::sync::Mutex::new(None)),
             last_inspected_theme: None,
@@ -474,6 +484,19 @@ impl Service {
                             Err(anyhow::anyhow!("探测期间已切换代理，请重新探测"))
                         }
                         Ok(event)=>{
+                            if let Event::NodePluginResult(res) = &event
+                                && let Some(exit) = &res.exit
+                                && let Some(measured) = purity::Measurement::from_node_exit(exit)
+                            {
+                                let boxed = Box::new(measured);
+                                self.purity_store
+                                    .insert(res.proxy.clone(), Ok(boxed.clone()));
+                                self.emit(Event::Purity(purity::Update::Measured(
+                                    res.proxy.clone(),
+                                    Ok(boxed),
+                                )))
+                                .await;
+                            }
                             if job.origin==self.page || matches!(event, Event::Notice(_) | Event::NodePluginResult(_)) {
                                 self.emit(event).await;
                             }
@@ -500,8 +523,33 @@ impl Service {
                     Some(call)=>self.mcp_request(call).await,
                     None=>self.mcp_cancel(true).await,
                 },
+                Some(progress)=self.purity_rx.recv()=>{
+                    match progress {
+                        purity::Progress::Measured(name, result) => {
+                            if self.purity.is_some() {
+                                self.purity_store.insert(name.clone(), result.clone());
+                                self.emit(Event::Purity(purity::Update::Measured(name, result)))
+                                    .await;
+                            }
+                        }
+                        purity::Progress::Failed(error) => {
+                            if self.purity.is_some() {
+                                self.emit(Event::Failure(format!("纯净度检测失败：{error}")))
+                                    .await;
+                            }
+                        }
+                        purity::Progress::Done => {
+                            self.purity = None;
+                            self.emit(Event::Purity(purity::Update::Done)).await;
+                        }
+                    }
+                }
                 _=schedule.tick()=> {
                     if let Some(process) = &mut self.process { process.pages.expire(); }
+                    let expired = self.purity_store.prune_expired();
+                    if !expired.is_empty() {
+                        self.emit(Event::Purity(purity::Update::Expired(expired))).await;
+                    }
                     if self.listening() { self.portrait.save(&self.ws); }
                     self.scheduled();
                 },
@@ -1360,6 +1408,7 @@ impl Service {
         self.probes.cancel();
         self.tun_override = None;
         self.started_at_login = false;
+        self.reset_purity().await;
         let proxy = self.release().await;
         Self::finish_live(self.live.take(), self.usage.as_mut(), &self.events).await;
         self.streams.stop();
@@ -1896,6 +1945,7 @@ impl Service {
                         .process
                         .as_ref()
                         .map(|p| (p.api.clone(), p.files.clone())),
+                    proxy_port: self.active_mixed_port(),
                     assets: self.assets.clone(),
                     current: self.catalog.current().to_owned(),
                     local_scripts: Value::Null,
@@ -2101,6 +2151,7 @@ impl Service {
             let _ = rpc
                 .call("network.update", json!({"interfaceChanged": true}))
                 .await;
+            self.reset_purity().await;
             self.emit(Event::InvalidateProbes).await;
         }
     }
@@ -2352,6 +2403,7 @@ impl Service {
             }
             tx.commit()?;
             if invalidate_probes {
+                self.reset_purity().await;
                 self.emit(Event::InvalidateProbes).await;
             }
             self.tun_override = tun_override;
@@ -2735,6 +2787,7 @@ impl Service {
                         .process
                         .as_ref()
                         .map(|p| (p.api.clone(), p.files.clone())),
+                    proxy_port: self.active_mixed_port(),
                     assets: self.assets.clone(),
                     current: self.catalog.current().to_owned(),
                 };
@@ -2946,6 +2999,14 @@ impl Service {
             Unfix(group) => self.select_proxy(&group, "").await?,
             ProfileNodes(serial, id, names) => self.profile_nodes(serial, id, names).await,
             Delay(serial, names) => self.delay(serial, names)?,
+            Purity { names, force } => self.start_purity(names, force).await?,
+            CancelPurity => {
+                self.cancel_purity();
+                self.emit(Event::Purity(purity::Update::Done)).await;
+            }
+            ClearPurityCache => {
+                self.reset_purity().await;
+            }
             Close(id) => self.api()?.close(id.as_deref()).await?,
             ToggleRule(i, disabled) => {
                 self.api()?.toggle_rule(i, disabled).await?;
@@ -2953,6 +3014,7 @@ impl Service {
             }
             UpdateProvider(kind, name) => {
                 self.api()?.refresh_provider(&kind, &name).await?;
+                self.reset_purity().await;
                 self.refresh_after_change("已更新外部资源").await;
             }
             UpdateGeo => {
@@ -3074,6 +3136,64 @@ impl Service {
             .as_u64()
             .unwrap_or(DEFAULT_DELAY_TEST_TIMEOUT);
         (url, ms)
+    }
+
+    fn cancel_purity(&mut self) {
+        if let Some(task) = self.purity.take() {
+            task.abort();
+        }
+        while self.purity_rx.try_recv().is_ok() {}
+    }
+
+    async fn reset_purity(&mut self) {
+        self.cancel_purity();
+        self.purity_store.clear();
+        self.emit(Event::Purity(purity::Update::Reset)).await;
+    }
+
+    fn active_mixed_port(&self) -> Option<u16> {
+        self.mixed_available()
+            .then(|| {
+                self.catalog.control["mixed-port"]
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|&port| port > 0)
+            })
+            .flatten()
+    }
+
+    async fn start_purity(&mut self, mut names: Vec<String>, force: bool) -> Result<()> {
+        ensure!(
+            self.purity.as_ref().is_none_or(JoinHandle::is_finished),
+            "已有纯净度检测正在运行"
+        );
+        let api = self.api()?.clone();
+        let rpc = api.ipc()?.clone();
+        ensure!(
+            rpc.supports("probe.outboundIp") && rpc.supports("route.watch"),
+            "当前内核不支持指定节点探测"
+        );
+        let model = api.topology().await?;
+        names.sort_unstable();
+        names.dedup();
+        names.retain(|name| purity::eligible(&model, name));
+        ensure!(!names.is_empty(), "没有可检测的节点，请刷新代理组");
+        if !force {
+            names.retain(|name| !self.purity_store.has_fresh_score(name));
+            if names.is_empty() {
+                self.emit(Event::Notice(
+                    "全部节点已有近期结果，可点击分数重新检测".into(),
+                ))
+                .await;
+                return Ok(());
+            }
+        }
+        let enrich_details = force || names.len() == 1;
+        self.emit(Event::Purity(purity::Update::Started(names.clone())))
+            .await;
+        let tx = self.purity_tx.clone();
+        self.purity = Some(tokio::spawn(purity::run(rpc, names, enrich_details, tx)));
+        Ok(())
     }
 
     fn delay(&mut self, serial: u64, names: Vec<String>) -> Result<()> {

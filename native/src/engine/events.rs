@@ -162,6 +162,9 @@ pub enum Action {
     Unfix(String),
     ProfileNodes(u64, String, Vec<String>),
     Delay(u64, Vec<String>),
+    Purity { names: Vec<String>, force: bool },
+    CancelPurity,
+    ClearPurityCache,
     Close(Option<String>),
     ToggleRule(usize, bool),
     UpdateProvider(String, String),
@@ -186,6 +189,9 @@ impl Action {
             Self::View(_)
                 | Self::ViewRoutes
                 | Self::ProxyStates(_)
+                | Self::Purity { .. }
+                | Self::CancelPurity
+                | Self::ClearPurityCache
                 | Self::Arrival(..)
                 | Self::Probe(_)
                 | Self::Usage(_, _)
@@ -270,6 +276,7 @@ pub enum Event {
     ProfileDelay(u64, String, u32),
     ProfileDone(u64, Option<String>),
     Delay(u64, String, u32),
+    Purity(super::probe::purity::Update),
     DelayBatch(std::collections::HashMap<String, u32>),
     DelaysDone(u64),
     Usage(Arc<Report>),

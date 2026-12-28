@@ -473,7 +473,7 @@ fn location(r: &Report) -> String {
     }
 }
 
-fn network_name(kind: Network) -> &'static str {
+pub(in crate::ui) fn network_name(kind: Network) -> &'static str {
     match kind {
         Network::Business => "商业网络",
         Network::Hosting => "机房网络",
@@ -482,16 +482,9 @@ fn network_name(kind: Network) -> &'static str {
     }
 }
 
-fn exit_risk(risk: u8) -> (String, u32) {
-    let (level, color) = match risk {
-        0..15 => ("极度纯净", 0x166534ff),
-        15..25 => ("纯净", 0x269444ff),
-        25..40 => ("中性", 0x9acb19ff),
-        40..50 => ("轻度风险", 0xeab308ff),
-        50..70 => ("中度风险", 0xf97316ff),
-        _ => ("极度风险", 0xdc2626ff),
-    };
-    (format!("{risk}% {level}"), color)
+pub(in crate::ui) fn exit_risk(risk: u8) -> (String, u32) {
+    let level = crate::engine::probe::RiskLevel::from_risk(risk);
+    (format!("{risk}% {}", level.label()), level.color())
 }
 
 fn with_risk(line: View, risk: Option<Risk>) -> View {

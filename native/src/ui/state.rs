@@ -51,6 +51,8 @@ pub(super) enum Panel {
         action: Action,
     },
     Detail(String, String),
+    Purity(Option<String>),
+    PurityReport(String),
     NodePluginLoading {
         plugin_id: String,
         plugin_name: String,
@@ -125,6 +127,7 @@ pub(crate) struct State {
     pub(super) probes: Signal<themes::Results>,
     pub(super) preview: library::Preview,
     pub delays: Signal<HashMap<String, u32>>,
+    pub(super) purity: purity::Controls,
     pub expanded: Signal<Option<BTreeSet<String>>>,
     pub show_hidden: Signal<bool>,
     pub testing: Signal<bool>,
@@ -211,6 +214,7 @@ impl State {
             probes: signal(themes::Results::default()),
             preview: library::Preview::new(),
             delays: signal(HashMap::new()),
+            purity: purity::Controls::new(),
             expanded: signal(None),
             show_hidden: signal(false),
             testing: signal(false),
@@ -730,6 +734,7 @@ impl State {
                 }
                 if profile_changed || pid_changed {
                     self.end_test();
+                    self.purity.reset();
                     self.counts.set((None, None));
                     self.route_selection.set(None);
                     self.routes.set(None);
@@ -1005,6 +1010,7 @@ impl State {
                     self.preview.finish_load(error);
                 }
             }
+            Event::Purity(update) => self.purity.receive(update),
             Event::Delay(serial, name, ms) => {
                 if self.delay_serial.get_untracked() != serial {
                     return;
@@ -1108,6 +1114,7 @@ impl State {
                 self.panel.set(Some(Panel::Edit(editor)));
             }
             Event::Exited => {
+                self.purity.reset();
                 self.client.replace(None);
                 self.feedback.reset();
                 self.palette.set(false);

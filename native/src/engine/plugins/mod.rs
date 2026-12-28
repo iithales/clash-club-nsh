@@ -43,6 +43,12 @@ pub struct NodeExitInfo {
     pub city: Option<String>,
     pub network: Option<crate::engine::probe::Network>,
     pub risk: Option<crate::engine::probe::Risk>,
+    pub operator: Option<String>,
+    pub vpn: Option<bool>,
+    pub proxy: Option<bool>,
+    pub tor: Option<bool>,
+    pub abuse: Option<bool>,
+    pub listed: Option<bool>,
     pub delay_ms: i64,
     pub chains: String,
 }
@@ -70,6 +76,15 @@ pub struct NodePluginResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeLookup {
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub via: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePlugin {
     pub id: String,
     pub name: String,
@@ -78,6 +93,8 @@ pub struct NodePlugin {
     pub enabled: bool,
     #[serde(default)]
     pub needs: Vec<String>,
+    #[serde(default)]
+    pub lookup: Option<NodeLookup>,
     #[serde(default)]
     pub source: String,
 }

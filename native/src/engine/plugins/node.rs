@@ -1,17 +1,75 @@
 //! Right-click node plugins: built-in Concord probe plugins + sandboxed QuickJS scripts.
-use super::{Badge, BadgeTone, NodeExitInfo, NodePlugin, NodePluginResult, NodeServiceItem};
+use super::{
+    Badge, BadgeTone, NodeExitInfo, NodeLookup, NodePlugin, NodePluginResult, NodeServiceItem,
+};
 use crate::{
-    config::{array, string},
+    config::{array, string, subscription::read_body},
     engine::{
         probe::{self, Network, Risk},
         process::rpc::Rpc,
     },
 };
 use anyhow::{Context, Result, ensure};
+use reqwest::{
+    Client, Proxy, Url,
+    header::{HeaderName, HeaderValue},
+};
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    time::{Duration, Instant},
+};
 
 pub const BUILTIN_FULL: &str = "builtin:full";
+
+/// Ready-to-import QuickJS node plugin template for third-party IP reputation
+/// providers (AbuseIPDB, Scamalytics, IPQualityScore, etc.). The core executes
+/// the declarative HTTPS `lookup` with core-controlled routing and passes the
+/// parsed response into `run(ctx)`.
+pub const REPUTATION_TEMPLATE: &str = r#"defineNodePlugin({
+  id: 'reputation.abuseipdb',
+  name: 'AbuseIPDB 信誉查询',
+  description: '通过第三方信誉接口查询节点出口 IP（支持替换为 Scamalytics / IPQualityScore 等）',
+  needs: ['exit'],
+  lookup: {
+    url: 'https://api.abuseipdb.com/api/v2/check?ipAddress={ip}&maxAgeInDays=90',
+    headers: {
+      Key: 'YOUR_API_KEY',
+      Accept: 'application/json'
+    },
+    via: 'core'
+  },
+  run(ctx) {
+    const ip = ctx.exit?.ip ?? '-';
+    const data = ctx.lookup?.json?.data;
+    if (!ctx.lookup?.ok || !data) {
+      return {
+        title: 'AbuseIPDB 查询失败',
+        badges: [{ label: '查询失败', tone: 'danger' }],
+        rows: [['出口 IP', ip], ['错误', ctx.lookup?.error ?? '请检查 API Key 或额度']]
+      };
+    }
+    const risk = Number(data.abuseConfidenceScore ?? 0);
+    const purity = Math.max(0, Math.min(100, 100 - risk));
+    const tone = risk < 25 ? 'good' : risk < 50 ? 'warn' : 'danger';
+    return {
+      title: `纯净度 ${purity} / 100`,
+      badges: [
+        { label: `举报置信度 ${risk}%`, tone },
+        { label: `举报 ${data.totalReports ?? 0} 次`, tone: data.totalReports ? 'warn' : 'good' }
+      ],
+      rows: [
+        ['出口 IP', data.ipAddress || ip],
+        ['ISP', data.isp || ctx.exit?.operator || '未知'],
+        ['国家/地区', data.countryCode || ctx.exit?.country || '未知'],
+        ['用途类型', data.usageType || '未知'],
+        ['Tor 出口', data.isTor ? '是' : '否']
+      ]
+    };
+  }
+});
+"#;
 
 pub fn builtins() -> Vec<NodePlugin> {
     vec![NodePlugin {
@@ -22,6 +80,7 @@ pub fn builtins() -> Vec<NodePlugin> {
         builtin: true,
         enabled: true,
         needs: vec!["exit".into(), "services".into()],
+        lookup: None,
         source: String::new(),
     }]
 }
@@ -49,6 +108,12 @@ struct ExitProbe {
     city_name: Option<String>,
     network: Option<Network>,
     risk: Option<Risk>,
+    operator: Option<String>,
+    vpn: Option<bool>,
+    proxy: Option<bool>,
+    tor: Option<bool>,
+    abuse: Option<bool>,
+    listed: Option<bool>,
     delay_ms: i64,
     chains: String,
 }
@@ -63,6 +128,12 @@ impl ExitProbe {
             city: self.city_name.clone(),
             network: self.network,
             risk: self.risk,
+            operator: self.operator.clone(),
+            vpn: self.vpn,
+            proxy: self.proxy,
+            tor: self.tor,
+            abuse: self.abuse,
+            listed: self.listed,
             delay_ms: self.delay_ms,
             chains: self.chains.clone(),
         }
@@ -168,6 +239,12 @@ async fn probe_exit(rpc: &Rpc, proxy: &str) -> Result<ExitProbe> {
         city_name: data.city,
         network: data.network,
         risk: data.risk,
+        operator: data.operator,
+        vpn: data.vpn,
+        proxy: data.proxy,
+        tor: data.tor,
+        abuse: data.abuse,
+        listed: data.listed,
         delay_ms,
         chains,
     })
@@ -251,19 +328,16 @@ fn exit_badges_and_rows(
         });
     }
     if let Some(risk) = exit.risk {
-        let (score, estimated) = match risk {
-            Risk::IpPure(s) => (s, false),
-            Risk::Estimated(s) => (s, true),
+        let score = risk.value();
+        let level = risk.level();
+        let tone = match level {
+            probe::RiskLevel::VeryClean | probe::RiskLevel::Clean => BadgeTone::Good,
+            probe::RiskLevel::Neutral | probe::RiskLevel::LowRisk => BadgeTone::Warn,
+            probe::RiskLevel::MediumRisk | probe::RiskLevel::HighRisk => BadgeTone::Danger,
         };
-        let (tier, tone) = match score {
-            0..=15 => ("极度纯净", BadgeTone::Good),
-            16..=35 => ("纯净", BadgeTone::Good),
-            36..=60 => ("一般", BadgeTone::Warn),
-            _ => ("高风险", BadgeTone::Danger),
-        };
-        let prefix = if estimated { "估算 " } else { "" };
+        let prefix = if risk.is_estimated() { "估算 " } else { "" };
         badges.push(Badge {
-            label: format!("{prefix}{score}% {tier}"),
+            label: format!("{prefix}{score}% {}", level.label()),
             tone,
         });
     }
@@ -406,7 +480,12 @@ fn google_region_and_antigravity(
     (badge, antigravity)
 }
 
-pub async fn run(rpc: &Rpc, plugin: &NodePlugin, proxy: &str) -> Result<NodePluginResult> {
+pub async fn run(
+    rpc: &Rpc,
+    plugin: &NodePlugin,
+    proxy: &str,
+    proxy_port: Option<u16>,
+) -> Result<NodePluginResult> {
     ensure!(!proxy.trim().is_empty(), "请选择有效的代理节点");
     match plugin.id.as_str() {
         BUILTIN_FULL => {
@@ -456,7 +535,196 @@ pub async fn run(rpc: &Rpc, plugin: &NodePlugin, proxy: &str) -> Result<NodePlug
                 services,
             })
         }
-        _ => run_custom_script(rpc, plugin, proxy).await,
+        _ => run_custom_script(rpc, plugin, proxy, proxy_port).await,
+    }
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    match ip {
+        IpAddr::V4(v) => {
+            let [first, second, ..] = v.octets();
+            v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_multicast()
+                || first == 0
+                || first >= 240
+                || (first == 100 && (64..128).contains(&second))
+                || (first == 198 && (18..=19).contains(&second))
+        }
+        IpAddr::V6(v) => {
+            v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || v.is_unique_local()
+                || v.is_unicast_link_local()
+        }
+    }
+}
+
+fn is_disallowed_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v)) => is_disallowed_ip(IpAddr::V4(v)),
+        Some(url::Host::Ipv6(v)) => is_disallowed_ip(IpAddr::V6(v)),
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+        }
+        None => true,
+    }
+}
+
+fn parse_lookup(raw: &Value) -> Result<Option<NodeLookup>> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    ensure!(raw.is_object(), "节点插件 lookup 必须是一个对象");
+    let url_str = string(raw, "url").trim().to_owned();
+    let url = Url::parse(&url_str).context("节点插件 lookup.url 必须是完整的 HTTPS 地址")?;
+    let placeholders = url_str.matches("{ip}").count();
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && placeholders <= 1
+            && (placeholders == 0
+                || (!url[..url::Position::BeforePath].contains("{ip}")
+                    && (url.path().contains("%7Bip%7D")
+                        || url.query().is_some_and(|query| query.contains("{ip}"))))),
+        "节点插件 lookup.url 必须是公网 HTTPS 地址，且 {{ip}} 占位符仅允许出现在路径或查询参数中"
+    );
+    ensure!(
+        !is_disallowed_host(&url),
+        "节点插件 lookup.url 不允许访问本机或内网地址"
+    );
+    let via = match string(raw, "via").trim() {
+        "" | "core" => "core".to_owned(),
+        "node" => "node".to_owned(),
+        _ => anyhow::bail!("节点插件 lookup.via 仅支持 'core' 或 'node'"),
+    };
+    let mut headers = BTreeMap::new();
+    if let Some(map) = raw.get("headers").and_then(Value::as_object) {
+        ensure!(map.len() <= 8, "节点插件 lookup.headers 最多 8 个请求头");
+        for (name, val) in map {
+            let v = val
+                .as_str()
+                .context("节点插件 lookup.headers 的值必须为字符串")?;
+            let header_name = HeaderName::from_bytes(name.as_bytes())
+                .with_context(|| format!("无效的请求头名称：{name}"))?;
+            ensure!(
+                !matches!(
+                    header_name.as_str(),
+                    "host" | "connection" | "content-length" | "proxy-authorization"
+                ),
+                "请求头 {name} 不允许在插件中覆盖"
+            );
+            HeaderValue::from_str(v).with_context(|| format!("无效的请求头值：{name}"))?;
+            headers.insert(name.clone(), v.to_owned());
+        }
+    }
+    ensure!(
+        via != "node" || headers.is_empty(),
+        "lookup.via = 'node' 暂不支持自定义请求头，请使用 via: 'core'"
+    );
+    Ok(Some(NodeLookup {
+        url: url_str,
+        headers,
+        via,
+    }))
+}
+
+async fn run_lookup(
+    rpc: &Rpc,
+    spec: &NodeLookup,
+    proxy: &str,
+    exit_ip: Option<&str>,
+    proxy_port: Option<u16>,
+) -> Value {
+    let url = if spec.url.contains("{ip}") {
+        let Some(ip) = exit_ip.and_then(|s| s.parse::<IpAddr>().ok()) else {
+            return json!({"ok": false, "error": "未能获取节点出口 IP"});
+        };
+        spec.url.replace("{ip}", &ip.to_canonical().to_string())
+    } else {
+        spec.url.clone()
+    };
+    if spec.via == "node" {
+        let result: Result<Value> = async {
+            let stamp = rpc.subscribe("route.watch", json!({})).await?.snapshot;
+            let reply = rpc
+                .call(
+                    "probe.outboundIp",
+                    json!({"proxy": proxy, "urls": [url], "timeout": 6500}),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("内核探测失败"))?;
+            check_stamp(&reply, &stamp)?;
+            ensure!(reply["error"].is_null(), "节点无法连接目标接口");
+            let text = string(&reply, "body");
+            ensure!(text.len() <= 65536, "接口响应过大");
+            let parsed = serde_json::from_str::<Value>(text).ok();
+            Ok(json!({
+                "ok": true,
+                "status": 200,
+                "json": parsed,
+                "text": text,
+            }))
+        }
+        .await;
+        return match result {
+            Ok(v) => v,
+            Err(err) => json!({"ok": false, "error": err.to_string()}),
+        };
+    }
+    let headers = spec.headers.clone();
+    let result: Result<Value> = async {
+        let client = tokio::task::spawn_blocking(move || {
+            let mut builder = Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(8));
+            if let Some(port) = proxy_port {
+                builder = builder
+                    .no_proxy()
+                    .proxy(Proxy::all(format!("http://127.0.0.1:{port}"))?);
+            }
+            builder.build()
+        })
+        .await
+        .context("无法初始化插件请求客户端")??;
+        let mut req = client.get(&url);
+        for (name, val) in &headers {
+            let mut value = HeaderValue::from_str(val)?;
+            value.set_sensitive(true);
+            req = req.header(HeaderName::from_bytes(name.as_bytes())?, value);
+        }
+        let resp = req.send().await.context("无法连接自定义信誉接口")?;
+        let status = resp.status().as_u16();
+        let ok = resp.status().is_success();
+        let bytes = read_body(resp, 65536).await?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        Ok(json!({
+            "ok": ok,
+            "status": status,
+            "json": parsed,
+            "text": text,
+            "error": (!ok).then(|| format!("HTTP {status}")),
+        }))
+    }
+    .await;
+    match result {
+        Ok(v) => v,
+        Err(err) => json!({"ok": false, "error": err.to_string()}),
     }
 }
 
@@ -469,6 +737,7 @@ pub async fn run(rpc: &Rpc, plugin: &NodePlugin, proxy: &str) -> Result<NodePlug
 ///   name: '我的节点检测',
 ///   description: '自定义展示出口与解锁',
 ///   needs: ['exit', 'services'],
+///   lookup: { url: 'https://example.com/check?ip={ip}', headers: {}, via: 'core' },
 ///   run(ctx) {
 ///     return { title: ctx.node.name, badges: [{ label: 'OK', tone: 'good' }], rows: [['IP', ctx.exit?.ip ?? '-']] };
 ///   }
@@ -493,12 +762,17 @@ pub fn inspect_script(source: &str) -> Result<NodePlugin> {
         !name.is_empty() && name.chars().count() <= 40,
         "节点插件名称无效"
     );
-    let needs = array(&raw, "needs")
+    let lookup = parse_lookup(&raw["lookup"])?;
+    let mut needs = array(&raw, "needs")
         .iter()
         .filter_map(Value::as_str)
         .filter(|s| matches!(*s, "exit" | "services"))
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    if lookup.as_ref().is_some_and(|l| l.url.contains("{ip}")) && !needs.iter().any(|n| n == "exit")
+    {
+        needs.push("exit".into());
+    }
     Ok(NodePlugin {
         id,
         name,
@@ -510,6 +784,7 @@ pub fn inspect_script(source: &str) -> Result<NodePlugin> {
         } else {
             needs
         },
+        lookup,
         source: source.to_owned(),
     })
 }
@@ -518,21 +793,49 @@ async fn run_custom_script(
     rpc: &Rpc,
     plugin: &NodePlugin,
     proxy: &str,
+    proxy_port: Option<u16>,
 ) -> Result<NodePluginResult> {
-    let want_exit = plugin.needs.iter().any(|n| n == "exit");
+    let want_exit = plugin.needs.iter().any(|n| n == "exit")
+        || plugin
+            .lookup
+            .as_ref()
+            .is_some_and(|l| l.url.contains("{ip}"));
     let want_services = plugin.needs.iter().any(|n| n == "services");
-    let exit_val = if want_exit {
-        probe_exit(rpc, proxy).await.ok().map(|e| {
-            json!({
-                "ip": e.ip,
-                "location": e.location,
-                "country": e.country,
-                "network": e.network.map(|n| format!("{n:?}").to_lowercase()),
-                "risk": e.risk.map(|r| match r { Risk::IpPure(v) | Risk::Estimated(v) => v }),
-                "delay": e.delay_ms,
-                "chains": e.chains,
-            })
+    let exit_probe = if want_exit {
+        probe_exit(rpc, proxy).await.ok()
+    } else {
+        None
+    };
+    let exit_val = exit_probe.as_ref().map(|e| {
+        json!({
+            "ip": e.ip,
+            "secondaryIpv6": e.secondary_ipv6,
+            "location": e.location,
+            "country": e.country,
+            "network": e.network.map(|n| format!("{n:?}").to_lowercase()),
+            "risk": e.risk.map(Risk::value),
+            "purity": e.risk.map(Risk::purity),
+            "operator": e.operator,
+            "vpn": e.vpn,
+            "proxy": e.proxy,
+            "tor": e.tor,
+            "abuse": e.abuse,
+            "listed": e.listed,
+            "delay": e.delay_ms,
+            "chains": e.chains,
         })
+    });
+    let lookup_val = if let Some(spec) = &plugin.lookup {
+        Some(
+            run_lookup(
+                rpc,
+                spec,
+                proxy,
+                exit_probe.as_ref().map(|e| e.ip.as_str()),
+                proxy_port,
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -559,6 +862,7 @@ async fn run_custom_script(
     let ctx = json!({
         "node": { "name": proxy },
         "exit": exit_val,
+        "lookup": lookup_val,
         "services": services_val,
     });
     let source = plugin.source.clone();
@@ -611,7 +915,7 @@ async fn run_custom_script(
         title,
         badges,
         rows,
-        exit: None,
+        exit: exit_probe.map(|e| e.to_info()),
         services: Vec::new(),
     })
 }
@@ -638,7 +942,7 @@ fn eval_plugin_js(script: &str, ctx_input: Option<&Value>) -> Result<Value> {
                 run.call((parsed,))?
             } else {
                 c.eval(
-                    "(() => { const p = globalThis.__clubPlugin; return { id: p.id || '', name: p.name || '', description: p.description || '', needs: Array.isArray(p.needs) ? p.needs : [] }; })()",
+                    "(() => { const p = globalThis.__clubPlugin; return { id: p.id || '', name: p.name || '', description: p.description || '', needs: Array.isArray(p.needs) ? p.needs : [], lookup: p.lookup && typeof p.lookup === 'object' ? p.lookup : null }; })()",
                 )?
             };
             let Some(encoded) = c.json_stringify(result)? else {
@@ -687,6 +991,55 @@ defineNodePlugin({
     }
 
     #[test]
+    fn reputation_plugin_template_validates_and_runs_in_sandbox() -> Result<()> {
+        let plugin = inspect_script(REPUTATION_TEMPLATE)?;
+        assert_eq!(plugin.id, "reputation.abuseipdb");
+        assert!(plugin.needs.iter().any(|n| n == "exit"));
+        let lookup = plugin.lookup.as_ref().expect("lookup spec");
+        assert_eq!(lookup.via, "core");
+        assert!(lookup.url.contains("{ip}"));
+        let out = eval_plugin_js(
+            REPUTATION_TEMPLATE,
+            Some(&json!({
+                "node": {"name": "US 01"},
+                "exit": {"ip": "203.0.113.5", "country": "US", "operator": "Example ISP"},
+                "lookup": {
+                    "ok": true,
+                    "status": 200,
+                    "json": {"data": {"ipAddress": "203.0.113.5", "abuseConfidenceScore": 18, "totalReports": 2, "isp": "Example ISP", "countryCode": "US", "usageType": "Data Center", "isTor": false}}
+                }
+            })),
+        )?;
+        assert_eq!(out["title"], "纯净度 82 / 100");
+        assert_eq!(out["badges"][0]["label"], "举报置信度 18%");
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_validation_blocks_private_hosts_and_unsafe_headers() {
+        for bad in [
+            json!({"url": "http://example.org/?ip={ip}"}),
+            json!({"url": "https://{ip}.example.org/"}),
+            json!({"url": "https://127.0.0.1/check/{ip}"}),
+            json!({"url": "https://192.168.1.1/check/{ip}"}),
+            json!({"url": "https://localhost/check/{ip}"}),
+            json!({"url": "https://example.org/{ip}", "headers": {"Host": "evil.com"}}),
+            json!({"url": "https://example.org/{ip}", "headers": {"Key": "abc"}, "via": "node"}),
+            json!({"url": "https://example.org/{ip}", "via": "direct"}),
+        ] {
+            assert!(parse_lookup(&bad).is_err(), "expected rejection for {bad}");
+        }
+        let ok = parse_lookup(&json!({
+            "url": "https://api.ipqualityscore.com/api/json/ip/demo/{ip}",
+            "headers": {"Accept": "application/json"},
+            "via": "core"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.via, "core");
+    }
+
+    #[test]
     fn google_geo_badge_detects_cn_and_synthesizes_antigravity() {
         let exit = NodeExitInfo {
             ip: "187.33.153.196".into(),
@@ -696,6 +1049,12 @@ defineNodePlugin({
             city: None,
             network: None,
             risk: None,
+            operator: None,
+            vpn: None,
+            proxy: None,
+            tor: None,
+            abuse: None,
+            listed: None,
             delay_ms: 200,
             chains: String::new(),
         };

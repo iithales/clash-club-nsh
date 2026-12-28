@@ -130,12 +130,31 @@ fn node_plugins_tab(s: State) -> View {
                     )),
             )
             .child(
-                primary_button("导入 JS 插件", move || {
-                    pick_file("选择节点插件 (.js)", "js", move |path| {
-                        s.send(Action::Plugin(PluginAction::ImportNodePlugin(path)));
-                    });
-                })
-                .disabled(move || s.busy.get()),
+                row()
+                    .gap(px(8.))
+                    .child(button("复制信誉插件模板", move || {
+                        spawn(async move {
+                            match set_clipboard_text(
+                                crate::engine::plugins::node::REPUTATION_TEMPLATE.to_owned(),
+                            )
+                            .await
+                            {
+                                ClipboardWrite::Failed => s.error("无法写入系统剪贴板".into()),
+                                ClipboardWrite::Requested => s.notify("已请求复制第三方信誉插件模板"),
+                                ClipboardWrite::Written => s.notify(
+                                    "已复制第三方信誉插件模板，填写 API Key 后保存为 .js 导入即可",
+                                ),
+                            }
+                        });
+                    }))
+                    .child(
+                        primary_button("导入 JS 插件", move || {
+                            pick_file("选择节点插件 (.js)", "js", move |path| {
+                                s.send(Action::Plugin(PluginAction::ImportNodePlugin(path)));
+                            });
+                        })
+                        .disabled(move || s.busy.get()),
+                    ),
             ),
     );
 
@@ -171,7 +190,7 @@ fn node_plugins_tab(s: State) -> View {
             .child(secondary("自定义脚本插件").text_size(px(12.)).mb(px(4.)));
         if custom.is_empty() {
             custom_card = custom_card.child(
-                secondary("尚未导入自定义节点脚本。脚本需调用 defineNodePlugin({ id, name, description, needs: ['exit', 'services'], run(ctx) { ... } })。")
+                secondary("尚未导入自定义节点脚本。脚本需调用 defineNodePlugin({ id, name, description, needs: ['exit', 'services'], lookup?: { url, headers, via: 'core' | 'node' }, run(ctx) { ... } })，支持接入 AbuseIPDB、Scamalytics、IPQualityScore 等第三方信誉源。")
                     .py(px(8.)),
             );
         } else {

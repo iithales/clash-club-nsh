@@ -227,6 +227,20 @@ fn estimated_risk(risk: &Value, network: Option<Network>) -> Option<Risk> {
     Some(Risk::Estimated(score.min(100)))
 }
 
+fn operator(data: &Value) -> Option<String> {
+    [
+        &data["asOrganization"],
+        &data["isp"],
+        &data["asn"]["org"],
+        &data["company"]["name"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|text| !text.is_empty() && text.len() <= 160 && !text.contains(char::is_control))
+    .map(str::to_owned)
+}
+
 fn locality(value: &Value) -> Option<String> {
     let text = value.as_str()?.trim();
     (!text.is_empty()
@@ -284,6 +298,12 @@ fn exit(data: &Value) -> Option<Report> {
             .or_else(|| locality(&data["subdivision"]))
             .or_else(|| locality(&data["region"])),
         city: locality(&data["location"]["city"]).or_else(|| locality(&data["city"])),
+        operator: operator(data),
+        vpn: risk["is_vpn"].as_bool(),
+        proxy: risk["is_proxy"].as_bool(),
+        tor: risk["is_tor"].as_bool(),
+        abuse: risk["is_abuser"].as_bool(),
+        listed: risk["is_blacklisted"].as_bool(),
         ..Report::default()
     })
 }
@@ -334,6 +354,12 @@ pub(super) fn combine(observations: &[Report]) -> Report {
         .unwrap_or(first);
     result.region = location.region.clone();
     result.city = location.city.clone();
+    result.operator = compatible.clone().find_map(|r| r.operator.clone());
+    result.vpn = compatible.clone().find_map(|r| r.vpn);
+    result.proxy = compatible.clone().find_map(|r| r.proxy);
+    result.tor = compatible.clone().find_map(|r| r.tor);
+    result.abuse = compatible.clone().find_map(|r| r.abuse);
+    result.listed = compatible.clone().find_map(|r| r.listed);
     result
 }
 
