@@ -14,6 +14,13 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    SubscriptionYaml,
+    CompiledYaml,
+    ShareLinks,
+}
+
 #[derive(Clone)]
 pub enum Request {
     Preview {
@@ -25,7 +32,7 @@ pub enum Request {
     Export {
         id: String,
         path: PathBuf,
-        links: bool,
+        format: ExportFormat,
     },
     Definition(String),
 }
@@ -321,7 +328,7 @@ impl Inspector {
             check_size(&out)?;
             out
         };
-        Ok((text, "已导出展开后的订阅 YAML".into()))
+        Ok((text, "已导出订阅 YAML".into()))
     }
 }
 
@@ -566,21 +573,54 @@ impl Service {
                 }
                 Event::ProfilePreview(serial, report)
             }
-            Request::Inspect(ref id) | Request::Export { ref id, .. } => {
+            Request::Inspect(ref id) => {
                 let item = self.catalog.item(Kind::Profile, id)?;
                 let text = self
                     .catalog
                     .read(&self.ws, &Document::Profile(id.clone()))?;
                 let inspector = self.inspector().await?;
                 let plain = inspector.plain(&text, item).await?;
-                if let Request::Export { path, links, .. } = request {
-                    let (body, notice) = inspector.export_profile(&plain, links).await?;
+                Event::Detail("订阅解析结果".into(), inspector.inspect(&plain).await?)
+            }
+            Request::Export { id, path, format } => match format {
+                ExportFormat::CompiledYaml => {
+                    let cfg = self.catalog.draft().compile_export(&self.ws, &id)?;
+                    let body = yaml(&cfg)?;
+                    check_size(&body)?;
+                    export_new(&path, body.as_bytes())?;
+                    Event::Notice("已导出编译后的订阅 YAML".into())
+                }
+                ExportFormat::SubscriptionYaml => {
+                    let item = self.catalog.item(Kind::Profile, &id)?;
+                    if config::aggregate::is_aggregate(item) {
+                        let cfg = self.catalog.draft().profile(&self.ws, &id)?;
+                        let body = yaml(&cfg)?;
+                        check_size(&body)?;
+                        export_new(&path, body.as_bytes())?;
+                        Event::Notice("已导出订阅 YAML".into())
+                    } else {
+                        let text = self
+                            .catalog
+                            .read(&self.ws, &Document::Profile(id.clone()))?;
+                        let inspector = self.inspector().await?;
+                        let plain = inspector.plain(&text, item).await?;
+                        let (body, notice) = inspector.export_profile(&plain, false).await?;
+                        export_new(&path, body.as_bytes())?;
+                        Event::Notice(notice)
+                    }
+                }
+                ExportFormat::ShareLinks => {
+                    let item = self.catalog.item(Kind::Profile, &id)?;
+                    let text = self
+                        .catalog
+                        .read(&self.ws, &Document::Profile(id.clone()))?;
+                    let inspector = self.inspector().await?;
+                    let plain = inspector.plain(&text, item).await?;
+                    let (body, notice) = inspector.export_profile(&plain, true).await?;
                     export_new(&path, body.as_bytes())?;
                     Event::Notice(notice)
-                } else {
-                    Event::Detail("订阅解析结果".into(), inspector.inspect(&plain).await?)
                 }
-            }
+            },
             Request::Definition(name) => {
                 let rpc = self.api()?.rpc.as_ref().context("内核未连接")?;
                 let result = rpc

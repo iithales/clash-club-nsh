@@ -115,14 +115,19 @@ impl Asset {
     }
 }
 
-pub(super) fn client() -> Result<Client> {
-    Ok(Client::builder()
+pub(super) fn client(proxy_port: Option<u16>) -> Result<Client> {
+    let mut builder = Client::builder()
         .user_agent(concat!("Clash-Party-Native/", env!("CLASH_CLUB_VERSION")))
         .https_only(true)
         .no_gzip()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .build()?)
+        .timeout(Duration::from_secs(180));
+    if let Some(port) = proxy_port {
+        builder = builder
+            .no_proxy()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))?);
+    }
+    Ok(builder.build()?)
 }
 
 fn asset_url(repo: &str, tag: &str, name: &str) -> String {
@@ -190,9 +195,9 @@ pub(super) async fn download(
     repo: &'static str,
     tag: &str,
     asset: &Asset,
-    file: File,
+    file: &mut File,
     progress: impl FnMut(u8),
-) -> Result<File> {
+) -> Result<()> {
     let url = asset_url(repo, tag, &asset.name);
     let response = client
         .get(url)
@@ -206,9 +211,9 @@ pub(super) async fn download(
 async fn receive(
     response: reqwest::Response,
     asset: &Asset,
-    mut file: File,
+    file: &mut File,
     mut progress: impl FnMut(u8),
-) -> Result<File> {
+) -> Result<()> {
     let expected = asset.checksum()?;
     ensure!(
         response.status().is_success(),
@@ -220,7 +225,7 @@ async fn receive(
     let mut size = 0;
     let mut last = 0;
     {
-        let mut out = BufWriter::with_capacity(128 * 1024, &mut file);
+        let mut out = BufWriter::with_capacity(128 * 1024, &mut *file);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| e.without_url())?;
             size += chunk.len() as u64;
@@ -247,7 +252,7 @@ async fn receive(
         "下载包 SHA-256 不匹配，已取消安装"
     );
     file.rewind()?;
-    Ok(file)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -284,20 +289,23 @@ mod tests {
                 "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
             ),
         };
-        let mut verified = receive(request("abc"), &archive, tempfile::tempfile()?, |_| {}).await?;
+        let mut verified = tempfile::tempfile()?;
+        receive(request("abc"), &archive, &mut verified, |_| {}).await?;
         let mut data = String::new();
         verified.read_to_string(&mut data)?;
         assert_eq!(data, "abc");
         for invalid in ["ab", "abcd", "xyz"] {
+            let mut file = tempfile::tempfile()?;
             assert!(
-                receive(request(invalid), &archive, tempfile::tempfile()?, |_| {})
+                receive(request(invalid), &archive, &mut file, |_| {})
                     .await
                     .is_err()
             );
         }
         archive.digest = None;
+        let mut file = tempfile::tempfile()?;
         assert!(
-            receive(request("abc"), &archive, tempfile::tempfile()?, |_| {})
+            receive(request("abc"), &archive, &mut file, |_| {})
                 .await
                 .is_err()
         );
@@ -381,6 +389,13 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn client_builds_with_local_proxy_or_system_proxy() -> Result<()> {
+        let _local = client(Some(7890))?;
+        let _system = client(None)?;
         Ok(())
     }
 }

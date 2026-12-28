@@ -41,7 +41,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
         Panel::MeshProxy(..) => ("前置代理".into(), 560., 590.),
         Panel::WebDav => ("WebDAV 设置".into(), 620., 540.),
         Panel::McpConnection => ("MCP 连接设置".into(), 500., 346.),
-        Panel::AppUpdate => ("软件更新".into(), 580., 480.),
+        Panel::AppUpdate => ("软件更新".into(), 600., 520.),
         Panel::UserAgent(id) => (
             if id.is_some() {
                 "编辑 User-Agent"
@@ -52,8 +52,8 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
             620.,
             330.,
         ),
-        Panel::Add(Kind::Profile, _) => ("添加订阅".into(), 684., 650.),
-        Panel::Add(Kind::Override, _) => ("添加覆写".into(), 684., 650.),
+        Panel::Add(Kind::Profile, _) => ("添加订阅".into(), 580., 392.),
+        Panel::Add(Kind::Override, _) => ("添加覆写".into(), 640., 436.),
         Panel::Source(..) => ("订阅设置".into(), 760., 740.),
         Panel::RuleOverrides(..) => ("规则覆写".into(), 1120., 800.),
         Panel::Edit(_) => ("编辑配置".into(), 1120., 900.),
@@ -86,16 +86,55 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
         backdrop = backdrop.on_press(move || s.close());
     }
     let adding = matches!(value, Panel::Add(..));
+    let app_update = matches!(value, Panel::AppUpdate);
+    let framed_modal = adding || app_update;
+    let preferred_height = signal(height);
+    let current_height = move || {
+        let mut preferred = if adding {
+            preferred_height.get()
+        } else if app_update {
+            let has_notes = s.app_update.with(|st| match st {
+                crate::engine::update::State::Available { notes, .. }
+                | crate::engine::update::State::Manual { notes, .. } => !notes.is_empty(),
+                _ => false,
+            });
+            if has_notes { 520. } else { 296. }
+        } else {
+            height
+        };
+        if framed_modal && s.feedback.form_notice.with(Option::is_some) {
+            preferred += 56.;
+        }
+        preferred
+    };
     let top = move || {
         let h = window().height.0;
         if adding {
-            ((h - 420.) * 0.34).clamp(40., 180.)
+            ((h - 440.) * 0.30).clamp(32., 160.)
         } else {
-            ((h - height) * 0.5).max(28.)
+            ((h - current_height()) * 0.5).max(28.)
         }
     };
-    let compact = signal(matches!(value, Panel::Add(Kind::Profile, AddMode::Remote)));
-    let body = untracked(|| panel(s, value, compact));
+    let body = untracked(|| panel(s, value, preferred_height));
+    let mut modal_card = transitions::dialog_card()
+        .rounded(px(16.))
+        .text_color(ink())
+        .w(move || px((window().width.0 - 44.).min(width)))
+        .h(move || px((window().height.0 - top() - 28.).min(current_height())));
+    modal_card = if framed_modal {
+        modal_card
+            .bg(surface())
+            .border_1()
+            .border_color(outline())
+            .overflow_hidden()
+            .child(body)
+    } else {
+        modal_card
+            .bg(style::canvas())
+            .p(px(20.))
+            .child(body)
+            .child(feedback_bar(s))
+    };
     view().child(
         nsh_base::dialog()
             .label(title)
@@ -114,28 +153,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
                     // Expanding advanced fields grows down from the same header.
                     .pt(move || px(top()))
                     .child(backdrop)
-                    .child(
-                        transitions::dialog_card()
-                            .bg(style::canvas())
-                            .rounded(px(16.))
-                            .p(px(20.))
-                            .text_color(ink())
-                            .w(move || px((window().width.0 - 44.).min(width)))
-                            .h(move || {
-                                let preferred = if compact.get() {
-                                    if s.feedback.form_notice.with(Option::is_some) {
-                                        492.
-                                    } else {
-                                        420.
-                                    }
-                                } else {
-                                    height
-                                };
-                                px((window().height.0 - top() - 28.).min(preferred))
-                            })
-                            .child(body)
-                            .child(feedback_bar(s)),
-                    ),
+                    .child(modal_card),
             ),
     )
 }
@@ -216,9 +234,9 @@ pub(super) fn content_with_back(
         )
 }
 
-fn panel(s: State, panel: Panel, compact: Signal<bool>) -> View {
+fn panel(s: State, panel: Panel, preferred_height: Signal<f32>) -> View {
     match panel {
-        Panel::Add(kind, initial_mode) => add(s, kind, initial_mode, compact),
+        Panel::Add(kind, initial_mode) => add(s, kind, initial_mode, preferred_height),
         Panel::Aggregate(id) => aggregate::panel(s, id),
         Panel::Local(list) => local::panel(s, list),
         Panel::UserAgent(id) => user_agents::editor(s, id),
@@ -677,7 +695,51 @@ fn read_file(s: State, image: bool) {
     )
 }
 
-fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> View {
+fn segmented_tab(
+    title: &'static str,
+    icon_path: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_click: impl Fn() + 'static,
+) -> View {
+    let transparent = AdaptiveColor::new(rgba(0), rgba(0));
+    control(title, on_click)
+        .accessibility_state(move || selected_state(active()))
+        .flex_1()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(move || if active() { outline() } else { transparent })
+        .bg(move || if active() { surface() } else { transparent })
+        .hover(|v| v.bg(hover()))
+        .child(icon(icon_path, 14., move || {
+            if active() { accent() } else { muted() }
+        }))
+        .child(
+            label(title)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if active() { ink() } else { muted() }),
+        )
+}
+
+fn form_field_header(title: &'static str, hint: &'static str) -> View {
+    row()
+        .gap(px(8.))
+        .child(
+            label(title)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .flex_1(),
+        )
+        .children((!hint.is_empty()).then(|| secondary(hint).text_size(px(11.5))))
+}
+
+fn add(s: State, kind: Kind, initial_mode: AddMode, preferred_height: Signal<f32>) -> View {
     let profile = kind == Kind::Profile;
     let initial = if profile {
         initial_mode
@@ -689,7 +751,8 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
     let mode = signal(initial);
     let script = signal(false);
     let via_proxy = signal(false);
-    let interval = signal("0".to_string());
+    let auto_update = signal(false);
+    let interval = signal("60".to_string());
     let local = s.draft;
     let address = signal(String::new());
     let auth = blank();
@@ -702,7 +765,36 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
     let mesl_email = signal(s.plugins.get_untracked().mesl_email.clone());
     let mesl_password = blank();
     let mesl_code = blank();
-    effect(move || compact.set(mode.get() == AddMode::Remote && !advanced.get()));
+
+    effect(move || {
+        let h = match mode.get() {
+            AddMode::Remote => {
+                if advanced.get() {
+                    640.
+                } else if profile {
+                    392.
+                } else {
+                    436.
+                }
+            }
+            AddMode::Local => 580.,
+            AddMode::Mesl => {
+                let verifying = s
+                    .mesl_challenge
+                    .get()
+                    .is_some_and(|ch| ch.profile_id.is_none());
+                if verifying {
+                    348.
+                } else if s.plugins.get().mesl_logged_in {
+                    510.
+                } else {
+                    428.
+                }
+            }
+        };
+        preferred_height.set(h);
+    });
+
     if profile {
         effect(move || {
             local.with(|_| ());
@@ -711,6 +803,7 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
             s.reset_preview();
         });
     }
+
     let save = std::rc::Rc::new(move || match mode.get_untracked() {
         AddMode::Remote => {
             let mut item = json!({"name":s.name.get_untracked()});
@@ -723,16 +816,21 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
                 s.error("请输入 HTTP 或 HTTPS 地址".into());
                 return;
             }
-            let Some(mins) = interval
-                .get_untracked()
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|v| *v <= 35791)
-            else {
-                advanced.set(true);
-                s.error("更新间隔请填写 0 至 35791 的整数，0 表示仅手动更新。".into());
-                return;
+            let mins = if auto_update.get_untracked() {
+                let Some(v) = interval
+                    .get_untracked()
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|v| (1..=35791).contains(v))
+                else {
+                    advanced.set(true);
+                    s.error("自动更新间隔请填写 1 至 35791 的整数（分钟）。".into());
+                    return;
+                };
+                v
+            } else {
+                0
             };
             if via_proxy.get_untracked() && !s.mixed_available() {
                 advanced.set(true);
@@ -812,6 +910,7 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
             }
         }
     });
+
     let save_key = save.clone();
     on_key_with(
         "mod+s",
@@ -825,6 +924,573 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
             }
         },
     );
+
+    let close_modal = move || {
+        s.mesl_challenge.set(None);
+        s.close();
+    };
+
+    let header = row()
+        .px(px(20.))
+        .py(px(14.))
+        .border_b_1()
+        .border_color(border())
+        .flex_shrink_0()
+        .child(
+            heading(if profile {
+                "添加订阅"
+            } else {
+                "添加覆写"
+            })
+            .text_size(px(16.5))
+            .flex_1()
+            .truncate(),
+        )
+        .child(
+            icon_button("关闭弹窗", CLOSE_ICON, muted(), close_modal)
+                .size(px(30.))
+                .rounded(px(8.)),
+        );
+
+    let segmented = row()
+        .gap(px(3.))
+        .p(px(3.))
+        .rounded(px(11.))
+        .bg(inset())
+        .border_1()
+        .border_color(border())
+        .flex_shrink_0()
+        .child(segmented_tab(
+            "远程地址",
+            LINK_ICON,
+            move || mode.get() == AddMode::Remote,
+            move || {
+                s.mesl_challenge.set(None);
+                mode.set(AddMode::Remote);
+            },
+        ))
+        .child(segmented_tab(
+            "本地 / 粘贴",
+            FILE_ICON,
+            move || mode.get() == AddMode::Local,
+            move || {
+                s.mesl_challenge.set(None);
+                mode.set(AddMode::Local);
+            },
+        ))
+        .child(when(
+            move || profile && s.plugins.get().mesl_enabled,
+            move || {
+                segmented_tab(
+                    "MESL 登录",
+                    USER_ICON,
+                    move || mode.get() == AddMode::Mesl,
+                    move || mode.set(AddMode::Mesl),
+                )
+            },
+        ));
+
+    let override_bar = when(
+        move || !profile,
+        move || {
+            row()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(chip(
+                    "YAML",
+                    move || !script.get(),
+                    move || script.set(false),
+                ))
+                .child(chip(
+                    "JavaScript",
+                    move || script.get(),
+                    move || script.set(true),
+                ))
+                .child(spacer())
+                .child(button("添加 WireGuard", move || s.wg()).test_id("add-wg"))
+        },
+    );
+
+    let adv_summary = move || {
+        let ua_part = if profile && !multi_uas.with(Vec::is_empty) {
+            format!("多 UA ({})", multi_uas.with(Vec::len))
+        } else {
+            let preset = agent_preset.get();
+            if !preset.is_empty() {
+                s.config()
+                    .map(|c| crate::config::user_agent::label(&c.app, &preset))
+                    .unwrap_or(preset)
+            } else if !agent.with(|v| v.trim().is_empty()) {
+                "自定义 UA".into()
+            } else {
+                "默认 UA".into()
+            }
+        };
+        let upd_part = if auto_update.get() {
+            let mins = interval.get();
+            let mins = mins.trim();
+            if mins.is_empty() {
+                "定时更新".into()
+            } else {
+                format!("每 {mins} 分钟更新")
+            }
+        } else {
+            "仅手动更新".into()
+        };
+        let proxy_part = if via_proxy.get() {
+            "代理下载"
+        } else {
+            "直连下载"
+        };
+        format!("{ua_part} · {upd_part} · {proxy_part}")
+    };
+
+    let body_content = dynamic(move || match mode.get() {
+        AddMode::Remote => scrolled(
+            view()
+                .gap(px(14.))
+                .pb(px(4.))
+                .child(
+                    view()
+                        .gap(px(6.))
+                        .child(form_field_header(
+                            if profile {
+                                "订阅地址"
+                            } else {
+                                "配置地址"
+                            },
+                            if profile {
+                                "支持 Clash YAML / 分享链接 / Sing-box"
+                            } else {
+                                "默认隐藏，可点击眼睛图标查看"
+                            },
+                        ))
+                        .child(secret_input(
+                            "配置地址",
+                            "https://…",
+                            address,
+                            true,
+                            Some(dynamic_view(move || {
+                                if address.with(|v| v.trim().is_empty()) {
+                                    return control("粘贴订阅地址", move || {
+                                        spawn(async move {
+                                            let clip = clipboard_text().await;
+                                            let trimmed = clip.trim();
+                                            if trimmed.is_empty() {
+                                                s.error("剪贴板中没有订阅地址".into());
+                                            } else {
+                                                address.set(trimmed.to_owned());
+                                            }
+                                        });
+                                    })
+                                    .focusable(false)
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(inset())
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|h| h.bg(hover()))
+                                    .child(
+                                        label("粘贴")
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM),
+                                    );
+                                }
+                                control("复制配置地址", move || {
+                                    let text = address.get_untracked().trim().to_owned();
+                                    spawn(async move {
+                                        let _ = set_clipboard_text(text).await;
+                                        s.notify("已复制配置地址");
+                                    });
+                                })
+                                .focusable(false)
+                                .size(px(28.))
+                                .rounded(px(6.))
+                                .items_center()
+                                .justify_center()
+                                .hover(|h| h.bg(hover()))
+                                .child(icon(
+                                    COPY_ICON,
+                                    15.,
+                                    muted(),
+                                ))
+                            })),
+                        )),
+                )
+                .child(
+                    view()
+                        .gap(px(6.))
+                        .child(form_field_header(
+                            if profile {
+                                "订阅名称"
+                            } else {
+                                "覆写名称"
+                            },
+                            "可选，留空使用域名",
+                        ))
+                        .child(text_field("名称", "例如：主力机场", s.name, false, false)),
+                )
+                .child(
+                    view()
+                        .rounded(px(10.))
+                        .bg(style::canvas())
+                        .border_1()
+                        .border_color(border())
+                        .overflow_hidden()
+                        .child(
+                            control("高级选项", move || {
+                                transitions::disclosure();
+                                advanced.update(|v| *v = !*v);
+                            })
+                            .accessibility_state(move || AccessibilityState {
+                                expanded: Some(advanced.get()),
+                                ..Default::default()
+                            })
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(0.))
+                            .hover(|h| h.bg(hover()))
+                            .child(
+                                label("高级选项")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                secondary(adv_summary)
+                                    .text_size(px(11.5))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            )
+                            .child(
+                                icon("M6 9l6 6 6-6", 14., muted())
+                                    .rotate(move || deg(if advanced.get() { 180. } else { 0. }))
+                                    .transition_transform()
+                                    .duration(185.)
+                                    .ease_out(),
+                            ),
+                        )
+                        .child(when(
+                            move || advanced.get(),
+                            move || {
+                                view()
+                                    .p(px(12.))
+                                    .gap(px(12.))
+                                    .border_t_1()
+                                    .border_color(border())
+                                    .child(user_agents::source_field(s, agent_preset, agent))
+                                    .child(field(
+                                        "Authorization",
+                                        "可选，完整请求头的值",
+                                        auth,
+                                        true,
+                                    ))
+                                    .child(when(
+                                        move || profile,
+                                        move || {
+                                            view()
+                                                .gap(px(12.))
+                                                .child(user_agents::multi_ua_field(
+                                                    s, multi_uas, false,
+                                                ))
+                                                .child(user_agents::protocol_priority_field(
+                                                    proto_priority,
+                                                    false,
+                                                ))
+                                                .child(field(
+                                                    "age 私钥",
+                                                    "可选，多个密钥用逗号分隔",
+                                                    identity,
+                                                    true,
+                                                ))
+                                        },
+                                    ))
+                                    .child(
+                                        view()
+                                            .pt(px(10.))
+                                            .border_t_1()
+                                            .border_color(border())
+                                            .gap(px(10.))
+                                            .child(setting(
+                                                "定时自动更新",
+                                                "应用运行期间按设定间隔自动拉取",
+                                                row()
+                                                    .gap(px(8.))
+                                                    .child(when(
+                                                        move || auto_update.get(),
+                                                        move || {
+                                                            row()
+                                                                .gap(px(6.))
+                                                                .child(
+                                                                    input_box(
+                                                                        "自动更新间隔（分钟）",
+                                                                        "60",
+                                                                        interval,
+                                                                        false,
+                                                                    )
+                                                                    .w(px(74.)),
+                                                                )
+                                                                .child(
+                                                                    secondary("分钟")
+                                                                        .flex_shrink_0(),
+                                                                )
+                                                        },
+                                                    ))
+                                                    .child(toggle(
+                                                        "定时自动更新",
+                                                        move || auto_update.get(),
+                                                        move || auto_update.update(|v| *v = !*v),
+                                                    )),
+                                            ))
+                                            .child(setting(
+                                                "通过本地代理下载",
+                                                "订阅源直连受限时开启（需启用本地混合端口）",
+                                                toggle(
+                                                    "代理下载",
+                                                    move || via_proxy.get(),
+                                                    move || via_proxy.update(|v| *v = !*v),
+                                                ),
+                                            )),
+                                    )
+                            },
+                        )),
+                ),
+        ),
+        AddMode::Local => view()
+            .flex_1()
+            .min_h(px(0.))
+            .gap(px(12.))
+            .child(
+                view()
+                    .gap(px(6.))
+                    .child(form_field_header(
+                        if profile {
+                            "订阅名称"
+                        } else {
+                            "覆写名称"
+                        },
+                        "必填",
+                    ))
+                    .child(text_field("名称", "为本地配置命名", s.name, false, false)),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .child(
+                                label("配置内容")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(spacer())
+                            .child(when(
+                                move || profile,
+                                move || {
+                                    button("预览解析", move || {
+                                        s.reset_preview();
+                                        s.send(Action::Profile(
+                                            crate::engine::profiles::Request::Preview {
+                                                serial: s.preview_serial.get_untracked(),
+                                                text: local.get_untracked(),
+                                                key: identity.get_untracked(),
+                                            },
+                                        ))
+                                    })
+                                    .min_h(px(28.))
+                                    .py(px(3.))
+                                },
+                            ))
+                            .child(
+                                button("读取文件", move || read_file(s, false))
+                                    .min_h(px(28.))
+                                    .py(px(3.)),
+                            ),
+                    )
+                    .child(when(
+                        move || {
+                            profile
+                                && local.with(|text| {
+                                    text.trim_start_matches('\u{feff}')
+                                        .trim_start()
+                                        .starts_with("-----BEGIN AGE")
+                                })
+                        },
+                        move || field("age 私钥", "用于本地解密", identity, true),
+                    ))
+                    .child(when(
+                        move || profile && !s.profile_preview.with(String::is_empty),
+                        move || {
+                            scroll()
+                                .max_h(px(90.))
+                                .child(secondary(move || s.profile_preview.get()))
+                        },
+                    ))
+                    .child(area(
+                        "配置内容",
+                        if profile {
+                            "粘贴 YAML、分享链接或 Base64 订阅"
+                        } else {
+                            "粘贴配置内容"
+                        },
+                        local,
+                    )),
+            ),
+        AddMode::Mesl => {
+            let active_challenge = s.mesl_challenge.get().filter(|ch| ch.profile_id.is_none());
+            if let Some(ch) = active_challenge {
+                return scrolled(
+                    view()
+                        .gap(px(14.))
+                        .child(secondary("账号需要额外验证才能完成 MESL 订阅获取与添加。"))
+                        .child(
+                            view()
+                                .gap(px(6.))
+                                .child(form_field_header("验证码", ""))
+                                .child(secondary(ch.prompt.clone()))
+                                .child(text_field("验证码", "输入验证码", mesl_code, false, true)),
+                        )
+                        .child(
+                            row().justify_end().child(
+                                button("返回重填", move || {
+                                    mesl_code.set(String::new());
+                                    s.mesl_challenge.set(None);
+                                })
+                                .disabled(move || s.busy.get()),
+                            ),
+                        ),
+                );
+            }
+            let snap = s.plugins.get();
+            let email_empty = mesl_email.get_untracked().trim().is_empty();
+            let mut body = view().gap(px(14.)).pb(px(4.));
+            if snap.mesl_logged_in {
+                let account_text = if snap.mesl_email.is_empty() {
+                    "已保存会话凭据，可直接拉取订阅".to_owned()
+                } else {
+                    format!("{} · 仅保存会话凭据", snap.mesl_email)
+                };
+                body = body
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .p(px(12.))
+                            .rounded(px(10.))
+                            .bg(style::canvas())
+                            .border_1()
+                            .border_color(border())
+                            .child(
+                                view()
+                                    .size(px(34.))
+                                    .rounded(px(9.))
+                                    .bg(ok_bg())
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon("M20 6L9 17l-5-5", 16., good())),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(2.))
+                                    .child(
+                                        label("已登录 MESL 账号")
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate(),
+                                    )
+                                    .child(secondary(account_text).text_size(px(11.5)).truncate()),
+                            )
+                            .child(
+                                primary_button("使用已登录账号获取", move || {
+                                    s.send(Action::Plugin(
+                                        crate::engine::plugins::PluginAction::MeslAddFromSession {
+                                            profile_name: s.name.get_untracked(),
+                                        },
+                                    ));
+                                })
+                                .min_h(px(32.))
+                                .disabled(move || s.busy.get()),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(px(10.))
+                            .child(view().h(px(1.)).flex_1().bg(border()))
+                            .child(secondary("或登录其他账号").text_size(px(11.5)))
+                            .child(view().h(px(1.)).flex_1().bg(border())),
+                    );
+            }
+            scrolled(
+                body.child(
+                    row()
+                        .gap(px(10.))
+                        .child(
+                            view()
+                                .flex_1()
+                                .gap(px(6.))
+                                .child(form_field_header("邮箱", ""))
+                                .child(text_field(
+                                    "邮箱",
+                                    "name@example.com",
+                                    mesl_email,
+                                    false,
+                                    email_empty,
+                                )),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .gap(px(6.))
+                                .child(form_field_header("密码", ""))
+                                .child(secret_input(
+                                    "密码",
+                                    "输入登录密码",
+                                    mesl_password,
+                                    !email_empty,
+                                    None,
+                                )),
+                        ),
+                )
+                .child(
+                    view()
+                        .gap(px(6.))
+                        .child(form_field_header("订阅名称", "可选，留空默认为 MESL"))
+                        .child(text_field("名称", "MESL", s.name, false, false)),
+                ),
+            )
+        }
+    });
+
+    let footer_hint = secondary(move || {
+        if s.saving() {
+            return s.feedback.progress().unwrap_or("正在保存…").to_owned();
+        }
+        match mode.get() {
+            AddMode::Remote => "保存时下载并校验配置".into(),
+            AddMode::Local => {
+                if profile {
+                    "支持 YAML、分享链接、Base64 与 age 加密".into()
+                } else {
+                    "保存时校验覆写语法".into()
+                }
+            }
+            AddMode::Mesl => "仅保存会话凭据，不保存明文密码".into(),
+        }
+    })
+    .text_size(px(12.))
+    .flex_1()
+    .min_w(px(0.))
+    .truncate();
+
     let action_btn = dynamic(move || {
         let save_btn = save.clone();
         let title = match mode.get() {
@@ -844,294 +1510,46 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, compact: Signal<bool>) -> Vi
         };
         primary_button(title, move || save_btn()).disabled(move || s.saving() || s.busy.get())
     });
-    content(
-        s,
-        if profile {
-            "添加订阅"
-        } else {
-            "添加覆写"
-        },
-        action_btn,
-        view()
-            .flex_1()
-            .gap_3()
-            .child(
-                row()
-                    .child(chip(
-                        "远程地址",
-                        move || mode.get() == AddMode::Remote,
-                        move || {
-                            s.mesl_challenge.set(None);
-                            mode.set(AddMode::Remote);
-                        },
-                    ))
-                    .child(chip(
-                        "本地文件或粘贴",
-                        move || mode.get() == AddMode::Local,
-                        move || {
-                            s.mesl_challenge.set(None);
-                            mode.set(AddMode::Local);
-                        },
-                    ))
-                    .child(when(
-                        move || profile && s.plugins.get().mesl_enabled,
-                        move || {
-                            chip(
-                                "MESL 登录",
-                                move || mode.get() == AddMode::Mesl,
-                                move || mode.set(AddMode::Mesl),
-                            )
-                        },
-                    ))
-                    .child(when(
-                        move || !profile,
-                        move || {
-                            row()
-                                .flex_1()
-                                .child(chip(
-                                    "YAML",
-                                    move || !script.get(),
-                                    move || script.set(false),
-                                ))
-                                .child(chip(
-                                    "JavaScript",
-                                    move || script.get(),
-                                    move || script.set(true),
-                                ))
-                                .child(spacer())
-                                .child(button("添加 WireGuard", move || s.wg()).test_id("add-wg"))
-                        },
-                    )),
-            )
-            .child(dynamic(move || match mode.get() {
-                AddMode::Remote => field("名称", "可选，留空使用域名", s.name, false),
-                AddMode::Local => field("名称", "为本地配置命名", s.name, false),
-                AddMode::Mesl => field("名称", "可选，留空默认为 MESL", s.name, false),
-            }))
-            .child(dynamic(move || match mode.get() {
-                AddMode::Remote => scrolled(
-                    card()
-                        .child(revealable_url_field(s, address, true))
-                        .child(secondary(
-                            "默认隐藏显示，可点击「显示」查看。保存时下载并检查配置，默认仅手动更新。",
-                        ))
-                        .child(row().child(disclosure(
-                            "认证与更新设置",
-                            move || advanced.get(),
-                            move || advanced.update(|v| *v = !*v),
-                        )))
-                        .child(when(
-                            move || advanced.get(),
-                            move || {
-                                view()
-                                    .gap_3()
-                                    .child(field(
-                                        "Authorization",
-                                        "可选，完整请求头的值",
-                                        auth,
-                                        true,
-                                    ))
-                                    .child(user_agents::source_field(
-                                        s,
-                                        agent_preset,
-                                        agent,
-                                    ))
-                                    .child(when(
-                                        move || profile,
-                                        move || {
-                                            view()
-                                                .gap_3()
-                                                .child(user_agents::multi_ua_field(
-                                                    s,
-                                                    multi_uas,
-                                                    false,
-                                                ))
-                                                .child(user_agents::protocol_priority_field(
-                                                    proto_priority,
-                                                    false,
-                                                ))
-                                                .child(field(
-                                                    "age 私钥",
-                                                    "可选，多个密钥用逗号分隔",
-                                                    identity,
-                                                    true,
-                                                ))
-                                        },
-                                    ))
-                                    .child(
-                                        row()
-                                            .child(
-                                                field(
-                                                    "自动更新间隔（分钟）",
-                                                    "0 表示仅手动更新",
-                                                    interval,
-                                                    false,
-                                                )
-                                                .flex_1(),
-                                            )
-                                            .child(
-                                                setting(
-                                                    "通过本地代理下载",
-                                                    "需启用本地混合端口",
-                                                    toggle(
-                                                        "代理下载",
-                                                        move || via_proxy.get(),
-                                                        move || via_proxy.update(|v| *v = !*v),
-                                                    ),
-                                                )
-                                                .flex_1(),
-                                            ),
-                                    )
-                            },
-                        )),
-                ),
-                AddMode::Local => view()
-                    .flex_1()
-                    .gap_2()
-                    .child(
-                        row()
-                            .child(secondary("配置内容"))
-                            .child(spacer())
-                            .child(when(
-                                move || profile,
-                                move || {
-                                    button("预览解析", move || {
-                                        s.reset_preview();
-                                        s.send(Action::Profile(
-                                            crate::engine::profiles::Request::Preview {
-                                                serial: s.preview_serial.get_untracked(),
-                                                text: local.get_untracked(),
-                                                key: identity.get_untracked(),
-                                            },
-                                        ))
-                                    })
-                                },
-                            ))
-                            .child(button("读取文件", move || read_file(s, false))),
-                    )
-                    .child(when(
-                        move || {
-                            profile
-                                && local.with(|text| {
-                                    text.trim_start_matches('\u{feff}')
-                                        .trim_start()
-                                        .starts_with("-----BEGIN AGE")
-                                })
-                        },
-                        move || field("age 私钥", "用于本地解密", identity, true),
-                    ))
-                    .child(when(
-                        move || profile && !s.profile_preview.with(String::is_empty),
-                        move || {
-                            scroll()
-                                .max_h(px(98.))
-                                .child(secondary(move || s.profile_preview.get()))
-                        },
-                    ))
-                    .child(area(
-                        "配置内容",
-                        if profile {
-                            "粘贴 YAML、分享链接或 Base64 订阅"
-                        } else {
-                            "粘贴配置内容"
-                        },
-                        local,
-                    )),
-                AddMode::Mesl => {
-                    let active_challenge = s
-                        .mesl_challenge
-                        .get()
-                        .filter(|ch| ch.profile_id.is_none());
-                    if let Some(ch) = active_challenge {
-                        return scrolled(
-                            card()
-                                .gap(px(14.))
-                                .child(secondary(
-                                    "账号需要额外验证才能完成 MESL 订阅获取与添加。",
-                                ))
-                                .child(
-                                    view()
-                                        .gap(px(6.))
-                                        .child(secondary(ch.prompt.clone()))
-                                        .child(text_field(
-                                            "验证码",
-                                            "输入验证码",
-                                            mesl_code,
-                                            false,
-                                            true,
-                                        )),
-                                )
-                                .child(
-                                    row().justify_end().child(
-                                        button("返回重填", move || {
-                                            mesl_code.set(String::new());
-                                            s.mesl_challenge.set(None);
-                                        })
-                                        .disabled(move || s.busy.get()),
-                                    ),
-                                ),
-                        );
-                    }
-                    let snap = s.plugins.get();
-                    let email_empty = mesl_email.get_untracked().trim().is_empty();
-                    let mut body = stack().gap(px(12.));
-                    if snap.mesl_logged_in {
-                        let summary = if snap.mesl_email.is_empty() {
-                            "当前已登录 MESL 账号，可直接获取并添加订阅。".to_owned()
-                        } else {
-                            format!("当前已登录 MESL 账号（{}），可直接获取并添加订阅。", snap.mesl_email)
-                        };
-                        body = body.child(
-                            row()
-                                .gap(px(8.))
-                                .px(px(12.))
-                                .py(px(10.))
-                                .rounded(px(10.))
-                                .bg(inset())
-                                .items_center()
-                                .child(secondary(summary).flex_1().truncate())
-                                .child(
-                                    button("使用已登录账号获取", move || {
-                                        s.send(Action::Plugin(
-                                            crate::engine::plugins::PluginAction::MeslAddFromSession {
-                                                profile_name: s.name.get_untracked(),
-                                            },
-                                        ));
-                                    })
-                                    .disabled(move || s.busy.get()),
-                                ),
-                        );
-                    }
-                    scrolled(
-                        body.child(
-                            card()
-                                .gap(px(12.))
-                                .child(secondary(
-                                    "登录 MESL 账号后将自动获取临时订阅并添加配置（仅保存会话凭据，不保存明文密码）。",
-                                ))
-                                .child(
-                                    view()
-                                        .gap(px(6.))
-                                        .child(secondary("邮箱"))
-                                        .child(text_field(
-                                            "邮箱",
-                                            "name@example.com",
-                                            mesl_email,
-                                            false,
-                                            email_empty,
-                                        )),
-                                )
-                                .child(secret_field(
-                                    "密码",
-                                    "输入登录密码",
-                                    mesl_password,
-                                    !email_empty,
-                                )),
-                        ),
-                    )
-                }
-            })),
-    )
+
+    let footer = row()
+        .px(px(20.))
+        .py(px(13.))
+        .gap(px(10.))
+        .border_t_1()
+        .border_color(border())
+        .flex_shrink_0()
+        .child(footer_hint)
+        .child(
+            row()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(button("取消", close_modal))
+                .child(action_btn),
+        );
+
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(header)
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .px(px(20.))
+                .py(px(16.))
+                .gap(px(14.))
+                .disabled(move || s.saving())
+                .child(segmented)
+                .child(override_bar)
+                .child(body_content),
+        )
+        .child(when(
+            move || {
+                s.feedback.form_notice.with(Option::is_some) || s.approval.with(Option::is_some)
+            },
+            move || view().px(px(20.)).pb(px(10.)).child(feedback_bar(s)),
+        ))
+        .child(footer)
 }
 
 #[derive(Clone, Copy)]

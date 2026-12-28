@@ -6,6 +6,7 @@ mod feedback;
 mod forms;
 mod library;
 mod local;
+mod markdown;
 mod mcp;
 mod mesh;
 mod mitm;

@@ -1433,7 +1433,7 @@ fn UpdateFixture() -> impl IntoElement {
             s.receive(Event::AppUpdate(Update::Available {
                 tag: "v9.0.0".into(),
                 size: 512,
-                notes: "- fix: demo update note".into(),
+                notes: "## 更新说明\n- [下载安装包](https://github.com/kalicyh/clash-club-nsh/releases/tag/v9.0.0)（`demo-cmd`）\n- fix: demo update note".into(),
             }));
         }))
         .child(button("模拟无包平台更新", move || {
@@ -1465,12 +1465,19 @@ fn update_status_shows_local_build_and_preserves_release_tag() -> Result<(), Str
     app.press("模拟已是最新")?;
     app.wait_for(&format!("当前版本 {}，暂无更新", crate::DISPLAY_VERSION))?;
     app.press("模拟发现更新")?;
+    app.wait_for("发现新版本 v9.0.0")?;
     app.wait_for(&format!("{} → v9.0.0  ·  512 B", crate::DISPLAY_VERSION))?;
-    app.wait_for("- fix: demo update note")?;
+    app.wait_for("更新说明")?;
+    app.wait_for("下载安装包")?;
+    app.wait_for("下载安装包（ demo-cmd ）")?;
+    app.wait_for("text:fix: demo update note")?;
+    assert!(!app.shows("https://github.com/kalicyh/clash-club-nsh/releases/tag/v9.0.0"));
     app.press("稍后提醒")?;
     app.press("模拟无包平台更新")?;
     app.wait_for("前往 GitHub 发布页")?;
-    app.wait_for("- feat: antigravity probe")?;
+    app.wait_for("text:feat: antigravity probe")?;
+    app.press("label:关闭弹窗")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
     Ok(())
 }
 
@@ -2283,7 +2290,7 @@ fn late_download_does_not_dismiss_a_new_draft_and_log_undo_keeps_new_data() -> R
     app.wait_for("label:配置地址")?;
     app.press_key("f7")?;
     app.wait_for("role:dialog >> 正在下载配置…")?;
-    app.press("返回")?;
+    app.press("取消")?;
     app.press_key("mod+n")?;
     app.type_text("label:名称", "Second")?;
     app.press_key("mod+s")?;
@@ -2292,7 +2299,7 @@ fn late_download_does_not_dismiss_a_new_draft_and_log_undo_keeps_new_data() -> R
     app.wait_for("role:dialog[添加订阅]")?;
     app.wait_for("请输入 HTTP 或 HTTPS 地址")?;
     assert_eq!(app.screen().input_field_text("label:名称")?, Some("Second"));
-    app.press("返回")?;
+    app.press("关闭弹窗")?;
     app.press("日志")?;
     app.wait_for("Offline log entry")?;
     app.press("清空")?;
@@ -3563,7 +3570,7 @@ fn subscription_toolbar_opens_dialog_and_downloads_clipboard() -> Result<(), Str
     assert!(!app.shows("label:订阅地址"));
     app.press("label:添加订阅")?;
     app.wait_for("role:dialog[添加订阅]")?;
-    app.press("label:返回")?;
+    app.press("label:取消")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
     app.set_clipboard(Some("invalid".into()));
     app.press("label:粘贴")?;
@@ -3575,7 +3582,7 @@ fn subscription_toolbar_opens_dialog_and_downloads_clipboard() -> Result<(), Str
     app.wait_for("已下载并保存配置")?;
     app.press("label:添加订阅")?;
     app.wait_for("role:dialog[添加订阅]")?;
-    app.press("label:返回")?;
+    app.press("label:关闭弹窗")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
     app.set_clipboard(None);
     app.press("label:粘贴")?;
@@ -4978,5 +4985,97 @@ fn subscription_page_configures_multi_ua_and_protocol_priority() -> Result<(), S
             .contains("[\"anytls\",\"hysteria2\",\"tuic\",\"vless\",\"trojan\",\"ss\",\"vmess\"]")
     );
     assert!(events[1].starts_with("refresh:"));
+    Ok(())
+}
+
+#[test]
+fn subscription_card_export_menu_and_redesigned_add_modal() -> Result<(), String> {
+    #[component]
+    fn ExportAndAddFixture() -> impl IntoElement {
+        let s = sunset_state();
+        let mut draft = s.config().unwrap().draft();
+        draft
+            .add(
+                Kind::Profile,
+                json!({
+                    "name": "RemoteSub",
+                    "type": "remote",
+                    "url": "https://sub.example/profile.yaml",
+                    "updated": 1760000000000_i64,
+                    "extra": {
+                        "upload": 0,
+                        "download": 10 * 1024 * 1024 * 1024_u64,
+                        "total": 100 * 1024 * 1024 * 1024_u64,
+                        "expire": 1800000000_i64
+                    }
+                }),
+                "rules: ['MATCH,DIRECT']".into(),
+            )
+            .unwrap();
+        s.status
+            .update(|v| v.as_mut().unwrap().config = Arc::new(draft.catalog));
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        s.goto(Page::Profiles);
+        let handle = spawn(async move {
+            while let Some((action, _)) = actions.recv().await {
+                if let Action::ProfileNodes(serial, _, _) = action {
+                    s.receive(Event::ProfileNodes(serial, vec![], false));
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<ExportAndAddFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("label:更多操作 RemoteSub")?;
+
+    // Remote profile exposes both YAML export modes and copy-url action.
+    app.press("label:更多操作 RemoteSub")?;
+    app.wait_for("label:导出订阅 YAML")?;
+    app.wait_for("label:导出编译后的 YAML")?;
+    app.wait_for("label:复制订阅地址")?;
+    app.press("label:复制订阅地址")?;
+    app.wait_for("已复制订阅地址")?;
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("https://sub.example/profile.yaml")
+    );
+
+    // Local profile exposes both YAML export modes without remote URL copy.
+    app.press("label:更多操作 Offline")?;
+    app.wait_for("label:导出订阅 YAML")?;
+    app.wait_for("label:导出编译后的 YAML")?;
+    assert!(!app.shows("label:复制订阅地址"));
+    app.press_key("escape")?;
+
+    // Redesigned Add Subscription dialog: top-right close, bottom footer, inline paste,
+    // and collapsible advanced options with live summary.
+    app.press("label:添加订阅")?;
+    app.wait_for("role:dialog[添加订阅]")?;
+    app.wait_for("label:关闭弹窗")?;
+    app.wait_for("label:取消")?;
+    app.wait_for("label:保存并检查")?;
+    app.wait_for("默认 UA · 仅手动更新 · 直连下载")?;
+
+    app.set_clipboard(Some("  https://pasted.example/sub  ".into()));
+    app.press("label:粘贴订阅地址")?;
+    assert_eq!(
+        app.screen().input_field_text("label:配置地址")?,
+        Some("https://pasted.example/sub")
+    );
+
+    app.press("label:高级选项")?;
+    app.wait_for("label:定时自动更新")?;
+    app.press("label:定时自动更新")?;
+    app.wait_for("默认 UA · 每 60 分钟更新 · 直连下载")?;
+    app.press("label:取消")?;
+    app.wait_for_gone("role:dialog[添加订阅]", Duration::from_secs(1))?;
     Ok(())
 }

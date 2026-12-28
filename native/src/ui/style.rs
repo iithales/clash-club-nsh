@@ -1010,6 +1010,12 @@ pub const CLOSE_ICON: &str = "M6 6l12 12M6 18L18 6";
 pub const REFRESH_ICON: &str = "M20 10a8 8 0 1 0 0 4M20 4v6h-6";
 pub const SEARCH_ICON: &str = "M16 16l5 5M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0";
 pub const TEST_ICON: &str = "M3 18a10 10 0 1 1 18 0H3zM12 15l5-7M7 11l1 1M12 7v1";
+pub const MORE_ICON: &str = "M4 12a1 1 0 1 1 2 0a1 1 0 1 1-2 0M11 12a1 1 0 1 1 2 0a1 1 0 1 1-2 0M18 12a1 1 0 1 1 2 0a1 1 0 1 1-2 0";
+pub const EXPORT_ICON: &str = "M12 3v12M7 10l5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2";
+pub const LINK_ICON: &str = "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7";
+pub const FILE_ICON: &str = "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6";
+pub const USER_ICON: &str =
+    "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM19 8v6M22 11h-6";
 
 pub fn icon_button(
     title: impl Into<String>,

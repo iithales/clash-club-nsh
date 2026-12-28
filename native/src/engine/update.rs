@@ -11,6 +11,7 @@ use package::Ready;
 use semver::Version;
 use std::{
     env,
+    io::Seek,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -114,8 +115,7 @@ async fn fetch_release_notes(client: &reqwest::Client, tag: &str) -> String {
     body.chars().take(8192).collect()
 }
 
-async fn check(data: PathBuf) -> Result<Outcome> {
-    let client = github::client()?;
+async fn head_latest(client: &reqwest::Client) -> Result<reqwest::Response> {
     let release = client
         .head(releases_url())
         .timeout(Duration::from_secs(30))
@@ -128,6 +128,19 @@ async fn check(data: PathBuf) -> Result<Outcome> {
         "无法读取 GitHub 发布页，HTTP {}",
         release.status()
     );
+    Ok(release)
+}
+
+async fn check(data: PathBuf, proxy_port: Option<u16>) -> Result<Outcome> {
+    let mut client = github::client(proxy_port)?;
+    let release = match head_latest(&client).await {
+        Ok(resp) => resp,
+        Err(_) if proxy_port.is_some() => {
+            client = github::client(None)?;
+            head_latest(&client).await?
+        }
+        Err(err) => return Err(err),
+    };
     let Some(version) = newer(release.url().as_str(), VERSION)? else {
         return Ok(Outcome::Current);
     };
@@ -157,30 +170,54 @@ async fn check(data: PathBuf) -> Result<Outcome> {
     )
 }
 
-async fn download(offer: Offer, data: PathBuf, events: Sender<Event>) -> Result<Outcome> {
+async fn download(
+    offer: Offer,
+    data: PathBuf,
+    proxy_port: Option<u16>,
+    events: Sender<Event>,
+) -> Result<Outcome> {
     #[cfg(target_os = "macos")]
     let (exe, _) = package::current(&data)?;
     #[cfg(not(target_os = "macos"))]
     let (exe, installation) = package::current(&data)?;
     #[cfg(not(target_os = "macos"))]
-    let (file, path) = tempfile::NamedTempFile::new_in(&data)?.into_parts();
+    let (mut file, path) = tempfile::NamedTempFile::new_in(&data)?.into_parts();
     #[cfg(target_os = "macos")]
-    let (file, path) = tempfile::Builder::new()
+    let (mut file, path) = tempfile::Builder::new()
         .prefix("Clash-Club-")
         .suffix(".pkg")
         .tempfile()?
         .into_parts();
-    let file = github::download(
-        &github::client()?,
+    let progress = |percent| {
+        let _ = events.try_send(Event::AppUpdate(State::Downloading(percent)));
+    };
+    let primary = github::download(
+        &github::client(proxy_port)?,
         REPO,
         &offer.tag,
         &offer.asset,
-        file,
-        |percent| {
-            let _ = events.try_send(Event::AppUpdate(State::Downloading(percent)));
-        },
+        &mut file,
+        progress,
     )
-    .await?;
+    .await;
+    if let Err(err) = primary {
+        if proxy_port.is_some() {
+            file.set_len(0)?;
+            file.rewind()?;
+            let _ = events.try_send(Event::AppUpdate(State::Downloading(0)));
+            github::download(
+                &github::client(None)?,
+                REPO,
+                &offer.tag,
+                &offer.asset,
+                &mut file,
+                progress,
+            )
+            .await?;
+        } else {
+            return Err(err);
+        }
+    }
     drop(file);
     let _ = events.send(Event::AppUpdate(State::Staging)).await;
     #[cfg(target_os = "macos")]
@@ -212,19 +249,29 @@ impl Updater {
         Self::default()
     }
 
-    pub fn check(&mut self, data: &Path) -> Result<State> {
+    pub fn check(&mut self, data: &Path, proxy_port: Option<u16>) -> Result<State> {
         ensure!(
             self.job.is_none() && self.ready.is_none(),
             "已有更新正在处理"
         );
         self.offer = None;
-        self.job = Some(tokio::spawn(check(data.to_owned())));
+        self.job = Some(tokio::spawn(check(data.to_owned(), proxy_port)));
         Ok(State::Checking)
     }
 
-    pub fn download(&mut self, data: &Path, events: Sender<Event>) -> Result<State> {
+    pub fn download(
+        &mut self,
+        data: &Path,
+        proxy_port: Option<u16>,
+        events: Sender<Event>,
+    ) -> Result<State> {
         let offer = self.offer.take().context("请先检查更新")?;
-        self.job = Some(tokio::spawn(download(offer, data.to_owned(), events)));
+        self.job = Some(tokio::spawn(download(
+            offer,
+            data.to_owned(),
+            proxy_port,
+            events,
+        )));
         Ok(State::Downloading(0))
     }
 
@@ -341,7 +388,7 @@ mod tests {
             job: Some(tokio::spawn(std::future::pending())),
             ..Default::default()
         };
-        assert!(updater.check(tmp.path()).is_err());
+        assert!(updater.check(tmp.path(), None).is_err());
         updater.cancel();
         assert!(updater.job.is_none());
         updater.job = Some(tokio::spawn(async {
@@ -366,7 +413,7 @@ mod tests {
         assert!(updater.validate("v3.1.0", tmp.path()).is_err());
         updater.cancel();
         let (events, _) = tokio::sync::mpsc::channel(4);
-        assert!(updater.download(tmp.path(), events).is_err());
+        assert!(updater.download(tmp.path(), None, events).is_err());
         assert_eq!(std::fs::read_dir(tmp.path())?.count(), 0);
         Ok(())
     }

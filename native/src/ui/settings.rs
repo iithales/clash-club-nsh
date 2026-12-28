@@ -1266,97 +1266,380 @@ pub(super) fn updates(s: State) -> View {
 
 pub(super) fn update_modal(s: State) -> View {
     use crate::engine::update::{State as Update, release_tag_url, releases_url};
-    let state_title = computed(move || match s.app_update.get() {
-        Update::Available { tag, .. } | Update::Manual { tag, .. } => format!("发现新版本 {tag}"),
-        Update::Ready(tag) => format!("{tag} 已就绪"),
-        _ => "软件更新".into(),
-    });
 
-    let body = dynamic_view(move || {
+    let open_release = move |url: String| {
+        spawn(async move {
+            if !open_url(url.clone()).await {
+                s.error(format!("无法打开浏览器，请访问 {url}"));
+            }
+        });
+    };
+
+    dynamic_view(move || {
         let state = s.app_update.get();
-        let (summary, notes, target_url, is_error) = match &state {
+        let (title, subtitle, notes, target_url) = match &state {
             Update::Available { tag, size, notes } => (
+                format!("发现新版本 {tag}"),
                 format!("{DISPLAY_VERSION} → {tag}  ·  {}", bytes(*size)),
                 notes.clone(),
                 release_tag_url(tag),
-                false,
             ),
-            Update::Manual { tag, reason, notes } => (
-                format!("{DISPLAY_VERSION} → {tag}\n{reason}"),
+            Update::Manual { tag, notes, .. } => (
+                format!("发现新版本 {tag}"),
+                format!("{DISPLAY_VERSION} → {tag}"),
                 notes.clone(),
                 release_tag_url(tag),
-                false,
             ),
             Update::Downloading(percent) => (
-                format!("正在下载更新  {percent}%"),
+                "正在下载更新".into(),
+                format!("当前版本 {DISPLAY_VERSION}  ·  {percent}%"),
                 String::new(),
                 releases_url(),
-                false,
             ),
             Update::Staging => (
-                "校验已通过，正在准备安装…".into(),
-                String::new(),
-                releases_url(),
-                false,
-            ),
-            Update::Ready(tag) => (
-                format!("{tag} 下载并校验完成，可以开始安装。"),
-                String::new(),
-                release_tag_url(tag),
-                false,
-            ),
-            Update::Installing => (
-                "正在停止内核并安装更新…".into(),
-                String::new(),
-                releases_url(),
-                false,
-            ),
-            Update::Failed(reason) => (
-                format!("更新失败。{reason}"),
-                String::new(),
-                releases_url(),
-                true,
-            ),
-            Update::Checking => (
-                "正在检查 GitHub 发布页…".into(),
-                String::new(),
-                releases_url(),
-                false,
-            ),
-            Update::Current => (
-                format!("当前版本 {DISPLAY_VERSION}，已是最新"),
-                String::new(),
-                releases_url(),
-                false,
-            ),
-            Update::Idle => (
+                "正在校验安装包".into(),
                 format!("当前版本 {DISPLAY_VERSION}"),
                 String::new(),
                 releases_url(),
-                false,
+            ),
+            Update::Ready(tag) => (
+                format!("{tag} 已就绪"),
+                format!("{DISPLAY_VERSION} → {tag}"),
+                String::new(),
+                release_tag_url(tag),
+            ),
+            Update::Installing => (
+                "正在安装更新".into(),
+                format!("当前版本 {DISPLAY_VERSION}"),
+                String::new(),
+                releases_url(),
+            ),
+            Update::Failed(_) => (
+                "更新失败".into(),
+                format!("当前版本 {DISPLAY_VERSION}"),
+                String::new(),
+                releases_url(),
+            ),
+            Update::Checking => (
+                "检查更新".into(),
+                format!("当前版本 {DISPLAY_VERSION}"),
+                String::new(),
+                releases_url(),
+            ),
+            Update::Current => (
+                "已是最新版本".into(),
+                format!("当前版本 {DISPLAY_VERSION}"),
+                String::new(),
+                releases_url(),
+            ),
+            Update::Idle => (
+                "软件更新".into(),
+                format!("当前版本 {DISPLAY_VERSION}"),
+                String::new(),
+                releases_url(),
             ),
         };
 
-        let mut actions = row().gap(px(8.)).items_center().flex_wrap();
+        let (emblem_bg, emblem_fg, emblem_icon) = match &state {
+            Update::Ready(_) | Update::Current => (ok_bg(), good(), "M20 6L9 17l-5-5"),
+            Update::Failed(_) => (
+                danger_bg(),
+                danger(),
+                "M12 8v5M12 16h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z",
+            ),
+            _ => (tint(), accent(), EXPORT_ICON),
+        };
+
+        let show_route_pill = matches!(
+            &state,
+            Update::Available { .. } | Update::Checking | Update::Downloading(_)
+        );
+        let route_pill = show_route_pill.then(|| {
+            let via_local = s.mixed_available();
+            row()
+                .gap(px(5.))
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .flex_shrink_0()
+                .bg(if via_local { ok_bg() } else { inset() })
+                .child(dot(if via_local { good() } else { muted() }).size(px(6.)))
+                .child(
+                    secondary(if via_local {
+                        "本地代理"
+                    } else {
+                        "系统代理 / 直连"
+                    })
+                    .text_size(px(11.))
+                    .text_color(if via_local { good() } else { muted() }),
+                )
+        });
+
+        let header = row()
+            .px(px(20.))
+            .py(px(14.))
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(border())
+            .flex_shrink_0()
+            .child(
+                view()
+                    .size(px(36.))
+                    .rounded(px(10.))
+                    .bg(emblem_bg)
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(emblem_icon, 18., emblem_fg)),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(3.))
+                    .child(heading(title).text_size(px(16.)).truncate())
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .min_w(px(0.))
+                            .child(secondary(subtitle).text_size(px(12.)).truncate())
+                            .children(route_pill),
+                    ),
+            )
+            .child(
+                icon_button("关闭弹窗", CLOSE_ICON, muted(), move || s.close())
+                    .size(px(30.))
+                    .rounded(px(8.)),
+            );
+
+        let changelog_card = |notes: String, url: String| {
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .rounded(px(12.))
+                .bg(style::canvas())
+                .border_1()
+                .border_color(border())
+                .overflow_hidden()
+                .child(
+                    row()
+                        .px(px(14.))
+                        .py(px(9.))
+                        .border_b_1()
+                        .border_color(border())
+                        .flex_shrink_0()
+                        .child(
+                            secondary("更新日志")
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex_1(),
+                        )
+                        .child(
+                            control("GitHub 发布页", move || open_release(url.clone()))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .hover(|h| h.bg(hover()))
+                                .child(
+                                    secondary("GitHub 发布页 ↗")
+                                        .text_size(px(11.5))
+                                        .text_color(accent()),
+                                ),
+                        ),
+                )
+                .child(
+                    scrolled(markdown::render(s, &notes).p(px(14.)))
+                        .flex_1()
+                        .min_h(px(0.)),
+                )
+        };
+
+        let mut body = view()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(20.))
+            .py(px(16.))
+            .gap(px(12.));
+
+        match &state {
+            Update::Available { .. } => {
+                if !notes.is_empty() {
+                    body = body.child(changelog_card(notes, target_url.clone()));
+                } else {
+                    let url = target_url.clone();
+                    body = body.child(
+                        view()
+                            .p(px(14.))
+                            .rounded(px(12.))
+                            .bg(style::canvas())
+                            .border_1()
+                            .border_color(border())
+                            .gap(px(8.))
+                            .child(secondary("该版本未提供更新日志，可前往发布页查看变更详情。"))
+                            .child(row().child(button("GitHub 发布页", move || {
+                                open_release(url.clone());
+                            }))),
+                    );
+                }
+            }
+            Update::Manual { reason, .. } => {
+                body = body.child(
+                    view()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(10.))
+                        .bg(tint())
+                        .border_1()
+                        .border_color(selected_edge())
+                        .flex_shrink_0()
+                        .child(
+                            label(reason.clone())
+                                .text_size(px(12.5))
+                                .text_color(accent()),
+                        ),
+                );
+                if !notes.is_empty() {
+                    body = body.child(changelog_card(notes, target_url.clone()));
+                }
+            }
+            Update::Downloading(percent) => {
+                let pct = (*percent).min(100);
+                body = body.child(
+                    view()
+                        .p(px(16.))
+                        .rounded(px(12.))
+                        .bg(style::canvas())
+                        .border_1()
+                        .border_color(border())
+                        .gap(px(10.))
+                        .child(
+                            row()
+                                .child(
+                                    label(format!("正在下载更新  {pct}%"))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex_1(),
+                                )
+                                .child(secondary("GitHub Releases").text_size(px(11.5))),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded(px(3.))
+                                .bg(inset())
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .w(relative(f32::from(pct) / 100.))
+                                        .h_full()
+                                        .rounded(px(3.))
+                                        .bg(primary()),
+                                ),
+                        )
+                        .child(
+                            secondary("下载完成后将自动校验 Ed25519 签名与 SHA-256 哈希。")
+                                .text_size(px(12.)),
+                        ),
+                );
+            }
+            Update::Checking | Update::Staging | Update::Installing => {
+                let msg = match &state {
+                    Update::Checking => "正在连接 GitHub 检查最新版本…",
+                    Update::Staging => "校验已通过，正在准备安装文件…",
+                    _ => "正在停止内核并启动安装…",
+                };
+                body = body.child(
+                    row()
+                        .p(px(16.))
+                        .gap(px(12.))
+                        .rounded(px(12.))
+                        .bg(style::canvas())
+                        .border_1()
+                        .border_color(border())
+                        .child(spinner(false))
+                        .child(label(msg).font_weight(FontWeight::MEDIUM)),
+                );
+            }
+            Update::Ready(tag) => {
+                body = body.child(
+                    view()
+                        .p(px(14.))
+                        .rounded(px(12.))
+                        .bg(ok_bg())
+                        .gap(px(6.))
+                        .child(
+                            label(format!("{tag} 下载并校验完成，可以开始安装。"))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(good()),
+                        )
+                        .child(
+                            secondary(if cfg!(target_os = "macos") {
+                                "点击「打开安装器」后将退出旧版并启动 macOS 安装向导，订阅与设置会自动保留。"
+                            } else {
+                                "安装时会临时停止内核并重启应用，所有订阅与设置都会保留。"
+                            })
+                            .text_size(px(12.)),
+                        ),
+                );
+            }
+            Update::Failed(reason) => {
+                body = body.child(
+                    view()
+                        .p(px(14.))
+                        .rounded(px(12.))
+                        .bg(danger_bg())
+                        .gap(px(6.))
+                        .child(
+                            label(format!("更新失败。{reason}"))
+                                .text_color(danger())
+                                .font_weight(FontWeight::MEDIUM),
+                        ),
+                );
+            }
+            Update::Current => {
+                body = body.child(
+                    view()
+                        .p(px(14.))
+                        .rounded(px(12.))
+                        .bg(style::canvas())
+                        .border_1()
+                        .border_color(border())
+                        .child(label(format!("当前版本 {DISPLAY_VERSION}，已是最新。"))),
+                );
+            }
+            Update::Idle => {
+                body = body.child(
+                    view()
+                        .p(px(14.))
+                        .rounded(px(12.))
+                        .bg(style::canvas())
+                        .border_1()
+                        .border_color(border())
+                        .child(label(format!("当前版本 {DISPLAY_VERSION}"))),
+                );
+            }
+        }
+
+        let mut footer = row()
+            .px(px(20.))
+            .py(px(13.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(border())
+            .flex_shrink_0();
         match &state {
             Update::Available { tag, .. } => {
                 let skip_tag = tag.clone();
-                let url = target_url.clone();
-                actions = actions
+                footer = footer
                     .child(button("此版本不提示", move || {
                         s.change(Change::Settings(json!({"skippedUpdateTag": skip_tag})));
                         s.close();
                     }))
                     .child(spacer())
                     .child(button("稍后提醒", move || s.close()))
-                    .child(button("GitHub 发布页", move || {
-                        let url = url.clone();
-                        spawn(async move {
-                            if !open_url(url.clone()).await {
-                                s.error(format!("无法打开浏览器，请访问 {url}"));
-                            }
-                        });
-                    }))
                     .child(primary_button("下载更新", move || {
                         s.send(Action::DownloadAppUpdate);
                     }));
@@ -1364,7 +1647,7 @@ pub(super) fn update_modal(s: State) -> View {
             Update::Manual { tag, .. } => {
                 let skip_tag = tag.clone();
                 let url = target_url.clone();
-                actions = actions
+                footer = footer
                     .child(button("此版本不提示", move || {
                         s.change(Change::Settings(json!({"skippedUpdateTag": skip_tag})));
                         s.close();
@@ -1372,25 +1655,20 @@ pub(super) fn update_modal(s: State) -> View {
                     .child(spacer())
                     .child(button("稍后提醒", move || s.close()))
                     .child(primary_button("前往 GitHub 发布页", move || {
-                        let url = url.clone();
-                        spawn(async move {
-                            if !open_url(url.clone()).await {
-                                s.error(format!("无法打开浏览器，请访问 {url}"));
-                            }
-                        });
+                        open_release(url.clone());
                     }));
             }
             Update::Checking | Update::Downloading(_) | Update::Staging => {
-                actions = actions
+                footer = footer
                     .child(spacer())
-                    .child(button("后台进行", move || s.close()))
                     .child(button("取消更新", move || {
                         s.send(Action::CancelAppUpdate);
-                    }));
+                    }))
+                    .child(button("后台进行", move || s.close()));
             }
             Update::Ready(tag) => {
                 let tag = tag.clone();
-                let (button_text, title, detail) = if cfg!(target_os = "macos") {
+                let (button_text, confirm_title, detail) = if cfg!(target_os = "macos") {
                     (
                         "打开安装器",
                         format!("安装 {tag} 并退出"),
@@ -1403,52 +1681,56 @@ pub(super) fn update_modal(s: State) -> View {
                         "安装时会关闭系统代理并停止内核，连接将中断。订阅与设置会保留，重启后按启动设置运行内核。",
                     )
                 };
-                actions = actions
+                footer = footer
                     .child(spacer())
                     .child(button("稍后安装", move || s.close()))
                     .child(
                         primary_button(button_text, move || {
-                            s.confirm(title.clone(), detail, Action::InstallAppUpdate(tag.clone()));
+                            s.confirm(
+                                confirm_title.clone(),
+                                detail,
+                                Action::InstallAppUpdate(tag.clone()),
+                            );
                         })
                         .disabled(move || s.busy.get()),
                     );
             }
-            Update::Installing => {}
+            Update::Installing => {
+                footer = footer.child(secondary("请稍候，安装即将开始…"));
+            }
+            Update::Failed(_) => {
+                let url = target_url.clone();
+                footer = footer
+                    .child(button("GitHub 发布页", move || open_release(url.clone())))
+                    .child(spacer())
+                    .child(button("关闭", move || s.close()))
+                    .child(primary_button("重新检查", move || {
+                        s.send(Action::CheckAppUpdate);
+                    }));
+            }
             _ => {
-                actions = actions.child(spacer()).child(button("关闭", move || s.close()));
+                footer = footer
+                    .child(spacer())
+                    .child(button("关闭", move || s.close()));
             }
         }
 
-        let mut content = view().flex_1().min_h(px(0.)).gap(px(12.)).child(
-            label(summary)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_error { danger() } else { ink() }),
-        );
-
-        if !notes.is_empty() {
-            content = content.child(
-                card()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .p(px(12.))
-                    .gap(px(6.))
-                    .child(secondary("更新日志").text_size(px(12.)))
-                    .child(
-                        scrolled(label(notes).text_size(px(12.5)))
-                            .flex_1()
-                            .min_h(px(0.)),
-                    ),
-            );
-        } else {
-            content = content.child(spacer());
-        }
-
-        content.child(actions)
+        view()
+            .flex_1()
+            .min_h(px(0.))
+            .child(header)
+            .child(body)
+            .child(when(
+                move || {
+                    s.feedback.form_notice.with(Option::is_some)
+                        || s.approval.with(Option::is_some)
+                },
+                move || view().px(px(20.)).pb(px(10.)).child(feedback_bar(s)),
+            ))
+            .child(footer)
     })
     .flex_1()
-    .min_h(px(0.));
-
-    forms::content(s, state_title.get_untracked(), view(), body)
+    .min_h(px(0.))
 }
 
 pub(super) fn appearance(s: State) -> View {

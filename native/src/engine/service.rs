@@ -2793,13 +2793,17 @@ impl Service {
             }
             McpDecision(..) => anyhow::bail!("仅允许本机确认操作"),
             CheckAppUpdate => {
-                let state = self.app_update.check(&self.ws.root)?;
+                let state = self
+                    .app_update
+                    .check(&self.ws.root, self.active_mixed_port())?;
                 self.emit(Event::AppUpdate(state)).await;
             }
             DownloadAppUpdate => {
-                let state = self
-                    .app_update
-                    .download(&self.ws.root, self.events.clone())?;
+                let state = self.app_update.download(
+                    &self.ws.root,
+                    self.active_mixed_port(),
+                    self.events.clone(),
+                )?;
                 self.emit(Event::AppUpdate(state)).await;
             }
             CancelAppUpdate => {
@@ -3799,21 +3803,41 @@ mod tests {
             .is_err()
         );
         assert_eq!(stored, s.catalog.read(&s.ws, &doc)?);
-        for links in [true, false] {
-            let path = tmp
-                .path()
-                .join(if links { "links.txt" } else { "expanded.yaml" });
+        for (file_name, format) in [
+            (
+                "links.txt",
+                crate::engine::profiles::ExportFormat::ShareLinks,
+            ),
+            (
+                "expanded.yaml",
+                crate::engine::profiles::ExportFormat::SubscriptionYaml,
+            ),
+            (
+                "compiled.yaml",
+                crate::engine::profiles::ExportFormat::CompiledYaml,
+            ),
+        ] {
+            let path = tmp.path().join(file_name);
             let req = Request::Export {
                 id: id.clone(),
                 path: path.clone(),
-                links,
+                format,
             };
             s.handle(Action::Profile(req.clone())).await?;
             let file = std::fs::read_to_string(path)?;
-            if links {
-                assert!(file.contains("trojan://") && file.lines().count() == 2);
-            } else {
-                assert_eq!(crate::config::parse(&file)?["rules"], parsed["rules"]);
+            match format {
+                crate::engine::profiles::ExportFormat::ShareLinks => {
+                    assert!(file.contains("trojan://") && file.lines().count() == 2);
+                }
+                crate::engine::profiles::ExportFormat::SubscriptionYaml => {
+                    assert_eq!(crate::config::parse(&file)?["rules"], parsed["rules"]);
+                }
+                crate::engine::profiles::ExportFormat::CompiledYaml => {
+                    let compiled = crate::config::parse(&file)?;
+                    assert_eq!(compiled["rules"], parsed["rules"]);
+                    assert!(compiled.get("mesh").is_none());
+                    assert!(compiled.get("mitm").is_none());
+                }
             }
             assert!(s.handle(Action::Profile(req)).await.is_err());
         }

@@ -822,8 +822,23 @@ impl Draft {
         ws: &Workspace,
         tun_override: Option<bool>,
     ) -> Result<(Value, bool)> {
+        self.compile_profile(ws, self.catalog.current(), tun_override, true)
+    }
+
+    pub(crate) fn compile_export(&self, ws: &Workspace, id: &str) -> Result<Value> {
+        self.catalog.item(Kind::Profile, id)?;
+        self.compile_profile(ws, id, None, false)
+            .map(|(cfg, _)| cfg)
+    }
+
+    fn compile_profile(
+        &self,
+        ws: &Workspace,
+        id: &str,
+        tun_override: Option<bool>,
+        include_device_sections: bool,
+    ) -> Result<(Value, bool)> {
         let c = &self.catalog;
-        let id = c.current();
         let (mut profile, guard) = self.before_rules(ws, id)?;
         let rule = if id.is_empty() { "default" } else { id };
         let mut rules = None;
@@ -875,11 +890,18 @@ impl Draft {
             }
         }
         let mut control = c.control.clone();
+        if !include_device_sections && let Some(map) = control.as_object_mut() {
+            for key in super::DEVICE_SECTIONS {
+                map.shift_remove(key);
+            }
+        }
         if let Some(enabled) = tun_override {
             control["tun"]["enable"] = json!(enabled);
         }
         merge_control(&mut profile, control, &c.app, use_smart, guard)?;
-        super::mesh::resolve(&mut profile, id, &smart_renames)?;
+        if include_device_sections {
+            super::mesh::resolve(&mut profile, id, &smart_renames)?;
+        }
         Ok((profile, guard && c.app["controlDns"] == true))
     }
 }
@@ -1353,6 +1375,52 @@ mod tests {
                 "192.168.0.0/16".parse::<IpNet>().unwrap(),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compile_export_compiles_selected_profile_with_overrides_and_strips_device_sections()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ws = Workspace::open(dir.path().into())?;
+        let mut d = Catalog::load(&ws)?.draft();
+        let active = d.add(
+            Kind::Profile,
+            json!({"name": "Active"}),
+            "proxies: []\nrules: ['MATCH,DIRECT']\n".into(),
+        )?;
+        let inactive = d.add(
+            Kind::Profile,
+            json!({"name": "Inactive"}),
+            "proxies: []\nrules: ['DOMAIN,base.test,DIRECT']\n".into(),
+        )?;
+        assert_eq!(d.catalog.current(), active);
+        let ov = d.add(
+            Kind::Override,
+            json!({"name": "Scoped", "global": false, "ext": "yaml"}),
+            "+rules: ['DOMAIN,override.test,REJECT']\n".into(),
+        )?;
+        d.attach(&ov, &inactive, true)?;
+        d.edit(
+            &Document::Rules(inactive.clone()),
+            "append: ['MATCH,DIRECT']\n".into(),
+        )?;
+        d.catalog.control["mesh"] =
+            json!({"tailscale": {"enable": true, "auth-key": "tskey-secret"}});
+        d.catalog.control["mitm"] = json!({"enable": true});
+
+        let exported = d.compile_export(&ws, &inactive)?;
+        assert_eq!(
+            exported["rules"],
+            json!([
+                "DOMAIN,override.test,REJECT",
+                "DOMAIN,base.test,DIRECT",
+                "MATCH,DIRECT"
+            ])
+        );
+        assert!(exported.get("mesh").is_none());
+        assert!(exported.get("mitm").is_none());
+        assert_eq!(d.catalog.current(), active);
         Ok(())
     }
 }
