@@ -314,11 +314,11 @@ nub run test:native
 nub run build:native
 ```
 
-`prepare:native` 准备 Concord、配套的 Tailscale 动态库、许可文件、地理数据库。只更新内核资源可用 `node scripts/prepare.mjs --native --concord-only`，只更新地理数据库可用 `nub run prepare:geo`。源码编译钉住的仓库、提交和 CA 证书校验，以及预编译回退归档校验值均在 [native-concord.json](../scripts/native-concord.json) 中固定。CI 在 Windows x64 与 Linux x64 上会直接按 `source.repository` / `source.revision` 从源码编译并缓存 Concord（附 `concord-build.json` 校验清单），打包前会重新校验内核、动态库与内嵌 SHA-256 钉住值。
+`prepare:native` 准备 Concord、配套的 Tailscale 动态库、许可文件、地理数据库。默认从 [native-concord.json](../scripts/native-concord.json) 的 `source` 配置拉取 `kalicyh/concord` 自动发布的 `latest` 发行版，并按其 `concord-manifest.json`、`SHA256SUMS` 与内嵌 `tsnet` SHA-256 钉住值逐项校验（生成 `extra/sidecar/concord-build.json`）。只更新内核资源可用 `node scripts/prepare.mjs --native --concord-only`，只更新地理数据库可用 `nub run prepare:geo`，回退下载固定上游预编译包可用 `--pinned`。打包前会重新校验内核、动态库与校验清单。
 
 脚本使用 `PATH` 中的 Cargo。检测到 rustup 管理的工具链时默认调用 `cargo +stable`，也可用 `RUSTUP_TOOLCHAIN` 指定工具链。没有 rustup 时直接调用系统 Cargo。`nub run build` 与 `nub run build:native` 输出到 `dist/native/`。macOS 输出本机架构的 PKG、SHA-256 文件和普通权限的应用包。Windows x64 同时输出安装程序、更新 ZIP 和各自的 SHA-256 文件。Linux 输出 tar.gz。
 
-macOS 需在目标架构的 Mac 上安装 Xcode 命令行工具。打包时先校验 `extra/sidecar` 资源，再由 [构建脚本](../scripts/build-concord-worker.mjs) 按 [native-concord.json](../scripts/native-concord.json) 中的 `source` 钉住提交获取 Concord 源码，校验提交、应用 [TUN 补丁](worker/inherit.patch)，编译支持 XPC 的内核和专用网络服务。首次构建需下载源码和 Cargo 依赖。可用 `NSH_CONCORD_REPOSITORY` 指定含相同提交的本地 Git 仓库。
+macOS 需在目标架构的 Mac 上安装 Xcode 命令行工具。打包时先校验 `extra/sidecar` 资源，再由 [构建脚本](../scripts/build-concord-worker.mjs) 按 `extra/sidecar/concord-build.json`（或 [native-concord.json](../scripts/native-concord.json) 中的 `source` 提交）获取 Concord 源码，校验提交、应用 [TUN 补丁](worker/inherit.patch)，编译支持 XPC 的内核和专用网络服务。首次构建需下载源码和 Cargo 依赖。可用 `NSH_CONCORD_REPOSITORY` 指定含相同提交的本地 Git 仓库。
 
 用 `NSH_MACOS_SIGN_IDENTITY` 指定应用、Concord 和网络服务的代码签名身份。默认查找唯一可用的 Developer ID Application 或 Apple Development 身份，找不到时使用临时签名。直接运行 Cargo 或临时签名的构建无法注册专用服务。要验证系统代理和 TUN，请安装使用同一团队身份签名的构建。设置 `NSH_MACOS_INSTALLER_IDENTITY` 可用 Developer ID Installer 签署 PKG，未设置时 PKG 无签名。公开分发前建议完成 Developer ID 签名和公证；个人签名构建如需接入应用内更新，可在 GitHub Release 创建后执行 `nub run publish:macos -- vX.Y.Z` 上传 `.pkg` 与 `.sha256`，并触发 `Resign Release Manifest` 工作流将其纳入 Ed25519 签名的 `release-manifest.json`。个人签名应用在应用内更新时会校验 `release-manifest.json` Ed25519 签名、`.pkg` SHA-256，并解包验证内置 `Clash Club.app` 与网络服务的代码签名及同一 Team ID。
 

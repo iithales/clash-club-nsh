@@ -9,10 +9,9 @@ const platform = process.platform
 
 // 目标架构解析优先级：命令行参数 > npm_config_arch 环境变量 > 当前进程架构
 const SUPPORTED_ARCHS = ['x64', 'ia32', 'arm64']
+const FLAGS = new Set(['--native', '--concord-only', '--geo-only', '--pinned'])
 function resolveTargetArch() {
-  const args = process.argv
-    .slice(2)
-    .filter((arg) => arg !== '--native' && arg !== '--concord-only' && arg !== '--geo-only')
+  const args = process.argv.slice(2).filter((arg) => !FLAGS.has(arg))
   if (args.length !== 0) {
     return args[0].replace('--', '')
   }
@@ -23,28 +22,51 @@ function resolveTargetArch() {
   return process.arch
 }
 const arch = resolveTargetArch()
+const targetKey = `${platform}-${arch}`
+const usePinned = process.argv.includes('--pinned')
 
 function loadPins() {
   return JSON.parse(fs.readFileSync(new URL('./native-concord.json', import.meta.url), 'utf8'))
 }
 
 function concordPin(manifest) {
-  const { sources, targets } = manifest
-  const target = `${platform}-${arch}`
-  const asset = targets[target]
-  if (!asset) throw new Error(`Unsupported Concord target "${target}"`)
-  const { name, sha256, binarySha256, library, librarySha256, source } = asset
-  const { repository, version, tag = version } = sources[source]
+  const { source, sources, targets } = manifest
+  const asset = targets[targetKey]
+  if (!asset) throw new Error(`Unsupported Concord target "${targetKey}"`)
+  const targetFile = platform === 'win32' ? 'concord.exe' : 'concord'
+  if (!usePinned && source?.release) {
+    if (
+      !/^[\w.-]+\/[\w.-]+$/.test(source.repository || '') ||
+      !/^[\w.-]+$/.test(source.release || '') ||
+      !/^(?:libconcord_tsnet\.(?:so|dylib)|concord_tsnet\.dll)$/.test(asset.library || '')
+    ) {
+      throw new Error(`Invalid Concord rolling release pin for "${targetKey}"`)
+    }
+    return {
+      mode: 'release',
+      target: targetKey,
+      targetFile,
+      repository: source.repository,
+      release: source.release,
+      expectedLibrary: asset.library,
+      manifestURL: `https://github.com/${source.repository}/releases/download/${source.release}/concord-manifest.json`,
+      checksumsURL: `https://github.com/${source.repository}/releases/download/${source.release}/SHA256SUMS`
+    }
+  }
+  const { name, sha256, binarySha256, library, librarySha256, source: sourceKey } = asset
+  const { repository, version, tag = version } = sources[sourceKey]
   if (
     !version ||
     !/^concord-[\w.-]+\.(?:tar\.gz|zip)$/.test(name) ||
     !/^(?:libconcord_tsnet\.(?:so|dylib)|concord_tsnet\.dll)$/.test(library) ||
     ![sha256, binarySha256, librarySha256].every((hash) => /^[a-f0-9]{64}$/.test(hash))
   ) {
-    throw new Error(`Invalid Concord pin for "${target}" in scripts/native-concord.json`)
+    throw new Error(`Invalid Concord pin for "${targetKey}" in scripts/native-concord.json`)
   }
   return {
-    targetFile: platform === 'win32' ? 'concord.exe' : 'concord',
+    mode: 'pinned',
+    target: targetKey,
+    targetFile,
     name,
     downloadURL: `https://github.com/${repository}/releases/download/${tag}/${name}`,
     sha256,
@@ -126,12 +148,90 @@ async function verifySha256(file, expected) {
   }
 }
 
+async function fetchText(url) {
+  const response = await fetch(url, {
+    method: 'GET',
+    signal: globalThis.AbortSignal.timeout(60_000)
+  })
+  if (!response.ok) {
+    const err = new Error(`Download failed (${response.status}) for "${url}"`)
+    err.status = response.status
+    err.retryAfterMs = parseRetryAfter(response.headers?.get?.('retry-after'))
+    throw err
+  }
+  return await response.text()
+}
+
+async function resolveRollingReleasePin(binInfo) {
+  const [manifestText, checksumsText] = await Promise.all([
+    fetchText(binInfo.manifestURL),
+    fetchText(binInfo.checksumsURL)
+  ])
+  const remote = JSON.parse(manifestText)
+  const asset = remote.targets?.[binInfo.target]
+  if (
+    remote.schema !== 1 ||
+    remote.repository !== binInfo.repository ||
+    remote.tag !== binInfo.release ||
+    !/^[a-f0-9]{40}$/.test(remote.commit || '') ||
+    !remote.version ||
+    !asset ||
+    !/^concord-[\w.-]+\.(?:tar\.gz|zip)$/.test(asset.name || '') ||
+    asset.library !== binInfo.expectedLibrary ||
+    ![asset.sha256, asset.binarySha256, asset.librarySha256].every((hash) =>
+      /^[a-f0-9]{64}$/.test(hash || '')
+    )
+  ) {
+    throw new Error(
+      `Invalid concord-manifest.json for "${binInfo.target}" from ${binInfo.repository}`
+    )
+  }
+  const checksumLine = checksumsText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.endsWith(`  ${asset.name}`))
+  if (checksumLine !== `${asset.sha256}  ${asset.name}`) {
+    throw new Error(
+      `SHA256SUMS mismatch for ${asset.name} in ${binInfo.repository}@${binInfo.release}`
+    )
+  }
+  return {
+    targetFile: binInfo.targetFile,
+    name: asset.name,
+    downloadURL: `https://github.com/${binInfo.repository}/releases/download/${binInfo.release}/${asset.name}`,
+    sha256: asset.sha256,
+    binarySha256: asset.binarySha256,
+    library: asset.library,
+    librarySha256: asset.librarySha256,
+    buildMeta: {
+      schema: 1,
+      repository: binInfo.repository,
+      release: binInfo.release,
+      revision: remote.commit,
+      target: binInfo.target,
+      version: remote.version,
+      core: { file: binInfo.targetFile, sha256: asset.binarySha256 },
+      tsnet: { file: asset.library, sha256: asset.librarySha256, pinned: true }
+    }
+  }
+}
+
 const manifest = loadPins()
 const pin = concordPin(manifest)
 const geo = geoPins(manifest)
 
 async function resolveSidecar(binInfo) {
-  const { name, targetFile, downloadURL, sha256, binarySha256, library, librarySha256 } = binInfo
+  const resolved = binInfo.mode === 'release' ? await resolveRollingReleasePin(binInfo) : binInfo
+  const {
+    name,
+    targetFile,
+    downloadURL,
+    sha256,
+    binarySha256,
+    library,
+    librarySha256,
+    buildMeta = null
+  } = resolved
   const sidecarDir = path.join(cwd, 'extra', 'sidecar')
   fs.mkdirSync(sidecarDir, { recursive: true })
   const tempDir = fs.mkdtempSync(path.join(sidecarDir, '.prepare-'))
@@ -147,6 +247,17 @@ async function resolveSidecar(binInfo) {
     }
     await verifySha256(path.join(tempDir, targetFile), binarySha256)
     await verifySha256(path.join(tempDir, library), librarySha256)
+    if (buildMeta) {
+      const coreBytes = fs.readFileSync(path.join(tempDir, targetFile))
+      if (!coreBytes.includes(Buffer.from(librarySha256, 'ascii'))) {
+        throw new Error(`Downloaded ${targetFile} does not embed the Tailscale library SHA-256 pin`)
+      }
+      fs.writeFileSync(
+        path.join(tempDir, 'concord-build.json'),
+        JSON.stringify(buildMeta, null, 2) + '\n'
+      )
+      files.push('concord-build.json')
+    }
     if (platform !== 'win32') {
       fs.chmodSync(path.join(tempDir, targetFile), 0o755)
       fs.chmodSync(path.join(tempDir, library), 0o644)
@@ -161,8 +272,10 @@ async function resolveSidecar(binInfo) {
         replaced.push({ dest, backup })
         fs.renameSync(path.join(tempDir, entry), dest)
       }
-      const sourceMeta = path.join(sidecarDir, 'concord-build.json')
-      if (fs.existsSync(sourceMeta)) fs.rmSync(sourceMeta, { force: true })
+      if (!buildMeta) {
+        const sourceMeta = path.join(sidecarDir, 'concord-build.json')
+        if (fs.existsSync(sourceMeta)) fs.rmSync(sourceMeta, { force: true })
+      }
     } catch (error) {
       for (const { dest, backup } of replaced.reverse()) {
         fs.rmSync(dest, { force: true })

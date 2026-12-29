@@ -128,13 +128,15 @@ async function sidecars(dir, arch) {
   if (fromSource) {
     const built = JSON.parse(readFileSync(sourceManifestPath, 'utf8'))
     const source = manifest.source
+    const revisionMatches = source?.release
+      ? built.release === source.release && /^[a-f0-9]{40}$/.test(built.revision || '')
+      : built.revision === source?.revision
     if (
       !source ||
       built.schema !== 1 ||
       built.repository !== source.repository ||
-      built.revision !== source.revision ||
+      !revisionMatches ||
       built.target !== target ||
-      built.caBundleSha256 !== source.caBundle?.sha256 ||
       built.core?.file !== bundledCore ||
       built.tsnet?.file !== pin.library ||
       built.tsnet?.pinned !== true ||

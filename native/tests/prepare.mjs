@@ -4,7 +4,6 @@ import { execFileSync } from 'node:child_process'
 import {
   copyFileSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -21,10 +20,8 @@ const lock = new URL('../../scripts/native-concord.json', import.meta.url)
 test('Concord and Geo assets pin every target and file to SHA-256 values', () => {
   const { source, sources, targets, geo } = JSON.parse(readFileSync(lock, 'utf8'))
   assert.equal(source.repository, 'kalicyh/concord')
+  assert.equal(source.release, 'latest')
   assert.match(source.revision, /^[a-f0-9]{40}$/)
-  assert.match(source.caBundle.name, /^[\w.-]+$/)
-  assert.match(source.caBundle.url, /^https:\/\//)
-  assert.match(source.caBundle.sha256, /^[a-f0-9]{64}$/)
   assert.equal(sources.desktop.repository, 'concord-net/concord')
   for (const target of [
     'darwin-arm64',
@@ -70,7 +67,7 @@ test('native setup needs no JS packages and preserves existing assets on failure
   process.env.PREPARE_RETRY_DELAY_MS = '0'
   copyFileSync(new URL('../../scripts/prepare.mjs', import.meta.url), script)
   process.chdir(dir)
-  process.argv = [process.execPath, script, '--native', '--x64']
+  process.argv = [process.execPath, script, '--native', '--pinned', '--x64']
 
   const win = process.platform === 'win32'
   const payload = 'fixture'
@@ -169,7 +166,7 @@ test('native setup needs no JS packages and preserves existing assets on failure
   writeFileSync('native-concord.json', JSON.stringify(pins))
   await assert.rejects(import(entry + '?missing'), /Invalid Concord pin/)
 
-  // --geo-only downloads only geo files and leaves source-built sidecars untouched.
+  // --geo-only downloads only geo files and leaves sidecars untouched.
   const sidecarMeta = join(dir, 'extra', 'sidecar', 'concord-build.json')
   writeFileSync(sidecarMeta, '{"schema":1}\n')
   writeFileSync(join(dir, 'extra', 'sidecar', targetFile), 'source-built-core')
@@ -180,119 +177,155 @@ test('native setup needs no JS packages and preserves existing assets on failure
   assert.equal(readFileSync(join(dir, 'extra', 'sidecar', targetFile), 'utf8'), 'source-built-core')
   assert.equal(readFileSync(sidecarMeta, 'utf8'), '{"schema":1}\n')
 
-  // Full prebuilt prepare replaces extra/sidecar and removes stale concord-build.json.
-  process.argv = [process.execPath, script, '--native', '--x64']
+  // --pinned replaces extra/sidecar and removes stale concord-build.json.
+  process.argv = [process.execPath, script, '--native', '--pinned', '--x64']
   await import(entry + '?clears-source-meta')
   assert.equal(readFileSync(join(dir, 'extra', 'sidecar', targetFile), 'utf8'), payload)
   assert.equal(existsSync(sidecarMeta), false)
 })
 
-test('concord-source stages and verifies source-built Concord artifacts', async (t) => {
-  const { loadSourcePin, stageConcordBuild, verifyConcordBuild } =
-    await import('../../scripts/concord-source.mjs')
-  const dir = mkdtempSync(join(tmpdir(), 'party-concord-source-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+test('prepare downloads and verifies rolling latest release from kalicyh/concord', async (t) => {
+  const cwd = process.cwd()
+  const dir = mkdtempSync(join(tmpdir(), 'party-prepare-latest-'))
+  const script = join(dir, 'prepare.mjs')
+  const args = process.argv
+  const prevRetryDelay = process.env.PREPARE_RETRY_DELAY_MS
+  t.after(() => {
+    if (prevRetryDelay === undefined) delete process.env.PREPARE_RETRY_DELAY_MS
+    else process.env.PREPARE_RETRY_DELAY_MS = prevRetryDelay
+    process.argv = args
+    process.chdir(cwd)
+    rmSync(dir, { recursive: true, force: true })
+  })
+  process.env.PREPARE_RETRY_DELAY_MS = '0'
+  copyFileSync(new URL('../../scripts/prepare.mjs', import.meta.url), script)
+  process.chdir(dir)
+  process.argv = [process.execPath, script, '--native', '--x64']
 
-  const src = join(dir, 'concord-src')
-  const dist = join(dir, 'concord-dist')
-  const out = join(dir, 'concord-sidecar')
-  mkdirSync(join(src, 'assets'), { recursive: true })
-  mkdirSync(dist, { recursive: true })
-
-  const caBytes = Buffer.from('-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n')
-  const caSha256 = createHash('sha256').update(caBytes).digest('hex')
-  writeFileSync(join(src, 'assets', 'ca-certificates.crt'), caBytes)
-  writeFileSync(join(src, 'LICENSE'), 'GPL-3.0-or-later\n')
-  writeFileSync(join(src, 'THIRD_PARTY_NOTICES.md'), 'notices\n')
-
-  const gitEnv = { ...process.env }
-  for (const key of Object.keys(gitEnv)) {
-    if (/^GIT_/.test(key)) delete gitEnv[key]
-  }
-  const git = (...args) =>
-    execFileSync('git', ['-C', src, ...args], { env: gitEnv, encoding: 'utf8' }).trim()
-  git('init', '-q')
-  git('config', 'user.name', 'Fixture')
-  git('config', 'user.email', 'fixture@example.org')
-  git('config', 'commit.gpgSign', 'false')
-  git('add', 'LICENSE', 'THIRD_PARTY_NOTICES.md')
-  git('commit', '-q', '-m', 'fixture')
-  const revision = git('rev-parse', 'HEAD')
-
+  const win = process.platform === 'win32'
+  const targetKey = `${process.platform}-x64`
   const pins = JSON.parse(readFileSync(lock, 'utf8'))
-  pins.source.revision = revision
-  pins.source.caBundle.sha256 = caSha256
-  const manifestPath = join(dir, 'native-concord.json')
-  writeFileSync(manifestPath, JSON.stringify(pins))
-
-  const pin = loadSourcePin('linux-x64', manifestPath)
-  assert.equal(pin.repository, 'kalicyh/concord')
-  assert.equal(pin.revision, revision)
-  assert.equal(pin.core, 'concord')
-  assert.equal(pin.library, 'libconcord_tsnet.so')
+  const targetFile = win ? 'concord.exe' : 'concord'
+  const library = pins.targets[targetKey].library
+  const archiveName = win
+    ? 'concord-latest-x86_64-pc-windows-msvc.zip'
+    : 'concord-latest-x86_64-unknown-linux-gnu.tar.gz'
 
   const libBytes = Buffer.from('fixture-tsnet-library')
-  const libSha256 = createHash('sha256').update(libBytes).digest('hex')
-  const coreBytes = Buffer.from(`fixture-concord-core:${libSha256}`)
-  const coreSha256 = createHash('sha256').update(coreBytes).digest('hex')
-  writeFileSync(join(dist, 'libconcord_tsnet.so'), libBytes)
-  writeFileSync(join(dist, 'concord'), coreBytes)
-  writeFileSync(
-    join(dist, 'dist.json'),
-    JSON.stringify({
-      schema: 1,
-      target: 'x86_64-unknown-linux-gnu',
-      version: '0.1.1',
-      core: { file: 'concord', sha256: coreSha256 },
-      tsnet: { file: 'libconcord_tsnet.so', sha256: libSha256, pinned: true }
-    })
-  )
+  const libSha = createHash('sha256').update(libBytes).digest('hex')
+  const coreBytes = Buffer.from(`fixture-concord-core:${libSha}`)
+  const coreSha = createHash('sha256').update(coreBytes).digest('hex')
+  const geoBytes = Buffer.from('geo-fixture')
+  const geoSha = createHash('sha256').update(geoBytes).digest('hex')
+  for (const entry of Object.values(pins.geo.files)) entry.sha256 = geoSha
+  writeFileSync('native-concord.json', JSON.stringify(pins))
 
-  const staged = stageConcordBuild({
-    platform: 'linux-x64',
-    sourceDir: src,
-    distDir: dist,
-    outDir: out,
-    manifestPath
-  })
-  assert.equal(staged.revision, revision)
-  assert.equal(staged.core.sha256, coreSha256)
-  assert.equal(staged.tsnet.sha256, libSha256)
-  assert.deepEqual(readdirSync(out).sort(), [
+  writeFileSync(targetFile, coreBytes)
+  writeFileSync(library, libBytes)
+  writeFileSync('LICENSE', 'GPL-3.0-or-later\n')
+  writeFileSync('THIRD_PARTY_NOTICES.md', 'notices\n')
+  execFileSync('tar', [
+    win ? '-acf' : '-czf',
+    archiveName,
+    targetFile,
+    library,
     'LICENSE',
-    'THIRD_PARTY_NOTICES.md',
-    'concord',
-    'concord-build.json',
-    'libconcord_tsnet.so'
+    'THIRD_PARTY_NOTICES.md'
   ])
+  const archiveBytes = readFileSync(archiveName)
+  const archiveSha = createHash('sha256').update(archiveBytes).digest('hex')
 
-  // Tampering with the core binary fails verification.
-  writeFileSync(join(out, 'concord'), Buffer.from('tampered'))
-  assert.throws(
-    () => verifyConcordBuild({ platform: 'linux-x64', dir: out, manifestPath }),
-    /SHA-256 mismatch for concord/
+  const commit = 'a'.repeat(40)
+  const baseUrl = 'https://github.com/kalicyh/concord/releases/download/latest'
+  let remoteManifest = {
+    schema: 1,
+    repository: 'kalicyh/concord',
+    tag: 'latest',
+    commit,
+    version: '0.1.1',
+    targets: {
+      [targetKey]: {
+        name: archiveName,
+        sha256: archiveSha,
+        binarySha256: coreSha,
+        library,
+        librarySha256: libSha
+      }
+    }
+  }
+  let checksums = `${archiveSha}  ${archiveName}\n`
+
+  t.mock.method(console, 'log', () => {})
+  t.mock.method(console, 'error', () => {})
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url === `${baseUrl}/concord-manifest.json`) {
+      return new Response(JSON.stringify(remoteManifest))
+    }
+    if (url === `${baseUrl}/SHA256SUMS`) {
+      return new Response(checksums)
+    }
+    if (url === `${baseUrl}/${archiveName}`) {
+      return new Response(archiveBytes)
+    }
+    return new Response(geoBytes)
+  })
+
+  const entry = pathToFileURL(script).href
+  await import(entry)
+  const meta = JSON.parse(readFileSync(join(dir, 'extra', 'sidecar', 'concord-build.json'), 'utf8'))
+  assert.equal(meta.repository, 'kalicyh/concord')
+  assert.equal(meta.release, 'latest')
+  assert.equal(meta.revision, commit)
+  assert.equal(meta.core.sha256, coreSha)
+  assert.equal(meta.tsnet.sha256, libSha)
+  assert.equal(meta.tsnet.pinned, true)
+  assert.deepEqual(
+    readdirSync(join(dir, 'extra', 'sidecar')).sort(),
+    ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'concord-build.json', library, targetFile].sort()
   )
 
-  // Restoring core without embedding the tsnet pin fails verification.
-  const unpinnedCore = Buffer.from('fixture-concord-without-pin')
+  // Reject SHA256SUMS mismatch against concord-manifest.json.
+  checksums = `${'0'.repeat(64)}  ${archiveName}\n`
+  await assert.rejects(import(entry + '?bad-sums'), /SHA256SUMS mismatch/)
+  checksums = `${archiveSha}  ${archiveName}\n`
+
+  // Reject archive whose core binary does not embed the tsnet library pin.
+  const unpinnedCore = Buffer.from('fixture-core-without-pin')
   const unpinnedSha = createHash('sha256').update(unpinnedCore).digest('hex')
-  writeFileSync(join(out, 'concord'), unpinnedCore)
-  const meta = JSON.parse(readFileSync(join(out, 'concord-build.json'), 'utf8'))
-  meta.core.sha256 = unpinnedSha
-  writeFileSync(join(out, 'concord-build.json'), JSON.stringify(meta))
-  assert.throws(
-    () => verifyConcordBuild({ platform: 'linux-x64', dir: out, manifestPath }),
+  writeFileSync(targetFile, unpinnedCore)
+  execFileSync('tar', [
+    win ? '-acf' : '-czf',
+    archiveName,
+    targetFile,
+    library,
+    'LICENSE',
+    'THIRD_PARTY_NOTICES.md'
+  ])
+  const unpinnedArchive = readFileSync(archiveName)
+  const unpinnedArchiveSha = createHash('sha256').update(unpinnedArchive).digest('hex')
+  remoteManifest = {
+    ...remoteManifest,
+    targets: {
+      [targetKey]: {
+        name: archiveName,
+        sha256: unpinnedArchiveSha,
+        binarySha256: unpinnedSha,
+        library,
+        librarySha256: libSha
+      }
+    }
+  }
+  checksums = `${unpinnedArchiveSha}  ${archiveName}\n`
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url === `${baseUrl}/concord-manifest.json`) {
+      return new Response(JSON.stringify(remoteManifest))
+    }
+    if (url === `${baseUrl}/SHA256SUMS`) return new Response(checksums)
+    if (url === `${baseUrl}/${archiveName}`) return new Response(unpinnedArchive)
+    return new Response(geoBytes)
+  })
+  await assert.rejects(
+    import(entry + '?unpinned'),
     /does not embed the Tailscale library SHA-256 pin/
-  )
-
-  // Updating manifest revision rejects stale concord-build.json.
-  writeFileSync(join(out, 'concord'), coreBytes)
-  meta.core.sha256 = coreSha256
-  writeFileSync(join(out, 'concord-build.json'), JSON.stringify(meta))
-  pins.source.revision = '0'.repeat(40)
-  writeFileSync(manifestPath, JSON.stringify(pins))
-  assert.throws(
-    () => verifyConcordBuild({ platform: 'linux-x64', dir: out, manifestPath }),
-    /Invalid or stale Concord build metadata/
   )
 })

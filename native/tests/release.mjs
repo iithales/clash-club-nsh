@@ -320,10 +320,10 @@ test(
     const sourceMeta = {
       schema: 1,
       repository: pins.source.repository,
-      revision: '0'.repeat(40),
+      release: 'wrong-release',
+      revision: pins.source.revision,
       target: 'darwin-' + process.arch,
       version: '0.1.1',
-      caBundleSha256: pins.source.caBundle.sha256,
       core: { file: 'concord', sha256: sourceCoreSha },
       tsnet: { file: library, sha256: libSha, pinned: true }
     }
@@ -335,7 +335,7 @@ test(
     })
     assert.notEqual(staleSource.status, 0)
     assert.match(staleSource.stderr, /Invalid or stale source-built Concord metadata/)
-    sourceMeta.revision = pins.source.revision
+    sourceMeta.release = pins.source.release
     writeFileSync(join(sidecar, 'concord-build.json'), JSON.stringify(sourceMeta))
     execFileSync(process.execPath, [script, 'package'], { cwd: dir, env })
     assert.equal(readdirSync(bundled).includes('concord-build.json'), false)

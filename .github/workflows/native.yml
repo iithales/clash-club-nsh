@@ -9,7 +9,6 @@ on:
       - scripts/prepare.mjs
       - scripts/native-concord.json
       - scripts/build-concord-worker.mjs
-      - scripts/concord-source.mjs
       - scripts/sign-release.mjs
       - scripts/install-git-hooks.mjs
       - scripts/run-pre-commit-checks.mjs
@@ -34,157 +33,9 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  build-concord:
-    name: Build Concord (${{ matrix.label }})
-    if: &build_native github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Windows x64
-            os: windows-latest
-            platform: win32-x64
-            target: x86_64-pc-windows-msvc
-            artifact: concord-windows-x64
-          - label: Linux x64
-            os: ubuntu-24.04
-            platform: linux-x64
-            target: x86_64-unknown-linux-gnu
-            artifact: concord-linux-x64
-    env:
-      TARGET: ${{ matrix.target }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: Read Concord source pin
-        id: pin
-        shell: bash
-        run: node scripts/concord-source.mjs info --platform "${{ matrix.platform }}" --github-output
-      - name: Restore built Concord sidecar
-        id: concord-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: concord-sidecar
-          key: concord-sidecar-v1-${{ matrix.platform }}-${{ steps.pin.outputs.repo_slug }}-${{ steps.pin.outputs.revision }}-${{ steps.pin.outputs.ca_sha256 }}
-      - name: Fetch pinned Concord source
-        if: steps.concord-cache.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          CONCORD_REPO: ${{ steps.pin.outputs.repository }}
-          CONCORD_REV: ${{ steps.pin.outputs.revision }}
-        run: |
-          set -euo pipefail
-          git init -q concord-src
-          git -C concord-src config core.autocrlf false
-          git -C concord-src fetch --depth=1 "https://github.com/${CONCORD_REPO}.git" "${CONCORD_REV}"
-          git -C concord-src checkout --detach -q FETCH_HEAD
-          actual=$(git -C concord-src rev-parse HEAD)
-          if [ "${actual}" != "${CONCORD_REV}" ]; then
-            echo "Concord revision mismatch: expected ${CONCORD_REV}, got ${actual}" >&2
-            exit 1
-          fi
-      - name: Set up Concord Rust toolchain
-        if: steps.concord-cache.outputs.cache-hit != 'true'
-        shell: bash
-        working-directory: concord-src
-        run: rustc -vV
-      - name: Restore Concord Rust cache
-        if: steps.concord-cache.outputs.cache-hit != 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: concord-src
-          key: concord-${{ matrix.target }}
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/mod' }}
-      - name: Set up Go for Concord tsnet
-        if: steps.concord-cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: concord-src/crates/tsnet/go/go.mod
-          cache-dependency-path: concord-src/crates/tsnet/go/go.sum
-      - name: Cache CA certificates
-        if: steps.concord-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/ca
-          key: ca-${{ steps.pin.outputs.ca_sha256 }}
-      - name: Install CA certificates
-        if: steps.concord-cache.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          CA_NAME: ${{ steps.pin.outputs.ca_name }}
-          CA_URL: ${{ steps.pin.outputs.ca_url }}
-          CA_SHA256: ${{ steps.pin.outputs.ca_sha256 }}
-        run: |
-          set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/ca"
-          bundle="${RUNNER_TEMP}/ca/${CA_NAME}"
-          if [ ! -f "$bundle" ]; then
-            curl -fsSL --retry 3 -o "$bundle" "$CA_URL"
-          fi
-          (cd "${RUNNER_TEMP}/ca" && printf '%s  %s\n' "$CA_SHA256" "$CA_NAME" | sha256sum -c -)
-          cp "$bundle" concord-src/assets/ca-certificates.crt
-      - name: Install NASM
-        if: steps.concord-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
-        shell: pwsh
-        run: choco install nasm --no-progress -y
-      - name: Build Concord on Windows
-        if: steps.concord-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
-        shell: pwsh
-        working-directory: concord-src
-        env:
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
-        run: |
-          if ((rustc -vV) -cnotcontains "host: $env:TARGET") { throw "Unexpected Rust host" }
-          $env:Path = "C:\Program Files\NASM;$env:Path"
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 && set" | ForEach-Object {
-            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
-          }
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $link = (Get-Command link.exe).Source
-          if ((Split-Path $link) -ne (Split-Path (Get-Command cl.exe).Source)) { throw "Unexpected linker: $link" }
-          Get-Command ('gcc', 'nasm', 'link.exe', 'cl.exe', 'cargo', 'rustc', 'go') | Select-Object -ExpandProperty Source
-          cargo run --locked -p xtask -- dist --target "$env:TARGET" --out ..\concord-dist
-      - name: Build Concord on Linux
-        if: steps.concord-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
-        shell: bash
-        working-directory: concord-src
-        run: |
-          set -euo pipefail
-          rustc -vV | tr -d '\r' | grep -Fx "host: $TARGET"
-          cargo run --locked -p xtask -- dist --target "$TARGET" --out ../concord-dist
-      - name: Stage built Concord sidecar
-        if: steps.concord-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: >-
-          node scripts/concord-source.mjs stage
-          --platform "${{ matrix.platform }}"
-          --source concord-src
-          --dist concord-dist
-          --out concord-sidecar
-      - name: Verify built Concord sidecar
-        shell: bash
-        run: node scripts/concord-source.mjs verify --platform "${{ matrix.platform }}" --dir concord-sidecar
-      - name: Upload built Concord sidecar
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.artifact }}
-          path: concord-sidecar
-          if-no-files-found: error
-          retention-days: 1
-
   check:
     name: Windows x64 checks
-    needs: [build-concord]
-    if: >-
-      always() && !cancelled() &&
-      (github.event_name != 'push' || !github.event.deleted) &&
-      (needs.build-concord.result == 'success' || needs.build-concord.result == 'skipped')
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -215,32 +66,17 @@ jobs:
         run: nub run check:native
       - name: Offline tests
         run: nub run test:native
-      - &download_concord_win
-        name: Download built Concord sidecar
-        if: *build_native
-        uses: actions/download-artifact@v8
-        with:
-          name: concord-windows-x64
-          path: extra/sidecar
-      - &verify_concord_win
-        name: Verify built Concord sidecar
-        if: *build_native
-        run: node scripts/concord-source.mjs verify --platform win32-x64 --dir extra/sidecar
-      - &prepare_geo
-        name: Prepare Geo databases
-        if: *build_native
-        run: nub run prepare:geo
+      - &prepare
+        name: Prepare Concord and native resources
+        if: &build_native github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted)
+        run: nub run prepare:native
       - name: Check generated providers with Concord
         if: *build_native
         run: cargo +stable test --locked --manifest-path native/Cargo.toml --test aggregate -- --ignored --exact packaged_concord_accepts_generated_providers
 
   check-linux:
     name: Linux x64 checks
-    needs: [build-concord]
-    if: >-
-      always() && !cancelled() &&
-      (github.event_name != 'push' || !github.event.deleted) &&
-      (needs.build-concord.result == 'success' || needs.build-concord.result == 'skipped')
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -265,21 +101,7 @@ jobs:
         run: nub run check:native
       - name: Offline tests
         run: nub run test:native
-      - &download_concord_linux
-        name: Download built Concord sidecar
-        if: *build_native
-        uses: actions/download-artifact@v8
-        with:
-          name: concord-linux-x64
-          path: extra/sidecar
-      - &verify_concord_linux
-        name: Restore Linux Concord permissions and verify
-        if: *build_native
-        run: |
-          chmod 755 extra/sidecar/concord
-          chmod 644 extra/sidecar/libconcord_tsnet.so
-          node scripts/concord-source.mjs verify --platform linux-x64 --dir extra/sidecar
-      - *prepare_geo
+      - *prepare
       - name: Check generated providers with Concord
         if: *build_native
         run: cargo +stable test --locked --manifest-path native/Cargo.toml --test aggregate -- --ignored --exact packaged_concord_accepts_generated_providers
@@ -289,7 +111,6 @@ jobs:
 
   package:
     name: Windows x64 installer
-    needs: [build-concord]
     if: *build_native
     runs-on: windows-latest
     timeout-minutes: 40
@@ -298,9 +119,7 @@ jobs:
       - *nub
       - *rust
       - *rust_cache
-      - *download_concord_win
-      - *verify_concord_win
-      - *prepare_geo
+      - *prepare
       - name: Install NSIS
         run: choco install nsis --version=3.13.0 --yes --no-progress
       - name: Build installer and update archive
@@ -328,7 +147,6 @@ jobs:
 
   package-linux:
     name: Linux x64 archive
-    needs: [build-concord]
     if: *build_native
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -338,9 +156,7 @@ jobs:
       - *nub
       - *rust
       - *rust_cache
-      - *download_concord_linux
-      - *verify_concord_linux
-      - *prepare_geo
+      - *prepare
       - name: Build Linux archive
         run: nub run build:native
       - name: Verify Linux archive
