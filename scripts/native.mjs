@@ -113,21 +113,55 @@ async function fileSha256(file) {
 }
 
 async function sidecars(dir, arch) {
-  const { targets } = JSON.parse(
+  const manifest = JSON.parse(
     readFileSync(new URL('./native-concord.json', import.meta.url), 'utf8')
   )
-  const pin = targets[`${process.platform}-${arch}`]
+  const target = `${process.platform}-${arch}`
+  const pin = manifest.targets[target]
   const sidecar = join(dir, 'sidecar')
   mkdirSync(sidecar, { recursive: true })
   if (!pin) throw new Error('Missing Concord target for ' + arch)
+  const sourceManifestPath = join(root, 'extra', 'sidecar', 'concord-build.json')
+  const fromSource = existsSync(sourceManifestPath)
+  let expectedCoreHash = pin.binarySha256
+  let expectedLibraryHash = pin.librarySha256
+  if (fromSource) {
+    const built = JSON.parse(readFileSync(sourceManifestPath, 'utf8'))
+    const source = manifest.source
+    if (
+      !source ||
+      built.schema !== 1 ||
+      built.repository !== source.repository ||
+      built.revision !== source.revision ||
+      built.target !== target ||
+      built.caBundleSha256 !== source.caBundle?.sha256 ||
+      built.core?.file !== bundledCore ||
+      built.tsnet?.file !== pin.library ||
+      built.tsnet?.pinned !== true ||
+      !/^[a-f0-9]{64}$/.test(built.core?.sha256 || '') ||
+      !/^[a-f0-9]{64}$/.test(built.tsnet?.sha256 || '')
+    ) {
+      throw new Error(
+        'Invalid or stale source-built Concord metadata in extra/sidecar/concord-build.json'
+      )
+    }
+    expectedCoreHash = built.core.sha256
+    expectedLibraryHash = built.tsnet.sha256
+  }
   for (const [name, hash] of [
-    [bundledCore, pin.binarySha256],
-    [pin.library, pin.librarySha256]
+    [bundledCore, expectedCoreHash],
+    [pin.library, expectedLibraryHash]
   ]) {
     const bin = join(sidecar, name)
     copy(join(root, 'extra', 'sidecar', name), bin, name === bundledCore)
     if ((await fileSha256(bin)) !== hash) {
       throw new Error('SHA-256 mismatch for ' + name + '. Run nub run prepare:native')
+    }
+  }
+  if (fromSource) {
+    const coreBytes = readFileSync(join(sidecar, bundledCore))
+    if (!coreBytes.includes(Buffer.from(expectedLibraryHash, 'ascii'))) {
+      throw new Error('Source-built Concord does not embed the Tailscale library SHA-256 pin')
     }
   }
   for (const name of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {

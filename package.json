@@ -16,6 +16,7 @@
     "typecheck": "nub run typecheck:themes",
     "prepare": "nub run hooks:install && node scripts/prepare.mjs --native",
     "prepare:native": "nub run hooks:install && node scripts/prepare.mjs --native",
+    "prepare:geo": "nub run hooks:install && node scripts/prepare.mjs --native --geo-only",
     "dev": "node scripts/native.mjs dev",
     "dev:native": "node scripts/native.mjs dev",
     "test:native": "node --test native/tests/prepare.mjs native/tests/release.mjs && node scripts/native.mjs test",

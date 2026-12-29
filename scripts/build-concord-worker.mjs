@@ -16,9 +16,9 @@ const native = fileURLToPath(new URL('../native/', import.meta.url))
 const worker = join(native, 'worker')
 const target = join(native, 'target')
 const upstream = join(target, 'concord-upstream.git')
-const sourceRepository = 'concord-net/concord'
-const revision = '7305c410cbba7d09e75aef7f9e74c8cf85f375c3'
 const manifest = JSON.parse(readFileSync(new URL('./native-concord.json', import.meta.url), 'utf8'))
+const sourceRepository = manifest.source?.repository
+const revision = manifest.source?.revision
 
 function digest(bytes) {
   return createHash('sha256').update(bytes).digest('hex')
@@ -28,6 +28,12 @@ function prepareSource() {
   const { tag } = manifest.sources.desktop
   if (decodeURIComponent(tag) !== 'v0.1.1+3')
     throw new Error('Rebase the macOS Concord worker patch before updating Concord')
+  if (
+    !/^[\w.-]+\/[\w.-]+$/.test(sourceRepository || '') ||
+    !/^[a-f0-9]{40}$/.test(revision || '')
+  ) {
+    throw new Error('Invalid Concord source pin in scripts/native-concord.json')
+  }
   const patch = readFileSync(join(worker, 'inherit.patch'))
   const source = readFileSync(join(worker, 'club.rs'))
   const directory = join(

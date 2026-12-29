@@ -10,7 +10,9 @@ const platform = process.platform
 // 目标架构解析优先级：命令行参数 > npm_config_arch 环境变量 > 当前进程架构
 const SUPPORTED_ARCHS = ['x64', 'ia32', 'arm64']
 function resolveTargetArch() {
-  const args = process.argv.slice(2).filter((arg) => arg !== '--native' && arg !== '--concord-only')
+  const args = process.argv
+    .slice(2)
+    .filter((arg) => arg !== '--native' && arg !== '--concord-only' && arg !== '--geo-only')
   if (args.length !== 0) {
     return args[0].replace('--', '')
   }
@@ -159,6 +161,8 @@ async function resolveSidecar(binInfo) {
         replaced.push({ dest, backup })
         fs.renameSync(path.join(tempDir, entry), dest)
       }
+      const sourceMeta = path.join(sidecarDir, 'concord-build.json')
+      if (fs.existsSync(sourceMeta)) fs.rmSync(sourceMeta, { force: true })
     } catch (error) {
       for (const { dest, backup } of replaced.reverse()) {
         fs.rmSync(dest, { force: true })
@@ -224,7 +228,13 @@ const tasks = [
   }))
 ]
 
-if (process.argv.includes('--concord-only')) tasks.length = 1
+const concordOnly = process.argv.includes('--concord-only')
+const geoOnly = process.argv.includes('--geo-only')
+if (concordOnly && geoOnly) {
+  throw new Error('Cannot combine --concord-only and --geo-only')
+}
+if (concordOnly) tasks.length = 1
+if (geoOnly) tasks.shift()
 
 let aborted = false
 
