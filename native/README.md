@@ -125,7 +125,7 @@ sudo pacman -R clash-club
 
 主程序 `clash-club` 和内核 `concord` 都以当前用户身份运行。需要修改系统网络设置时，launchd 按需启动第三个进程 `club-network`。它通过 XPC 校验调用方，代为设置代理、创建 utun 设备并管理路由和 DNS。Concord 接收设备文件描述符并处理流量。两个开关都关闭且清理完成后，服务空闲约 15 秒退出。
 
-随包的 Tailscale 动态库保留上游签名，Concord 按编译时固定的 SHA-256 校验库文件。仅 Concord 使用[关闭库验证](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.disable-library-validation)权限，主程序和网络服务均未使用此例外。
+新版 Concord 已内置纯 Rust Tailscale 实现，无需额外的动态库，也不再需要为 Concord 开启关闭库验证例外。
 
 系统代理和虚拟网卡会立即显示你选择的状态。等待系统或 Concord 确认时仍可点击，后台会先完成正在执行的操作，再按每个开关的最后一次选择依次处理。操作失败时会提示原因，并按已确认的状态更新开关。单独启停、重启内核或重载配置时，两个开关会暂时禁用。
 
@@ -238,7 +238,7 @@ macOS 上，运行中的内核意外退出时，NSH 会立即尝试重启。若�
 - 应用接管并启用 DNS 时，每个解析器默认缓存 2048 条应答。订阅、覆写或内核 YAML 已指定的 `dns.cache-max-size` 会保留，设为 `0` 可使用内核默认值。常用域名较多时，调高上限可减少重复查询。此设置不改变 Fake IP 映射池容量。
 - 「DNS → DNS 与网络维护」可清除解析缓存、重置上游连接或清空 Fake IP 映射。清空映射后，旧地址可能暂时失效。「刷新网络信息」更新接口和解析器，「切换网络并断开连接」还会关闭全部连接。临时系统 DNS 只通知当前内核，留空保留现有值，重启内核可恢复自动识别。
 - 在「外部资源」可按代理集合的测速地址做健康检查。支持文本载入的集合可用「载入本地文件」替换缓存并立即生效，「恢复上一份」回到上次保留的文本。上游更新可能覆盖本地载入结果。「清理副本」只删除当前订阅的恢复副本。
-- 在「规则 → 规则集工具」核对运行规则、检查本地文件、将单一类型的规则编译为 MRS，或将 MRS 导出为文本。输出只写入新文件。
+- 在「规则 → 规则集工具」核对运行规则、检查本地文件，或将 MRS 导出为文本。输出只写入新文件。
 
 ### 组网与本机诊断
 
@@ -314,7 +314,7 @@ nub run test:native
 nub run build:native
 ```
 
-`prepare:native` 准备 Concord、配套的 Tailscale 动态库、许可文件、地理数据库。默认从 [native-concord.json](../scripts/native-concord.json) 的 `source` 配置拉取 `kalicyh/concord` 自动发布的 `latest` 发行版，并按其 `concord-manifest.json`、`SHA256SUMS` 与内嵌 `tsnet` SHA-256 钉住值逐项校验（生成 `extra/sidecar/concord-build.json`）。只更新内核资源可用 `node scripts/prepare.mjs --native --concord-only`，只更新地理数据库可用 `nub run prepare:geo`，回退下载固定上游预编译包可用 `--pinned`。打包前会重新校验内核、动态库与校验清单。
+`prepare:native` 准备 Concord 单二进制内核、许可文件和地理数据库。默认从 [native-concord.json](../scripts/native-concord.json) 的 `source` 配置拉取 `kalicyh/concord` 自动发布的 `latest` 发行版，并按其 `concord-manifest.json` 与 `SHA256SUMS` 逐项校验（生成 `extra/sidecar/concord-build.json`）。只更新内核资源可用 `node scripts/prepare.mjs --native --concord-only`，只更新地理数据库可用 `nub run prepare:geo`，回退下载固定上游预编译包可用 `--pinned`。打包前会重新校验内核与校验清单。
 
 脚本使用 `PATH` 中的 Cargo。检测到 rustup 管理的工具链时默认调用 `cargo +stable`，也可用 `RUSTUP_TOOLCHAIN` 指定工具链。没有 rustup 时直接调用系统 Cargo。`nub run build` 与 `nub run build:native` 输出到 `dist/native/`。macOS 输出本机架构的 PKG、SHA-256 文件和普通权限的应用包。Windows x64 同时输出安装程序、更新 ZIP 和各自的 SHA-256 文件。Linux 输出 tar.gz。
 

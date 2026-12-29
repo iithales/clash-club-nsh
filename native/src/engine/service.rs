@@ -565,29 +565,39 @@ impl Service {
                             Err(anyhow::anyhow!("探测期间已切换代理，请重新探测"))
                         }
                         Ok(output)=>{
-                            if let Some((profile_id, probe_res)) = output.node_probe {
-                                self.probe_cache
-                                    .record_probe_result(&profile_id, &probe_res, now());
-                                let _ = self.probe_cache.save(&self.ws);
-                            }
-                            let event = output.event;
-                            if let Event::NodePluginResult(res) = &event
-                                && let Some(exit) = &res.exit
-                                && let Some(measured) = purity::Measurement::from_node_exit(exit)
+                            if let Some(exit_node) = output.mesh_exit_node
+                                && let Err(err) = self
+                                    .change(Change::Set(json!({
+                                        "mesh": {"tailscale": {"exit-node": exit_node}}
+                                    })))
+                                    .await
                             {
-                                let boxed = Box::new(measured);
-                                self.purity_store
-                                    .insert(res.proxy.clone(), Ok(boxed.clone()));
-                                self.emit(Event::Purity(purity::Update::Measured(
-                                    res.proxy.clone(),
-                                    Ok(boxed),
-                                )))
-                                .await;
+                                Err(err)
+                            } else {
+                                if let Some((profile_id, probe_res)) = output.node_probe {
+                                    self.probe_cache
+                                        .record_probe_result(&profile_id, &probe_res, now());
+                                    let _ = self.probe_cache.save(&self.ws);
+                                }
+                                let event = output.event;
+                                if let Event::NodePluginResult(res) = &event
+                                    && let Some(exit) = &res.exit
+                                    && let Some(measured) = purity::Measurement::from_node_exit(exit)
+                                {
+                                    let boxed = Box::new(measured);
+                                    self.purity_store
+                                        .insert(res.proxy.clone(), Ok(boxed.clone()));
+                                    self.emit(Event::Purity(purity::Update::Measured(
+                                        res.proxy.clone(),
+                                        Ok(boxed),
+                                    )))
+                                    .await;
+                                }
+                                if job.origin==self.page || matches!(event, Event::Notice(_) | Event::NodePluginResult(_)) {
+                                    self.emit(event).await;
+                                }
+                                Ok(())
                             }
-                            if job.origin==self.page || matches!(event, Event::Notice(_) | Event::NodePluginResult(_)) {
-                                self.emit(event).await;
-                            }
-                            Ok(())
                         }
                         Err(e)=>Err(e)
                     };
@@ -4353,27 +4363,54 @@ async fn run_delays(
     event: impl Fn(String, u32) -> Event,
 ) -> Result<()> {
     let ms = ms.clamp(500, 20000);
-    let mut feed = rpc
-        .subscribe(
-            "delay.run",
-            json!({"proxies":names,"url":url,"timeout":ms,"concurrency":DELAY_CONCURRENCY}),
-        )
-        .await?;
-    while !pending.is_empty() {
-        for item in tokio::time::timeout(Duration::from_millis(ms + 3000), feed.next()).await?? {
-            match string(&item, "type") {
-                "result" => {
-                    let name = string(&item, "name");
-                    let value = item["value"].as_i64().context("测速结果缺失")?;
-                    if pending.remove(name) {
-                        tx.send(event(name.into(), u32::try_from(value).unwrap_or_default()))
-                            .await
-                            .map_err(|_| anyhow::anyhow!("测速已取消"))?;
+    if rpc.supports("delay.run") {
+        let mut feed = rpc
+            .subscribe(
+                "delay.run",
+                json!({"proxies":names,"url":url,"timeout":ms,"concurrency":DELAY_CONCURRENCY}),
+            )
+            .await?;
+        while !pending.is_empty() {
+            for item in
+                tokio::time::timeout(Duration::from_millis(ms + 3000), feed.next()).await??
+            {
+                match string(&item, "type") {
+                    "result" => {
+                        let name = string(&item, "name");
+                        let value = item["value"].as_i64().context("测速结果缺失")?;
+                        if pending.remove(name) {
+                            tx.send(event(name.into(), u32::try_from(value).unwrap_or_default()))
+                                .await
+                                .map_err(|_| anyhow::anyhow!("测速已取消"))?;
+                        }
                     }
+                    "done" => return Ok(()),
+                    _ => anyhow::bail!("未知测速事件"),
                 }
-                "done" => return Ok(()),
-                _ => anyhow::bail!("未知测速事件"),
             }
+        }
+        return Ok(());
+    }
+    let mut results = stream::iter(names.iter().cloned())
+        .map(|name| async move {
+            let value = rpc
+                .call(
+                    "delay.test",
+                    json!({"proxy": &name, "url": url, "timeout": ms}),
+                )
+                .await
+                .ok()
+                .and_then(|reply| reply["value"].as_i64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            (name, value)
+        })
+        .buffer_unordered(DELAY_CONCURRENCY);
+    while let Some((name, value)) = results.next().await {
+        if pending.remove(&name) {
+            tx.send(event(name, value))
+                .await
+                .map_err(|_| anyhow::anyhow!("测速已取消"))?;
         }
     }
     Ok(())

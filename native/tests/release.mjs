@@ -309,10 +309,10 @@ test(
       'Signing the bundle must preserve the symbol table produced by Cargo'
     )
 
-    // Source-built sidecars validate against concord-build.json without copying it into the bundle.
-    const libSha = pins.targets['darwin-' + process.arch].librarySha256
+    // Single-binary source-built sidecars validate against concord-build.json without tsnet or disable-library-validation.
+    rmSync(join(sidecar, library), { force: true })
     execFileSync('cc', ['-x', 'c', '-', '-o', join(sidecar, 'concord')], {
-      input: `static const char pin[] = "${libSha}"; int main(void) { return pin[0] == 0; }`
+      input: 'int main(void) { return 0; }'
     })
     const sourceCoreSha = createHash('sha256')
       .update(readFileSync(join(sidecar, 'concord')))
@@ -324,8 +324,7 @@ test(
       revision: pins.source.revision,
       target: 'darwin-' + process.arch,
       version: '0.1.1',
-      core: { file: 'concord', sha256: sourceCoreSha },
-      tsnet: { file: library, sha256: libSha, pinned: true }
+      core: { file: 'concord', sha256: sourceCoreSha }
     }
     writeFileSync(join(sidecar, 'concord-build.json'), JSON.stringify(sourceMeta))
     const staleSource = spawnSync(process.execPath, [script, 'package'], {
@@ -339,6 +338,8 @@ test(
     writeFileSync(join(sidecar, 'concord-build.json'), JSON.stringify(sourceMeta))
     execFileSync(process.execPath, [script, 'package'], { cwd: dir, env })
     assert.equal(readdirSync(bundled).includes('concord-build.json'), false)
+    assert.equal(readdirSync(bundled).includes(library), false)
+    assert.doesNotMatch(entitlements(join(bundled, 'concord')), /disable-library-validation/)
   }
 )
 

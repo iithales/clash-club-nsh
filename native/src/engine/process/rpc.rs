@@ -336,17 +336,7 @@ mod tests {
                     json!({"path":"direct","latencyUs":1500}),
                 ),
                 ("mesh.status", network.clone(), connected.clone()),
-                (
-                    "mesh.setExitNode",
-                    json!({"network":"tailscale","exitNode":"100.64.0.44"}),
-                    json!({}),
-                ),
                 ("mesh.status", network.clone(), connected.clone()),
-                (
-                    "mesh.setExitNode",
-                    json!({"network":"tailscale","exitNode":""}),
-                    json!({}),
-                ),
                 ("mesh.status", network.clone(), connected),
                 ("mesh.logout", network, json!({})),
             ] {
@@ -364,16 +354,26 @@ mod tests {
         let client = async {
             Request::Login.run(&rpc).await?;
             assert!(
-                matches!(Request::OpenLogin.run(&rpc).await?, Event::MeshLogin { url, copy: false } if url == challenge)
+                matches!(Request::OpenLogin.run(&rpc).await?.event, Event::MeshLogin { url, copy: false } if url == challenge)
             );
             assert!(
-                matches!(Request::CopyLogin.run(&rpc).await?, Event::MeshLogin { url, copy: true } if url == challenge)
+                matches!(Request::CopyLogin.run(&rpc).await?.event, Event::MeshLogin { url, copy: true } if url == challenge)
             );
             assert!(
-                matches!(Request::Ping(target.clone()).run(&rpc).await?,Event::Notice(text) if text.contains("1.50 ms"))
+                matches!(Request::Ping(target.clone()).run(&rpc).await?.event, Event::Notice(text) if text.contains("1.50 ms"))
             );
-            Request::SetExit(Some(target)).run(&rpc).await?;
-            Request::SetExit(None).run(&rpc).await?;
+            assert_eq!(
+                Request::SetExit(Some(target))
+                    .run(&rpc)
+                    .await?
+                    .exit_node
+                    .as_deref(),
+                Some("100.64.0.44")
+            );
+            assert_eq!(
+                Request::SetExit(None).run(&rpc).await?.exit_node.as_deref(),
+                Some("")
+            );
             Request::Logout.run(&rpc).await?;
             anyhow::Ok(())
         };
@@ -412,14 +412,11 @@ mod tests {
                 ("mesh.status", status.clone()),
                 ("mesh.ping", pong),
                 ("mesh.status", status),
-                ("mesh.setExitNode", json!({})),
             ] {
                 let req: Value = serde_json::from_slice(&read_frame(&mut server).await?)?;
                 assert_eq!(req["method"], method);
                 if method == "mesh.ping" {
                     assert_eq!(req["params"]["addr"], "100.64.0.7");
-                } else if method == "mesh.setExitNode" {
-                    assert_eq!(req["params"]["exitNode"], "100.64.0.7");
                 }
                 let answer = if reply.is_null() {
                     json!({"id":req["id"],"error":{"message":"timeout"}})
@@ -431,12 +428,17 @@ mod tests {
             anyhow::Ok(())
         };
         let client = async {
-            assert!(matches!(Request::Ping(target.clone()).run(&rpc).await?,
-                Event::Notice(text) if text.contains("中继")));
+            assert!(
+                matches!(Request::Ping(target.clone()).run(&rpc).await?.event,
+                Event::Notice(text) if text.contains("中继"))
+            );
             let exit = Request::SetExit(Some(target));
             assert!(exit.clone().run(&rpc).await.is_err());
             assert!(exit.clone().run(&rpc).await.is_err());
-            exit.run(&rpc).await?;
+            assert_eq!(
+                exit.run(&rpc).await?.exit_node.as_deref(),
+                Some("100.64.0.7")
+            );
             anyhow::Ok(())
         };
         timeout(Duration::from_secs(2), async {

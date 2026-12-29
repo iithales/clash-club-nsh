@@ -180,7 +180,7 @@ impl Request {
         let message = match self {
             Self::Health(name) => {
                 ensure!(name != "default", "内置节点不属于外部集合");
-                rpc.call("provider.healthCheck", json!({"name":name}))
+                api.healthcheck_provider(&name)
                     .await
                     .map_err(|_| anyhow::anyhow!("集合健康检查失败，请检查测速地址和集合状态"))?;
                 "已按集合配置执行健康检查"

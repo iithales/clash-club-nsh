@@ -159,6 +159,29 @@ impl Api {
         .await?;
         Ok(())
     }
+
+    pub(crate) async fn healthcheck_provider(&self, name: &str) -> Result<()> {
+        ensure!(name != "default", "内置节点不属于外部集合");
+        if let Some(rpc) = self
+            .rpc
+            .as_ref()
+            .filter(|r| r.supports("provider.healthCheck"))
+        {
+            rpc.call("provider.healthCheck", json!({"name":name}))
+                .await?;
+            return Ok(());
+        }
+        self.request(
+            Method::GET,
+            &format!(
+                "/providers/proxies/{}/healthcheck",
+                urlencoding::encode(name)
+            ),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

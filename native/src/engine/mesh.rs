@@ -131,7 +131,7 @@ impl Status {
             "needsApproval" => "等待网络管理员批准设备",
             "running" => "已连接",
             "stopped" => "已停止",
-            "failed" => "启动失败，请检查配套库、状态目录和网络设置",
+            "failed" => "启动失败，请检查状态目录和网络设置",
             _ => "等待内核状态",
         }
     }
@@ -231,22 +231,36 @@ async fn ping(rpc: &Rpc, addr: IpAddr) -> Result<(f64, &'static str)> {
     Ok((latency, path))
 }
 
+pub(super) struct Outcome {
+    pub event: Event,
+    pub exit_node: Option<String>,
+}
+
+impl Outcome {
+    fn event(event: Event) -> Self {
+        Self {
+            event,
+            exit_node: None,
+        }
+    }
+}
+
 impl Request {
-    pub(super) async fn run(self, rpc: &Rpc) -> Result<Event> {
+    pub(super) async fn run(self, rpc: &Rpc) -> Result<Outcome> {
         let network = json!({"network":"tailscale"});
         let raw = current(rpc).await?;
         let status = Status::parse(&raw);
         let message = match self {
-            Self::Refresh => return Ok(Event::Mesh(status)),
+            Self::Refresh => return Ok(Outcome::event(Event::Mesh(status))),
             Self::OpenLogin | Self::CopyLogin => {
                 ensure!(
                     status.state == "needsLogin" && status.login == "ready",
                     "登录状态已变化，请刷新后重试"
                 );
-                return Ok(Event::MeshLogin {
+                return Ok(Outcome::event(Event::MeshLogin {
                     url: string(&raw["login"], "url").to_owned(),
                     copy: matches!(self, Self::CopyLogin),
-                });
+                }));
             }
             Self::Login => {
                 ensure!(
@@ -284,21 +298,31 @@ impl Request {
                     }
                     None => String::new(),
                 };
-                // Status reports a peer id, but the setter consumes an IP or a name.
-                rpc.call(
-                    "mesh.setExitNode",
-                    json!({"network":"tailscale","exitNode":addr}),
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("更新组网出口失败，请检查权限和设备状态"))?;
-                "已提交出口变更，请核对当前出口"
+                if rpc.supports("mesh.setExitNode") {
+                    // Status reports a peer id, but the setter consumes an IP or a name.
+                    rpc.call(
+                        "mesh.setExitNode",
+                        json!({"network":"tailscale","exitNode":addr}),
+                    )
+                    .await
+                    .map_err(|_| anyhow::anyhow!("更新组网出口失败，请检查权限和设备状态"))?;
+                    return Ok(Outcome::event(Event::Notice(
+                        "已提交出口变更，请核对当前出口".into(),
+                    )));
+                }
+                return Ok(Outcome {
+                    event: Event::Notice("已提交出口变更，请核对当前出口".into()),
+                    exit_node: Some(addr),
+                });
             }
             Self::Ping(peer) => {
                 let (latency, path) = ping(rpc, status.peer(&peer, false)?.addr()).await?;
-                return Ok(Event::Notice(format!("组网延迟 {latency:.2} ms · {path}")));
+                return Ok(Outcome::event(Event::Notice(format!(
+                    "组网延迟 {latency:.2} ms · {path}"
+                ))));
             }
         };
-        Ok(Event::Notice(message.into()))
+        Ok(Outcome::event(Event::Notice(message.into())))
     }
 }
 
@@ -391,7 +415,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "waits for the bundled tsnet control server timeout (30 seconds)"]
+    #[ignore = "waits for the bundled Tailscale control server timeout (30 seconds)"]
     async fn isolated_login_retry_reaches_the_bundled_tailnet() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let (core, _) = loopback::start(tmp.path(), isolated_tailnet()).await?;
@@ -408,7 +432,10 @@ mod tests {
                 assert!(matches!(status.state.as_str(), "starting" | "needsLogin"));
                 match status.login.as_str() {
                     "failed" if !retried => {
-                        assert!(matches!(Request::Login.run(rpc).await?, Event::Notice(_)));
+                        assert!(matches!(
+                            Request::Login.run(rpc).await?.event,
+                            Event::Notice(_)
+                        ));
                         retried = true;
                     }
                     "fetching" if retried => {
@@ -426,7 +453,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires bundled Concord and tsnet"]
+    #[ignore = "requires bundled Concord"]
     async fn loopback_mesh_watch_status_and_page_lifetime() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let (core, _) = loopback::start(tmp.path(), isolated_tailnet()).await?;
@@ -448,7 +475,9 @@ mod tests {
             anyhow::bail!("mesh.watch ended")
         })
         .await??;
-        assert!(matches!(Request::Refresh.run(rpc).await?,Event::Mesh(s) if s.state=="needsLogin"));
+        assert!(
+            matches!(Request::Refresh.run(rpc).await?.event, Event::Mesh(s) if s.state == "needsLogin")
+        );
         assert!(Request::Logout.run(rpc).await.is_err());
         assert!(Request::SetExit(None).run(rpc).await.is_err());
         streams.sync(&core.api, &tx, None, false, false, true);

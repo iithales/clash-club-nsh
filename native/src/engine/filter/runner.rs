@@ -489,11 +489,11 @@ async fn prefilter_delays(
                 let val = rpc
                     .call(
                         "delay.test",
-                        json!({"name": name, "url": url, "timeout": timeout_ms}),
+                        json!({"proxy": name, "url": url, "timeout": timeout_ms}),
                     )
                     .await
                     .ok()
-                    .and_then(|v| v["delay"].as_u64())
+                    .and_then(|v| v["value"].as_i64())
                     .and_then(|d| u32::try_from(d).ok())
                     .unwrap_or(0);
                 (name, val)

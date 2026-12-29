@@ -18,6 +18,7 @@ const EXE: &str = if cfg!(windows) {
 };
 use crate::config::core::BINARY;
 
+// Legacy Go tsnet shared library, allowed so older installations can auto-update cleanly.
 const TSNET: &str = if cfg!(windows) {
     "concord_tsnet.dll"
 } else if cfg!(target_os = "macos") {

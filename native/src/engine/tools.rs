@@ -50,6 +50,7 @@ impl Session {
 pub(super) struct Output {
     pub event: Event,
     pub node_probe: Option<(String, NodeProbeResult)>,
+    pub mesh_exit_node: Option<String>,
 }
 
 impl Output {
@@ -57,6 +58,7 @@ impl Output {
         Self {
             event,
             node_probe: None,
+            mesh_exit_node: None,
         }
     }
 }
@@ -69,10 +71,16 @@ impl Tool {
         custom_services: CustomServiceStore,
     ) -> Result<Output> {
         match self {
-            Self::Mesh(request) => request
-                .run(session.live()?.0.ipc()?)
-                .await
-                .map(Output::event),
+            Self::Mesh(request) => {
+                request
+                    .run(session.live()?.0.ipc()?)
+                    .await
+                    .map(|outcome| Output {
+                        event: outcome.event,
+                        node_probe: None,
+                        mesh_exit_node: outcome.exit_node,
+                    })
+            }
             Self::Mitm(request) => request.run(&session).await.map(Output::event),
             Self::Rules(request) => request.run(&session).await.map(Output::event),
             Self::Provider { profile, request } => {
@@ -101,6 +109,7 @@ impl Tool {
                 Ok(Output {
                     event: Event::NodePluginResult(Arc::new(result)),
                     node_probe: probe_result.map(|res| (session.current, res)),
+                    mesh_exit_node: None,
                 })
             }
         }

@@ -124,13 +124,15 @@ async function sidecars(dir, arch) {
   const sourceManifestPath = join(root, 'extra', 'sidecar', 'concord-build.json')
   const fromSource = existsSync(sourceManifestPath)
   let expectedCoreHash = pin.binarySha256
-  let expectedLibraryHash = pin.librarySha256
+  let expectedLibrary = pin.library || null
+  let expectedLibraryHash = pin.librarySha256 || null
   if (fromSource) {
     const built = JSON.parse(readFileSync(sourceManifestPath, 'utf8'))
     const source = manifest.source
     const revisionMatches = source?.release
       ? built.release === source.release && /^[a-f0-9]{40}$/.test(built.revision || '')
       : built.revision === source?.revision
+    const hasTsnet = built.tsnet != null
     if (
       !source ||
       built.schema !== 1 ||
@@ -138,29 +140,30 @@ async function sidecars(dir, arch) {
       !revisionMatches ||
       built.target !== target ||
       built.core?.file !== bundledCore ||
-      built.tsnet?.file !== pin.library ||
-      built.tsnet?.pinned !== true ||
       !/^[a-f0-9]{64}$/.test(built.core?.sha256 || '') ||
-      !/^[a-f0-9]{64}$/.test(built.tsnet?.sha256 || '')
+      (hasTsnet &&
+        (built.tsnet?.file !== pin.library ||
+          built.tsnet?.pinned !== true ||
+          !/^[a-f0-9]{64}$/.test(built.tsnet?.sha256 || '')))
     ) {
       throw new Error(
         'Invalid or stale source-built Concord metadata in extra/sidecar/concord-build.json'
       )
     }
     expectedCoreHash = built.core.sha256
-    expectedLibraryHash = built.tsnet.sha256
+    expectedLibrary = hasTsnet ? built.tsnet.file : null
+    expectedLibraryHash = hasTsnet ? built.tsnet.sha256 : null
   }
-  for (const [name, hash] of [
-    [bundledCore, expectedCoreHash],
-    [pin.library, expectedLibraryHash]
-  ]) {
+  const binaries = [[bundledCore, expectedCoreHash]]
+  if (expectedLibrary) binaries.push([expectedLibrary, expectedLibraryHash])
+  for (const [name, hash] of binaries) {
     const bin = join(sidecar, name)
     copy(join(root, 'extra', 'sidecar', name), bin, name === bundledCore)
     if ((await fileSha256(bin)) !== hash) {
       throw new Error('SHA-256 mismatch for ' + name + '. Run nub run prepare:native')
     }
   }
-  if (fromSource) {
+  if (fromSource && expectedLibrary) {
     const coreBytes = readFileSync(join(sidecar, bundledCore))
     if (!coreBytes.includes(Buffer.from(expectedLibraryHash, 'ascii'))) {
       throw new Error('Source-built Concord does not embed the Tailscale library SHA-256 pin')
@@ -269,10 +272,13 @@ function macBundle(output, exe, manifest) {
   const bin = join(contents, 'MacOS')
   mkdirSync(bin, { recursive: true })
   const res = join(contents, 'Resources')
-  // Concord checks the exact upstream tsnet bytes before loading. Re-signing
-  // the library would break its embedded pin. Scope the exception to Concord.
+  // Legacy pinned Concord (< pure-Rust Tailscale) checks exact upstream tsnet bytes
+  // before loading. Only verify the library and grant library-validation exemption when bundled.
   const library = join(res, 'sidecar', 'libconcord_tsnet.dylib')
-  run('/usr/bin/codesign', ['--verify', '--strict', library])
+  const hasLibrary = existsSync(library)
+  if (hasLibrary) {
+    run('/usr/bin/codesign', ['--verify', '--strict', library])
+  }
   const label = 'org.clash.club.network'
   const network = join(native, 'macos', 'network')
   const service = join(bin, 'club-network')
@@ -299,7 +305,7 @@ function macBundle(output, exe, manifest) {
     join(res, 'sidecar', bundledCore),
     true,
     'org.clash.club.core',
-    join(native, 'macos', 'concord.entitlements')
+    hasLibrary ? join(native, 'macos', 'concord.entitlements') : ''
   )
   copy(join(root, 'build', 'icon.icns'), join(res, 'AppIcon.icns'))
   const name = 'clash-club'
@@ -307,7 +313,9 @@ function macBundle(output, exe, manifest) {
   const arch = run('/usr/bin/lipo', ['-archs', join(bin, name)], native, true)
   run('/usr/bin/lipo', [join(res, 'sidecar', bundledCore), '-verify_arch', arch])
   run('/usr/bin/lipo', [service, '-verify_arch', arch])
-  run('/usr/bin/lipo', [library, '-verify_arch', arch])
+  if (hasLibrary) {
+    run('/usr/bin/lipo', [library, '-verify_arch', arch])
+  }
   const fields = {
     CFBundleDevelopmentRegion: 'zh_CN',
     CFBundleDisplayName: manifest.name,

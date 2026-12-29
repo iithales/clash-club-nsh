@@ -96,7 +96,6 @@ export function buildConcordWorker(arch = process.arch, test = false) {
   if (process.platform !== 'darwin' || arch !== process.arch)
     throw new Error('Build the Concord worker on the target Mac architecture')
   const cwd = prepareSource()
-  const hasGo = spawnSync(process.env.GO || 'go', ['version'], { stdio: 'ignore' }).status === 0
   const env = {
     ...process.env,
     CARGO_PROFILE_RELEASE_LTO: 'off',
@@ -104,19 +103,6 @@ export function buildConcordWorker(arch = process.arch, test = false) {
     CONCORD_MACOS_INFO_PLIST: join(worker, 'Info.plist')
   }
   delete env.CONCORD_DIST_RELEASE
-  if (hasGo) {
-    // Build the matching tsnet dylib from the same Concord revision so its
-    // netmap digest fields (exit_wanted, hosted_addrs) stay in sync.
-    env.CONCORD_TSNET_REQUIRED = '1'
-    delete env.CONCORD_TSNET_SHA256
-  } else {
-    // Fall back to the pinned upstream tsnet dylib when Go is unavailable.
-    console.warn(
-      'Go compiler not found on PATH; falling back to pinned libconcord_tsnet.dylib from native-concord.json.'
-    )
-    env.CONCORD_TSNET_SHA256 = manifest.targets['darwin-' + arch].librarySha256
-    delete env.CONCORD_TSNET_REQUIRED
-  }
   const toolchain = env.RUSTUP_TOOLCHAIN || 'stable'
   const rustup =
     spawnSync('rustup', ['which', '--toolchain', toolchain, 'cargo'], { stdio: 'ignore' })
@@ -192,19 +178,5 @@ export function buildConcordWorker(arch = process.arch, test = false) {
     (m) => m.reason === 'compiler-artifact' && m.target.name === 'concord' && m.executable
   )
   if (!binary) throw new Error('Missing macOS Concord worker executable')
-  let library = null
-  if (hasGo) {
-    const tsnetBuild = parsed.find(
-      (m) =>
-        m.reason === 'build-script-executed' &&
-        typeof m.package_id === 'string' &&
-        m.package_id.includes('concord-tsnet') &&
-        m.out_dir
-    )
-    const builtLibrary = tsnetBuild && join(tsnetBuild.out_dir, 'libconcord_tsnet.dylib')
-    if (!builtLibrary || !existsSync(builtLibrary))
-      throw new Error('Missing locally built libconcord_tsnet.dylib from concord-tsnet')
-    library = builtLibrary
-  }
-  return { executable: binary.executable, library }
+  return binary.executable
 }

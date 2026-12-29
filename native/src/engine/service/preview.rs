@@ -190,7 +190,9 @@ impl Service {
             .then_some(self.process.as_ref())
             .flatten()
             .and_then(|p| p.api.rpc.as_ref())
-            .filter(|r| r.supports("delay.run") && r.supports("proxy.states"))
+            .filter(|r| {
+                (r.supports("delay.run") || r.supports("delay.test")) && r.supports("proxy.states")
+            })
             .cloned();
         let cache = Arc::clone(&self.preview_cache);
         let tx = self.events.clone();

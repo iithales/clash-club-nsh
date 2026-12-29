@@ -518,8 +518,7 @@ mod tests {
         let mut watch = ProxyWatch::open(rpc, None, None).await?;
         let first = watch.current.clone();
         let id = watch.subscription_id();
-        rpc.call("provider.healthCheck", json!({"name":"test"}))
-            .await?;
+        core.api.healthcheck_provider("test").await?;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let batch = watch.next().await;

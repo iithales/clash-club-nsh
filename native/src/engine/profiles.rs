@@ -59,12 +59,41 @@ impl Skipped {
     }
 }
 
+fn deduplicate_proxy_names(nodes: &mut [Value]) {
+    let mut counts = std::collections::HashMap::<String, u32>::new();
+    let mut used = std::collections::HashSet::<String>::new();
+    for node in nodes {
+        let Some(obj) = node.as_object_mut() else {
+            continue;
+        };
+        let Some(raw) = obj.get("name").and_then(Value::as_str).map(str::to_owned) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let name = if used.insert(raw.clone()) {
+            counts.entry(raw.clone()).or_insert(0);
+            raw
+        } else {
+            let index = counts.entry(raw.clone()).or_insert(0);
+            loop {
+                *index += 1;
+                let candidate = format!("{raw}-{:02}", *index);
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
+        };
+        obj.insert("name".into(), Value::String(name));
+    }
+}
+
 impl Inspector {
     async fn convert(&self, lines: &str) -> Result<(String, String)> {
-        let mut source = String::new();
+        let mut nodes = Vec::new();
         let mut pending: Vec<(usize, String)> = Vec::new();
         let mut skipped = Skipped::default();
-        let mut decoded = 0usize;
         for (n, line) in lines.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -77,28 +106,16 @@ impl Inspector {
             let normalized = subscription_merge::normalize_share_link_line(line).into_owned();
             pending.push((n + 1, normalized));
             if pending.len() == 256 {
-                decoded += self.decode(&pending, &mut source, &mut skipped).await?;
+                self.decode(&pending, &mut nodes, &mut skipped).await?;
                 pending.clear();
             }
         }
         if !pending.is_empty() {
-            decoded += self.decode(&pending, &mut source, &mut skipped).await?;
+            self.decode(&pending, &mut nodes, &mut skipped).await?;
         }
+        let decoded = nodes.len();
         ensure!(decoded > 0, "没有可导入的分享链接，已保留原配置");
-        let file = self.input(source.as_bytes())?;
-        // Unlike the per-line decoder this pass resolves duplicate display names
-        // across the entire subscription.
-        let mut converted = self
-            .rpc
-            .call(
-                "convert.subscription",
-                json!({"profile":{"path":dunce::simplified(&file)}}),
-            )
-            .await
-            .map_err(|_| anyhow::anyhow!("分享链接转换失败"))?;
-        let proxies = converted["proxies"].take();
-        let nodes = proxies.as_array().context("内核未返回节点列表")?;
-        ensure!(nodes.len() == decoded, "分享链接转换结果不一致");
+        deduplicate_proxy_names(&mut nodes);
         let names: Vec<_> = nodes.iter().map(|v| string(v, "name")).collect();
         ensure!(names.iter().all(|n| !n.is_empty()), "节点缺少名称");
         let mut group = "订阅节点".to_owned();
@@ -142,28 +159,30 @@ impl Inspector {
     async fn decode(
         &self,
         pending: &[(usize, String)],
-        source: &mut String,
+        out: &mut Vec<Value>,
         skipped: &mut Skipped,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let lines: Vec<&str> = pending.iter().map(|(_, line)| line.as_str()).collect();
-        let decoded = self
+        let mut decoded = self
             .rpc
             .call("convert.decodeLinks", json!({"lines":lines}))
             .await
             .map_err(|_| anyhow::anyhow!("逐行解析分享链接失败"))?;
-        let results = array(&decoded, "results");
+        let Some(Value::Array(results)) = decoded.as_object_mut().and_then(|m| m.remove("results"))
+        else {
+            anyhow::bail!("分享链接检查结果不完整")
+        };
         ensure!(results.len() == lines.len(), "分享链接检查结果不完整");
-        let mut count = 0;
-        for ((n, line), result) in pending.iter().zip(results) {
-            if let Some(nodes) = result.as_array().filter(|v| !v.is_empty()) {
-                count += nodes.len();
-                source.push_str(line);
-                source.push('\n');
+        for ((n, _), result) in pending.iter().zip(results) {
+            if let Value::Array(nodes) = result
+                && !nodes.is_empty()
+            {
+                out.extend(nodes);
             } else {
                 skipped.push(*n);
             }
         }
-        Ok(count)
+        Ok(())
     }
 
     pub(super) async fn plain(&self, text: &str, item: &Value) -> Result<String> {
@@ -660,5 +679,19 @@ mod tests {
                 .is_none()
         );
         assert!(Service::server_error_json(r#"{"outbounds":[],"message":"ok"}"#).is_none());
+    }
+
+    #[test]
+    fn deduplicate_proxy_names_suffixes_duplicates_and_avoids_collisions() {
+        let mut nodes = vec![
+            json!({"name": "HK", "type": "ss"}),
+            json!({"name": "HK-01", "type": "ss"}),
+            json!({"name": "HK", "type": "ss"}),
+            json!({"name": "HK", "type": "ss"}),
+            json!({"name": "JP", "type": "ss"}),
+        ];
+        deduplicate_proxy_names(&mut nodes);
+        let names: Vec<_> = nodes.iter().map(|n| string(n, "name")).collect();
+        assert_eq!(names, vec!["HK", "HK-01", "HK-02", "HK-03", "JP"]);
     }
 }

@@ -10,7 +10,6 @@ use std::path::PathBuf;
 pub enum Request {
     Compare,
     Inspect(PathBuf),
-    Compile(PathBuf, PathBuf),
     Dump(PathBuf, PathBuf),
 }
 
@@ -79,11 +78,10 @@ fn stage(dir: PathBuf, source: PathBuf) -> Result<PathBuf> {
 
 impl Request {
     pub(super) async fn run(self, session: &Session) -> Result<Event> {
-        let (source, output, compile) = match self {
+        let (source, output) = match self {
             Self::Compare => return compare(&session.live()?.0).await,
-            Self::Inspect(path) => (path, None, false),
-            Self::Compile(path, out) => (path, Some(out), true),
-            Self::Dump(path, out) => (path, Some(out), false),
+            Self::Inspect(path) => (path, None),
+            Self::Dump(path, out) => (path, Some(out)),
         };
         let inspector = session.isolated().await?;
         let dir = inspector.dir.clone();
@@ -103,48 +101,20 @@ impl Request {
                 ),
             ));
         };
-        let result = if compile {
-            ensure!(format != "mrs", "所选文件已是 MRS");
-            rpc.call("ruleSet.compile", json!({"name":"input"}))
-                .await
-                .map_err(|_| anyhow::anyhow!("此规则集无法编译为 MRS"))?;
-            let compiled = input.with_extension("mrs");
-            ensure!(
-                compiled.is_file(),
-                "此规则组合没有生成 MRS，请先拆分规则类型"
-            );
-            let verify = rpc
-                .call("ruleSet.inspect", json!({"name":"input.mrs"}))
-                .await?;
-            ensure!(
-                verify["format"] == "mrs" && verify["behavior"] == kind,
-                "编译结果校验失败"
-            );
-            compiled
-        } else {
-            ensure!(format == "mrs", "导出文本需要选择 MRS 文件");
-            let result = inspector.dir.join("output.txt");
-            let reply=rpc.call("ruleSet.dump",json!({"profile":{"path":dunce::simplified(&input)},"output":{"file":dunce::simplified(&result)}})).await
-                .map_err(|_|anyhow::anyhow!("MRS 导出失败"))?;
-            ensure!(
-                reply["size"].as_u64().is_some_and(|size| size > 0),
-                "没有可导出的条目"
-            );
-            result
-        };
+        ensure!(format == "mrs", "导出文本需要选择 MRS 文件");
+        let result = inspector.dir.join("output.txt");
+        let reply=rpc.call("ruleSet.dump",json!({"profile":{"path":dunce::simplified(&input)},"output":{"file":dunce::simplified(&result)}})).await
+            .map_err(|_|anyhow::anyhow!("MRS 导出失败"))?;
+        ensure!(
+            reply["size"].as_u64().is_some_and(|size| size > 0),
+            "没有可导出的条目"
+        );
         tokio::task::spawn_blocking(move || {
             let bytes = storage::read_limited(&result, storage::DOCUMENT_LIMIT)?;
             storage::export_new(&out, &bytes)
         })
         .await??;
-        Ok(Event::Notice(
-            if compile {
-                "已编译并校验 MRS 新文件"
-            } else {
-                "已将 MRS 条目导出为文本"
-            }
-            .into(),
-        ))
+        Ok(Event::Notice("已将 MRS 条目导出为文本".into()))
     }
 }
 
@@ -154,7 +124,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires bundled Concord"]
-    async fn loopback_rules_compile_and_dump_in_isolation() -> Result<()> {
+    async fn loopback_rules_inspect_and_compare_in_isolation() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let session = Session {
@@ -165,7 +135,6 @@ mod tests {
             local_scripts: Value::Null,
         };
         let path = root.join("input.yaml");
-        let mrs = root.join("output.mrs");
         let text = root.join("export.txt");
         let input = "payload: ['a.invalid', 'b.invalid']";
         std::fs::write(&path, input)?;
@@ -173,15 +142,8 @@ mod tests {
             panic!()
         };
         assert!(info.contains("domain") && info.contains("yaml"));
-        Request::Compile(path.clone(), mrs.clone())
-            .run(&session)
-            .await?;
-        Request::Dump(mrs.clone(), text.clone())
-            .run(&session)
-            .await?;
-        assert_eq!(std::fs::read_to_string(&text)?, "a.invalid\nb.invalid\n");
         assert!(
-            Request::Dump(mrs.clone(), path.clone())
+            Request::Dump(path.clone(), text.clone())
                 .run(&session)
                 .await
                 .is_err()
@@ -189,15 +151,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path)?, input);
         std::fs::write(&path, "payload: [")?;
         assert!(Request::Inspect(path.clone()).run(&session).await.is_err());
-        std::fs::write(&path, "DOMAIN,x.invalid\nIP-CIDR,192.0.2.0/24\n")?;
-        let invalid = root.join("mixed.mrs");
-        assert!(
-            Request::Compile(path, invalid.clone())
-                .run(&session)
-                .await
-                .is_err()
-        );
-        assert!(!invalid.exists());
         let (core, _) = crate::engine::loopback::start(
             root,
             json!({"rules":["DOMAIN,x.invalid,REJECT","MATCH,DIRECT"]}),

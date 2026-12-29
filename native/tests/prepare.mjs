@@ -206,14 +206,12 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
   const targetKey = `${process.platform}-x64`
   const pins = JSON.parse(readFileSync(lock, 'utf8'))
   const targetFile = win ? 'concord.exe' : 'concord'
-  const library = pins.targets[targetKey].library
+  const legacyLibrary = pins.targets[targetKey].library
   const archiveName = win
     ? 'concord-latest-x86_64-pc-windows-msvc.zip'
     : 'concord-latest-x86_64-unknown-linux-gnu.tar.gz'
 
-  const libBytes = Buffer.from('fixture-tsnet-library')
-  const libSha = createHash('sha256').update(libBytes).digest('hex')
-  const coreBytes = Buffer.from(`fixture-concord-core:${libSha}`)
+  const coreBytes = Buffer.from('fixture-single-binary-concord-core')
   const coreSha = createHash('sha256').update(coreBytes).digest('hex')
   const geoBytes = Buffer.from('geo-fixture')
   const geoSha = createHash('sha256').update(geoBytes).digest('hex')
@@ -221,14 +219,12 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
   writeFileSync('native-concord.json', JSON.stringify(pins))
 
   writeFileSync(targetFile, coreBytes)
-  writeFileSync(library, libBytes)
   writeFileSync('LICENSE', 'GPL-3.0-or-later\n')
   writeFileSync('THIRD_PARTY_NOTICES.md', 'notices\n')
   execFileSync('tar', [
     win ? '-acf' : '-czf',
     archiveName,
     targetFile,
-    library,
     'LICENSE',
     'THIRD_PARTY_NOTICES.md'
   ])
@@ -241,9 +237,7 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
   let assetEntry = {
     name: archiveName,
     sha256: archiveSha,
-    binarySha256: coreSha,
-    library,
-    librarySha256: libSha
+    binarySha256: coreSha
   }
   let checksums = `${archiveSha}  ${archiveName}\n`
   let currentArchive = archiveBytes
@@ -289,18 +283,20 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
     return new Response(geoBytes)
   })
 
+  // Seed a stale legacy tsnet library to confirm single-binary updates remove it.
   const entry = pathToFileURL(script).href
   await import(entry)
+  writeFileSync(join(dir, 'extra', 'sidecar', legacyLibrary), 'stale-tsnet')
+  await import(entry + '?clean-stale-tsnet')
   const meta = JSON.parse(readFileSync(join(dir, 'extra', 'sidecar', 'concord-build.json'), 'utf8'))
   assert.equal(meta.repository, 'kalicyh/concord')
   assert.equal(meta.release, 'latest')
   assert.equal(meta.revision, commit)
   assert.equal(meta.core.sha256, coreSha)
-  assert.equal(meta.tsnet.sha256, libSha)
-  assert.equal(meta.tsnet.pinned, true)
+  assert.equal(meta.tsnet, undefined)
   assert.deepEqual(
     readdirSync(join(dir, 'extra', 'sidecar')).sort(),
-    ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'concord-build.json', library, targetFile].sort()
+    ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'concord-build.json', targetFile].sort()
   )
 
   // Falls back cleanly to combined concord-manifest.json + SHA256SUMS when per-target manifest is 404.
@@ -313,15 +309,18 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
   await assert.rejects(import(entry + '?bad-sums'), /SHA256SUMS mismatch/)
   checksums = `${archiveSha}  ${archiveName}\n`
 
-  // Reject archive whose core binary does not embed the tsnet library pin.
+  // Reject legacy tsnet archive whose core binary does not embed the library pin.
+  const libBytes = Buffer.from('fixture-tsnet-library')
+  const libSha = createHash('sha256').update(libBytes).digest('hex')
   const unpinnedCore = Buffer.from('fixture-core-without-pin')
   const unpinnedSha = createHash('sha256').update(unpinnedCore).digest('hex')
   writeFileSync(targetFile, unpinnedCore)
+  writeFileSync(legacyLibrary, libBytes)
   execFileSync('tar', [
     win ? '-acf' : '-czf',
     archiveName,
     targetFile,
-    library,
+    legacyLibrary,
     'LICENSE',
     'THIRD_PARTY_NOTICES.md'
   ])
@@ -331,7 +330,7 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
     name: archiveName,
     sha256: unpinnedArchiveSha,
     binarySha256: unpinnedSha,
-    library,
+    library: legacyLibrary,
     librarySha256: libSha
   }
   checksums = `${unpinnedArchiveSha}  ${archiveName}\n`

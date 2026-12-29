@@ -175,8 +175,7 @@ jobs:
           for required in \
             'Clash Club/clash-club' \
             'Clash Club/icon-linux.png' \
-            'Clash Club/resources/sidecar/concord' \
-            'Clash Club/resources/sidecar/libconcord_tsnet.so'
+            'Clash Club/resources/sidecar/concord'
           do
             printf '%s\n' "${entries}" | grep -Fxq "${required}"
           done
@@ -226,7 +225,6 @@ jobs:
                 "usr/bin/clash-club" \
                 "usr/lib/clash-club/clash-club" \
                 "usr/lib/clash-club/resources/sidecar/concord" \
-                "usr/lib/clash-club/resources/sidecar/libconcord_tsnet.so" \
                 "usr/share/applications/org.clash.club.desktop" \
                 "usr/share/icons/hicolor/512x512/apps/org.clash.club.png"
               do
