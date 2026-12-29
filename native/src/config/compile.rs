@@ -12,10 +12,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -720,6 +720,401 @@ pub(super) fn migrate_system_dns(cfg: &mut Value) {
     }
 }
 
+const DNS_UPSTREAM_LIST_KEYS: [&str; 5] = [
+    "nameserver",
+    "proxy-server-nameserver",
+    "direct-nameserver",
+    "default-nameserver",
+    "fallback",
+];
+
+const DNS_UPSTREAM_POLICY_KEYS: [&str; 2] = ["nameserver-policy", "proxy-server-nameserver-policy"];
+
+const DNS_SELF_REF_LIST_KEYS: [&str; 2] = ["proxy-server-nameserver", "direct-nameserver"];
+
+const DNS_SELF_REF_POLICY_KEYS: [&str; 2] = ["proxy-server-nameserver-policy", "nameserver-policy"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopbackTarget {
+    Ip(IpAddr),
+    Localhost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlainLoopbackUpstream {
+    target: LoopbackTarget,
+    port: u16,
+}
+
+fn unmap_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+fn parse_dns_listen(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full = match trimmed.strip_prefix(':') {
+        Some(port) => format!("[::]:{port}"),
+        None => trimmed.to_owned(),
+    };
+    if let Ok(addr) = full.parse::<SocketAddr>() {
+        return Some(SocketAddr::new(unmap_ip(addr.ip()), addr.port()));
+    }
+    let (host, port) = full.rsplit_once(':')?;
+    if host.eq_ignore_ascii_case("localhost") {
+        let port = port.parse::<u16>().ok()?;
+        return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    None
+}
+
+fn parse_plain_loopback_upstream(entry: &str) -> Option<PlainLoopbackUpstream> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body_and_frag = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("udp") && !scheme.eq_ignore_ascii_case("tcp") {
+            return None;
+        }
+        rest
+    } else {
+        if trimmed.eq_ignore_ascii_case("system") {
+            return None;
+        }
+        trimmed
+    };
+    let (body, fragment) = body_and_frag
+        .split_once('#')
+        .map_or((body_and_frag, None), |(b, f)| (b, Some(f)));
+    if let Some(fragment) = fragment {
+        let mut proxy = None;
+        for part in fragment.split('&') {
+            if !part.contains('=') {
+                proxy = Some(part.trim());
+            }
+        }
+        if let Some(tag) = proxy
+            && !tag.is_empty()
+            && !tag.eq_ignore_ascii_case("DIRECT")
+        {
+            return None;
+        }
+    }
+    let authority_end = body.find(['/', '?']).unwrap_or(body.len());
+    let authority = &body[..authority_end];
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Ok(ip) = hostport.parse::<IpAddr>() {
+        let ip = unmap_ip(ip);
+        return ip.is_loopback().then_some(PlainLoopbackUpstream {
+            target: LoopbackTarget::Ip(ip),
+            port: 53,
+        });
+    }
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        let port = match after.strip_prefix(':') {
+            None if after.is_empty() => 53,
+            Some(p) => p.parse::<u16>().ok()?,
+            None => return None,
+        };
+        let ip = unmap_ip(host.parse::<IpAddr>().ok()?);
+        return ip.is_loopback().then_some(PlainLoopbackUpstream {
+            target: LoopbackTarget::Ip(ip),
+            port,
+        });
+    }
+    let (host, port) = match hostport.matches(':').count() {
+        0 => (hostport, 53),
+        1 => {
+            let (host, port) = hostport.split_once(':')?;
+            (host, port.parse::<u16>().ok()?)
+        }
+        _ => return None,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(PlainLoopbackUpstream {
+            target: LoopbackTarget::Localhost,
+            port,
+        });
+    }
+    let ip = unmap_ip(host.parse::<IpAddr>().ok()?);
+    ip.is_loopback().then_some(PlainLoopbackUpstream {
+        target: LoopbackTarget::Ip(ip),
+        port,
+    })
+}
+
+fn targets_dns_listen(upstream: PlainLoopbackUpstream, listen: SocketAddr) -> bool {
+    if listen.port() == 0 || upstream.port != listen.port() {
+        return false;
+    }
+    let listen_ip = unmap_ip(listen.ip());
+    match upstream.target {
+        LoopbackTarget::Ip(ip) => {
+            let wildcard = listen_ip.is_unspecified()
+                && ip.is_loopback()
+                && (listen_ip.is_ipv6() || ip.is_ipv4());
+            ip == listen_ip || wildcard
+        }
+        LoopbackTarget::Localhost => {
+            listen_ip.is_unspecified()
+                || listen_ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                || listen_ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
+        }
+    }
+}
+
+fn for_each_dns_entry<'a>(
+    dns: &'a Map<String, Value>,
+    list_keys: &[&str],
+    policy_keys: &[&str],
+    mut f: impl FnMut(&'a str),
+) {
+    for key in list_keys {
+        match dns.get(*key) {
+            Some(Value::String(s)) => f(s),
+            Some(Value::Array(items)) => {
+                for s in items.iter().filter_map(Value::as_str) {
+                    f(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    for key in policy_keys {
+        if let Some(policy) = dns.get(*key).and_then(Value::as_object) {
+            for value in policy.values() {
+                match value {
+                    Value::String(s) => f(s),
+                    Value::Array(items) => {
+                        for s in items.iter().filter_map(Value::as_str) {
+                            f(s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn strip_matching_dns_upstreams(dns: &mut Map<String, Value>, listen: SocketAddr) {
+    let matches = |entry: &str| {
+        parse_plain_loopback_upstream(entry).is_some_and(|up| targets_dns_listen(up, listen))
+    };
+    for key in DNS_UPSTREAM_LIST_KEYS {
+        let remove_key = match dns.get_mut(key) {
+            Some(Value::String(s)) => matches(s),
+            Some(Value::Array(items)) => {
+                let before = items.len();
+                items.retain(|v| !v.as_str().is_some_and(matches));
+                items.len() != before && items.is_empty()
+            }
+            _ => false,
+        };
+        if remove_key {
+            dns.shift_remove(key);
+        }
+    }
+    for key in DNS_UPSTREAM_POLICY_KEYS {
+        let remove_key = if let Some(policy) = dns.get_mut(key).and_then(Value::as_object_mut) {
+            let before_map = policy.len();
+            policy.retain(|_, value| match value {
+                Value::String(s) => !matches(s),
+                Value::Array(items) => {
+                    let before = items.len();
+                    items.retain(|v| !v.as_str().is_some_and(matches));
+                    !(items.len() != before && items.is_empty())
+                }
+                _ => true,
+            });
+            policy.len() != before_map && policy.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            dns.shift_remove(key);
+        }
+    }
+}
+
+fn rewrite_loopback_entry(entry: &str, listen: SocketAddr, narrowed: SocketAddr) -> Option<String> {
+    let up = parse_plain_loopback_upstream(entry)?;
+    if !targets_dns_listen(up, listen) || targets_dns_listen(up, narrowed) {
+        return None;
+    }
+    let trimmed = entry.trim();
+    let (prefix, rest) = trimmed
+        .split_once("://")
+        .map_or(("", trimmed), |(s, r)| (&trimmed[..s.len() + 3], r));
+    let (body, frag) = rest
+        .split_once('#')
+        .map_or((rest, ""), |(b, _)| (b, &rest[b.len()..]));
+    let authority_end = body.find(['/', '?']).unwrap_or(body.len());
+    let (authority, tail) = body.split_at(authority_end);
+    let userinfo_prefix = authority
+        .rsplit_once('@')
+        .map_or("", |(u, _)| &authority[..u.len() + 1]);
+    Some(format!("{prefix}{userinfo_prefix}{narrowed}{tail}{frag}"))
+}
+
+fn rewrite_mismatched_self_refs(
+    dns: &mut Map<String, Value>,
+    listen: SocketAddr,
+    narrowed: SocketAddr,
+) {
+    let rewrite_value = |value: &mut Value| match value {
+        Value::String(s) => {
+            if let Some(next) = rewrite_loopback_entry(s, listen, narrowed) {
+                *s = next;
+            }
+        }
+        Value::Array(items) => {
+            let mut seen = HashSet::new();
+            let mut next_items = Vec::with_capacity(items.len());
+            for mut item in std::mem::take(items) {
+                if let Some(s) = item.as_str()
+                    && let Some(rewritten) = rewrite_loopback_entry(s, listen, narrowed)
+                {
+                    item = Value::String(rewritten);
+                }
+                if let Some(s) = item.as_str() {
+                    if seen.insert(s.to_owned()) {
+                        next_items.push(item);
+                    }
+                } else {
+                    next_items.push(item);
+                }
+            }
+            *items = next_items;
+        }
+        _ => {}
+    };
+    for key in DNS_UPSTREAM_LIST_KEYS {
+        if let Some(value) = dns.get_mut(key) {
+            rewrite_value(value);
+        }
+    }
+    for key in DNS_UPSTREAM_POLICY_KEYS {
+        if let Some(policy) = dns.get_mut(key).and_then(Value::as_object_mut) {
+            for value in policy.values_mut() {
+                rewrite_value(value);
+            }
+        }
+    }
+}
+
+/// Removes `dns.listen` and prunes any loopback upstream entries that targeted
+/// that removed listener, so removing `dns.listen` (for security, standby
+/// isolation, or preview) never leaves dangling `127.0.0.1:<port>` references
+/// that immediately fail with ECONNREFUSED.
+pub(crate) fn strip_dns_listen(dns: &mut Map<String, Value>) {
+    let removed = dns
+        .shift_remove("listen")
+        .and_then(|v| v.as_str().and_then(parse_dns_listen));
+    if let Some(listen) = removed {
+        strip_matching_dns_upstreams(dns, listen);
+    }
+}
+
+// Temporary compatibility workaround for Concord <= v0.1.1+3
+// (tracked in `docs/concord-followups.md`):
+// Concord's direct `Resolver::lookup_with` only inspects `hosts.lookup().ips()`
+// and ignores domain-to-domain `hosts:` CNAME aliases (`Hosted::Alias`), while
+// `Resolver::serve` behind `dns.listen` expands them. Subscriptions such as
+// HuaCloud therefore configure `dns.listen` + a loopback
+// `proxy-server-nameserver` pointing at that port.
+//
+// Keep `dns.listen` narrowed to a non-privileged loopback address ONLY when
+// DNS is enabled and the profile itself references that listener; otherwise
+// strip `dns.listen` and any self-referencing loopback upstreams. Once Concord
+// expands `hosts:` aliases inside `lookup_with`/`cached_with`, remove this
+// retention branch and call `strip_dns_listen(dns)` unconditionally here.
+fn sanitize_untrusted_dns_listen(dns: &mut Map<String, Value>) {
+    let Some(raw) = dns.get("listen").and_then(Value::as_str) else {
+        dns.shift_remove("listen");
+        return;
+    };
+    let Some(listen) = parse_dns_listen(raw) else {
+        dns.shift_remove("listen");
+        return;
+    };
+    if dns.get("enable").and_then(Value::as_bool) != Some(true) || listen.port() < 1024 {
+        strip_dns_listen(dns);
+        return;
+    }
+    let listen_ip = unmap_ip(listen.ip());
+    if !listen_ip.is_loopback() && !listen_ip.is_unspecified() {
+        strip_dns_listen(dns);
+        return;
+    }
+    let mut has_v4 = false;
+    let mut has_v6 = false;
+    let mut v4_ip: Option<Ipv4Addr> = None;
+    let mut multiple_v4 = false;
+    for_each_dns_entry(
+        dns,
+        &DNS_SELF_REF_LIST_KEYS,
+        &DNS_SELF_REF_POLICY_KEYS,
+        |entry| {
+            let Some(up) = parse_plain_loopback_upstream(entry) else {
+                return;
+            };
+            if !targets_dns_listen(up, listen) {
+                return;
+            }
+            match up.target {
+                LoopbackTarget::Ip(IpAddr::V4(ip)) => {
+                    has_v4 = true;
+                    match v4_ip {
+                        None => v4_ip = Some(ip),
+                        Some(prev) if prev != ip => multiple_v4 = true,
+                        Some(_) => {}
+                    }
+                }
+                LoopbackTarget::Localhost => {
+                    has_v4 = true;
+                    if v4_ip.is_some_and(|prev| prev != Ipv4Addr::LOCALHOST) {
+                        multiple_v4 = true;
+                    }
+                    v4_ip = Some(Ipv4Addr::LOCALHOST);
+                }
+                LoopbackTarget::Ip(IpAddr::V6(_)) => {
+                    has_v6 = true;
+                }
+            }
+        },
+    );
+    if !has_v4 && !has_v6 {
+        strip_dns_listen(dns);
+        return;
+    }
+    let narrowed = if listen_ip.is_loopback() {
+        SocketAddr::new(listen_ip, listen.port())
+    } else if listen_ip.is_ipv6() && has_v6 && !has_v4 {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), listen.port())
+    } else {
+        let ip = if multiple_v4 {
+            Ipv4Addr::LOCALHOST
+        } else {
+            v4_ip.unwrap_or(Ipv4Addr::LOCALHOST)
+        };
+        SocketAddr::new(IpAddr::V4(ip), listen.port())
+    };
+    dns.insert("listen".into(), json!(narrowed.to_string()));
+    if listen_ip.is_unspecified() && narrowed != listen {
+        rewrite_mismatched_self_refs(dns, listen, narrowed);
+    }
+}
+
 fn merge_control(
     profile: &mut Value,
     mut control: Value,
@@ -815,9 +1210,9 @@ fn merge_control(
     ] {
         m.shift_remove(k);
     }
-    // Strip untrusted DNS listen socket when the app does not control DNS.
+    // Narrow or strip untrusted DNS listen socket when the app does not control DNS.
     if !control_dns && let Some(dns) = m.get_mut("dns").and_then(Value::as_object_mut) {
-        dns.shift_remove("listen");
+        sanitize_untrusted_dns_listen(dns);
     }
     // Never let a profile expose extra non-loopback listeners when allow-lan is off.
     if m.get("allow-lan").and_then(Value::as_bool) != Some(true)
@@ -1978,6 +2373,167 @@ function main(config, ctx) {
 
         // Legacy compile without context remains clean.
         assert!(d.compile(&ws).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn untrusted_self_referenced_dns_listen_narrows_to_loopback() -> Result<()> {
+        for listen in ["0.0.0.0:7874", ":7874", "127.0.0.1:7874", "localhost:7874"] {
+            let mut cfg = json!({
+                "dns": {
+                    "enable": true,
+                    "listen": listen,
+                    "use-hosts": true,
+                    "nameserver": ["tls://119.29.29.29"],
+                    "proxy-server-nameserver": ["udp://127.0.0.1:7874"]
+                }
+            });
+            merge_control(
+                &mut cfg,
+                json!({"allow-lan": false}),
+                &json!({"controlDns": false}),
+                false,
+                false,
+            )?;
+            assert_eq!(cfg["dns"]["listen"], json!("127.0.0.1:7874"), "{listen}");
+            assert_eq!(
+                cfg["dns"]["proxy-server-nameserver"],
+                json!(["udp://127.0.0.1:7874"]),
+                "{listen}"
+            );
+        }
+
+        // IPv6-only self-reference on wildcard narrows to [::1]:<port>.
+        let mut v6 = json!({
+            "dns": {
+                "enable": true,
+                "listen": ":7874",
+                "nameserver": ["tls://119.29.29.29"],
+                "proxy-server-nameserver": ["tcp://[::1]:7874"]
+            }
+        });
+        merge_control(
+            &mut v6,
+            json!({"allow-lan": false}),
+            &json!({"controlDns": false}),
+            false,
+            false,
+        )?;
+        assert_eq!(v6["dns"]["listen"], json!("[::1]:7874"));
+        assert_eq!(
+            v6["dns"]["proxy-server-nameserver"],
+            json!(["tcp://[::1]:7874"])
+        );
+
+        // Mixed IPv4 + IPv6 self-references on wildcard normalize to 127.0.0.1:<port>.
+        let mut mixed = json!({
+            "dns": {
+                "enable": true,
+                "listen": ":7874",
+                "nameserver": ["tls://119.29.29.29"],
+                "proxy-server-nameserver": ["udp://[::1]:7874", "udp://127.0.0.1:7874"],
+                "direct-nameserver": ["tcp://[::1]:7874#DIRECT"]
+            }
+        });
+        merge_control(
+            &mut mixed,
+            json!({"allow-lan": false}),
+            &json!({"controlDns": false}),
+            false,
+            false,
+        )?;
+        assert_eq!(mixed["dns"]["listen"], json!("127.0.0.1:7874"));
+        assert_eq!(
+            mixed["dns"]["proxy-server-nameserver"],
+            json!(["udp://127.0.0.1:7874"])
+        );
+        assert_eq!(
+            mixed["dns"]["direct-nameserver"],
+            json!(["tcp://127.0.0.1:7874#DIRECT"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stripped_dns_listen_prunes_dead_self_references_without_touching_external_local_dns()
+    -> Result<()> {
+        // Privileged port (<1024): strip dns.listen AND dead self-references.
+        let mut privileged = json!({
+            "dns": {
+                "enable": true,
+                "listen": "0.0.0.0:53",
+                "nameserver": ["tls://223.5.5.5"],
+                "proxy-server-nameserver": ["127.0.0.1"],
+                "direct-nameserver": ["udp://127.0.0.1:53", "127.0.0.1:5353"],
+                "proxy-server-nameserver-policy": {
+                    "+.self.example": "127.0.0.1:53",
+                    "+.mixed.example": ["udp://127.0.0.1:53#DIRECT", "223.5.5.5"],
+                    "+.keep.example": "127.0.0.1:5353"
+                },
+                "fallback": []
+            }
+        });
+        merge_control(
+            &mut privileged,
+            json!({"allow-lan": false}),
+            &json!({"controlDns": false}),
+            false,
+            false,
+        )?;
+        assert!(privileged["dns"].get("listen").is_none());
+        assert!(privileged["dns"].get("proxy-server-nameserver").is_none());
+        assert_eq!(
+            privileged["dns"]["direct-nameserver"],
+            json!(["127.0.0.1:5353"])
+        );
+        assert_eq!(
+            privileged["dns"]["proxy-server-nameserver-policy"],
+            json!({
+                "+.mixed.example": ["223.5.5.5"],
+                "+.keep.example": "127.0.0.1:5353"
+            })
+        );
+        // Existing empty lists must not be dropped when nothing was pruned from them.
+        assert_eq!(privileged["dns"]["fallback"], json!([]));
+
+        // Disabled DNS or non-DIRECT proxy tag does not retain dns.listen.
+        let mut disabled = json!({
+            "dns": {
+                "enable": false,
+                "listen": "127.0.0.1:7874",
+                "proxy-server-nameserver": ["udp://127.0.0.1:7874"]
+            }
+        });
+        merge_control(
+            &mut disabled,
+            json!({"allow-lan": false}),
+            &json!({"controlDns": false}),
+            false,
+            false,
+        )?;
+        assert!(disabled["dns"].get("listen").is_none());
+        assert!(disabled["dns"].get("proxy-server-nameserver").is_none());
+
+        let mut proxied = json!({
+            "dns": {
+                "enable": true,
+                "listen": "0.0.0.0:7874",
+                "nameserver": ["1.1.1.1"],
+                "proxy-server-nameserver": ["udp://127.0.0.1:7874#RemoteProxy", "127.0.0.1:5353"]
+            }
+        });
+        merge_control(
+            &mut proxied,
+            json!({"allow-lan": false}),
+            &json!({"controlDns": false}),
+            false,
+            false,
+        )?;
+        assert!(proxied["dns"].get("listen").is_none());
+        assert_eq!(
+            proxied["dns"]["proxy-server-nameserver"],
+            json!(["udp://127.0.0.1:7874#RemoteProxy", "127.0.0.1:5353"])
+        );
         Ok(())
     }
 }

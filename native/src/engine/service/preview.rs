@@ -78,12 +78,8 @@ fn preview_runtime_config(
     if control["dns"]["enable"] == true
         && let Some(mut dns) = control["dns"].as_object().cloned()
     {
-        for key in [
-            "listen",
-            "fake-ip-range",
-            "fake-ip-filter",
-            "fake-ip-filter-mode",
-        ] {
+        crate::config::compile::strip_dns_listen(&mut dns);
+        for key in ["fake-ip-range", "fake-ip-filter", "fake-ip-filter-mode"] {
             dns.remove(key);
         }
         dns.insert("enhanced-mode".into(), json!("normal"));
@@ -290,7 +286,8 @@ mod tests {
                 "fake-ip-filter": ["*"],
                 "respect-rules": true,
                 "default-nameserver": ["tls://223.5.5.5"],
-                "nameserver": ["https://doh.pub/dns-query"]
+                "nameserver": ["https://doh.pub/dns-query"],
+                "proxy-server-nameserver": ["udp://127.0.0.1:1053"]
             }
         });
         let cfg = preview_runtime_config(base.clone(), &control, Some("en1"));
@@ -303,6 +300,7 @@ mod tests {
         assert_eq!(cfg["dns"]["enhanced-mode"], "normal");
         assert_eq!(cfg["dns"]["respect-rules"], false);
         assert!(cfg["dns"].get("listen").is_none());
+        assert!(cfg["dns"].get("proxy-server-nameserver").is_none());
         assert!(cfg["dns"].get("fake-ip-range").is_none());
         assert!(cfg["dns"].get("fake-ip-filter").is_none());
         assert_eq!(

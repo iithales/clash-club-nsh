@@ -288,7 +288,7 @@ fn isolate(cfg: &mut Value) {
         ts.shift_remove("inbound");
     }
     if let Some(dns) = cfg["dns"].as_object_mut() {
-        dns.remove("listen");
+        crate::config::compile::strip_dns_listen(dns);
     }
     if let Some(map) = cfg.as_object_mut() {
         for key in [
@@ -5307,6 +5307,26 @@ mod tests {
                 "proxy-groups":[{"type":"smart"}]
             })
         );
+    }
+
+    #[test]
+    fn standby_strips_self_referenced_dns_upstreams_with_dns_listen() {
+        let mut cfg = json!({
+            "mixed-port": 7890,
+            "tun": {"enable": true},
+            "dns": {
+                "enable": true,
+                "listen": "127.0.0.1:7874",
+                "nameserver": ["tls://119.29.29.29"],
+                "proxy-server-nameserver": ["udp://127.0.0.1:7874"],
+                "direct-nameserver": ["udp://127.0.0.1:7874", "127.0.0.1:5353"]
+            }
+        });
+        isolate(&mut cfg);
+        assert!(cfg["dns"].get("listen").is_none());
+        assert!(cfg["dns"].get("proxy-server-nameserver").is_none());
+        assert_eq!(cfg["dns"]["nameserver"], json!(["tls://119.29.29.29"]));
+        assert_eq!(cfg["dns"]["direct-nameserver"], json!(["127.0.0.1:5353"]));
     }
 
     #[tokio::test]
