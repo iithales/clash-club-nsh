@@ -4,6 +4,7 @@
 
 ## 1. 远端订阅 `dns.listen` 自指回环兼容（`hosts` 域名别名展开）
 
+- **上游追踪 Issue**：[concord-net/concord#48](https://github.com/concord-net/concord/issues/48)（`Proxy dial queries the original hostname when a hosts alias needs DNS resolution`，Open；`mihomo v1.19.35` 亦存在相同差异，上游是否修改待确认）
 - **引入背景**：部分订阅（如华云 `api-huacloud.dev`）在 `hosts` 中为代理节点域名配置了域名到域名的 CNAME 别名（例如 `*.aws-agent.com: *.apt-agent.dev`），并同时设置 `dns.listen`（如 `0.0.0.0:7874` / `127.0.0.1:7874`）与 `dns.proxy-server-nameserver: [udp://127.0.0.1:7874]`，以此把节点解析绕回本地 DNS Server 展开 `hosts` 别名。
 - **为什么在 Concord `v0.1.1+3` 下必须保留回环 `dns.listen`**：
   - Concord 的直连解析路径 `crates/dns/src/engine.rs` 中 `Resolver::lookup_with`（及 `cached_with`）仅调用 `self.hosts.lookup(host).ips()`，在 `crates/dns/src/hosts.rs` 里 `HostLookup::ips()` 遇到 `Hosted::Alias` 直接返回 `None`，不会展开 `hosts` 中的域名别名。
