@@ -163,12 +163,31 @@ async function fetchText(url) {
 }
 
 async function resolveRollingReleasePin(binInfo) {
-  const [manifestText, checksumsText] = await Promise.all([
-    fetchText(binInfo.manifestURL),
-    fetchText(binInfo.checksumsURL)
-  ])
-  const remote = JSON.parse(manifestText)
-  const asset = remote.targets?.[binInfo.target]
+  const baseUrl = `https://github.com/${binInfo.repository}/releases/download/${binInfo.release}`
+  const perTargetURL = `${baseUrl}/concord-manifest-${binInfo.target}.json`
+  let remote = null
+  let asset = null
+  let checksumsText = null
+  try {
+    const text = await fetchText(perTargetURL)
+    const parsed = JSON.parse(text)
+    if (parsed.target === binInfo.target && parsed.asset) {
+      remote = parsed
+      asset = parsed.asset
+      checksumsText = await fetchText(`${baseUrl}/${asset.name}.sha256`)
+    }
+  } catch (err) {
+    if (err?.status !== 404) throw err
+  }
+  if (!remote) {
+    const [manifestText, sumsText] = await Promise.all([
+      fetchText(binInfo.manifestURL),
+      fetchText(binInfo.checksumsURL)
+    ])
+    remote = JSON.parse(manifestText)
+    asset = remote.targets?.[binInfo.target]
+    checksumsText = sumsText
+  }
   if (
     remote.schema !== 1 ||
     remote.repository !== binInfo.repository ||
@@ -198,7 +217,7 @@ async function resolveRollingReleasePin(binInfo) {
   return {
     targetFile: binInfo.targetFile,
     name: asset.name,
-    downloadURL: `https://github.com/${binInfo.repository}/releases/download/${binInfo.release}/${asset.name}`,
+    downloadURL: `${baseUrl}/${asset.name}`,
     sha256: asset.sha256,
     binarySha256: asset.binarySha256,
     library: asset.library,

@@ -237,35 +237,54 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
 
   const commit = 'a'.repeat(40)
   const baseUrl = 'https://github.com/kalicyh/concord/releases/download/latest'
-  let remoteManifest = {
-    schema: 1,
-    repository: 'kalicyh/concord',
-    tag: 'latest',
-    commit,
-    version: '0.1.1',
-    targets: {
-      [targetKey]: {
-        name: archiveName,
-        sha256: archiveSha,
-        binarySha256: coreSha,
-        library,
-        librarySha256: libSha
-      }
-    }
+  let usePerTarget = true
+  let assetEntry = {
+    name: archiveName,
+    sha256: archiveSha,
+    binarySha256: coreSha,
+    library,
+    librarySha256: libSha
   }
   let checksums = `${archiveSha}  ${archiveName}\n`
+  let currentArchive = archiveBytes
 
   t.mock.method(console, 'log', () => {})
   t.mock.method(console, 'error', () => {})
   t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url === `${baseUrl}/concord-manifest-${targetKey}.json`) {
+      if (!usePerTarget) return new Response(null, { status: 404 })
+      return new Response(
+        JSON.stringify({
+          schema: 1,
+          repository: 'kalicyh/concord',
+          tag: 'latest',
+          commit,
+          version: '0.1.1',
+          target: targetKey,
+          asset: assetEntry
+        })
+      )
+    }
+    if (url === `${baseUrl}/${archiveName}.sha256`) {
+      return new Response(checksums)
+    }
     if (url === `${baseUrl}/concord-manifest.json`) {
-      return new Response(JSON.stringify(remoteManifest))
+      return new Response(
+        JSON.stringify({
+          schema: 1,
+          repository: 'kalicyh/concord',
+          tag: 'latest',
+          commit,
+          version: '0.1.1',
+          targets: { [targetKey]: assetEntry }
+        })
+      )
     }
     if (url === `${baseUrl}/SHA256SUMS`) {
       return new Response(checksums)
     }
     if (url === `${baseUrl}/${archiveName}`) {
-      return new Response(archiveBytes)
+      return new Response(currentArchive)
     }
     return new Response(geoBytes)
   })
@@ -283,6 +302,11 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
     readdirSync(join(dir, 'extra', 'sidecar')).sort(),
     ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'concord-build.json', library, targetFile].sort()
   )
+
+  // Falls back cleanly to combined concord-manifest.json + SHA256SUMS when per-target manifest is 404.
+  usePerTarget = false
+  await import(entry + '?combined-fallback')
+  usePerTarget = true
 
   // Reject SHA256SUMS mismatch against concord-manifest.json.
   checksums = `${'0'.repeat(64)}  ${archiveName}\n`
@@ -303,27 +327,15 @@ test('prepare downloads and verifies rolling latest release from kalicyh/concord
   ])
   const unpinnedArchive = readFileSync(archiveName)
   const unpinnedArchiveSha = createHash('sha256').update(unpinnedArchive).digest('hex')
-  remoteManifest = {
-    ...remoteManifest,
-    targets: {
-      [targetKey]: {
-        name: archiveName,
-        sha256: unpinnedArchiveSha,
-        binarySha256: unpinnedSha,
-        library,
-        librarySha256: libSha
-      }
-    }
+  assetEntry = {
+    name: archiveName,
+    sha256: unpinnedArchiveSha,
+    binarySha256: unpinnedSha,
+    library,
+    librarySha256: libSha
   }
   checksums = `${unpinnedArchiveSha}  ${archiveName}\n`
-  t.mock.method(globalThis, 'fetch', async (url) => {
-    if (url === `${baseUrl}/concord-manifest.json`) {
-      return new Response(JSON.stringify(remoteManifest))
-    }
-    if (url === `${baseUrl}/SHA256SUMS`) return new Response(checksums)
-    if (url === `${baseUrl}/${archiveName}`) return new Response(unpinnedArchive)
-    return new Response(geoBytes)
-  })
+  currentArchive = unpinnedArchive
   await assert.rejects(
     import(entry + '?unpinned'),
     /does not embed the Tailscale library SHA-256 pin/
