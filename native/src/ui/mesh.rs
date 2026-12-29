@@ -113,6 +113,33 @@ fn devices(s: State, expanded: Signal<bool>, offset: Signal<usize>, enabled: boo
     if status.state != "running" {
         return body;
     }
+    if !status.skipped_routes.is_empty() {
+        let mut skipped = view()
+            .rounded(px(10.))
+            .bg(inset())
+            .p(px(10.))
+            .gap_1()
+            .child(
+                label(format!(
+                    "已跳过 {} 条与本地局域网重叠的子网路由",
+                    status.skipped_routes.len()
+                ))
+                .text_color(accent()),
+            )
+            .child(secondary(
+                "这些网段已自动交由常规规则直连，请勿为它们配置手动 TAILSCALE 规则，否则同网段访问会被拒绝。",
+            ));
+        for item in status.skipped_routes.iter() {
+            let via = if item.peer_name.is_empty() {
+                item.route.clone()
+            } else {
+                format!("{}（{}）", item.route, item.peer_name)
+            };
+            skipped =
+                skipped.child(secondary(format!("{via} ↔ 本机 {}", item.local_link)).truncate());
+        }
+        body = body.child(skipped);
+    }
     let count = status.peers.len();
     body = body.child(disclosure(
         format!("组网设备（{}）", status.count),
@@ -289,7 +316,7 @@ pub(super) fn settings(s: State) -> View {
             move || {
                 view().child(list::separator()).child(link(
                     "状态",
-                    move || s.mesh.with(|v| v.description().to_owned()),
+                    move || s.mesh.with(|v| v.summary()),
                     move || s.follow_card(Page::TailscaleStatus),
                 ))
             },

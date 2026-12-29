@@ -3460,6 +3460,41 @@ fn mesh_unknown_presence_keeps_ping_and_exit_confirmation_available() -> Result<
 }
 
 #[test]
+fn mesh_status_displays_skipped_overlapping_routes() -> Result<(), String> {
+    #[component]
+    fn SkippedFixture() -> impl IntoElement {
+        let s = running_state();
+        let mut status = s.status.get_untracked().unwrap();
+        Arc::make_mut(&mut status.config).control["mesh"]["tailscale"]["enable"] = json!(true);
+        s.receive(Event::Ready(status));
+        s.page.set(Page::Settings);
+        s.follow_card(Page::Tailscale);
+        s.mesh.set(crate::engine::mesh::Status::parse(&json!({
+            "state": "running",
+            "peers": [{"name": "router", "id": "r", "addrs": ["100.64.0.2"], "online": true}],
+            "skippedRoutes": [{
+                "route": "192.168.9.0/24",
+                "peerId": "r",
+                "peerName": "router",
+                "localLink": "192.168.9.101/24"
+            }]
+        })));
+        crate::window(s)
+    }
+    let mut app = fixture_on(
+        Root::of::<SkippedFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        900.,
+    );
+    app.wait_for("已连接 · 1 条子网与本地重叠")?;
+    app.press("label:状态")?;
+    app.wait_for("已跳过 1 条与本地局域网重叠的子网路由")?;
+    app.wait_for("192.168.9.0/24（router） ↔ 本机 192.168.9.101/24")?;
+    Ok(())
+}
+
+#[test]
 fn automatic_tcp_redirect_requires_linux_and_auto_route() -> Result<(), String> {
     use nsh_core::{Checked, platform::Os};
     #[component]
@@ -4347,6 +4382,7 @@ fn rule_edits_manage_another_profile_and_both_scopes() -> Result<(), String> {
     app.press("label:代理目标")?;
     app.wait_for("text:TAILSCALE")?;
     app.press("text:TAILSCALE")?;
+    app.wait_for("Tailscale 域名、节点 IP 和已接受子网会自动接管，并在与本机网段重叠时回退常规规则；手动指向 TAILSCALE 仅用于出口节点。")?;
     app.press("label:代理目标")?;
     app.press("text:节点")?;
     app.press("label:代理节点")?;

@@ -125,6 +125,49 @@ fn validated_rule(form: &Form) -> Result<String> {
     Ok(raw)
 }
 
+fn tailscale_target_hint(
+    kind: Signal<String>,
+    pattern: Signal<String>,
+    target: Signal<String>,
+) -> impl IntoElement {
+    when(
+        move || target.get() == "TAILSCALE",
+        move || {
+            dynamic(move || {
+                let private_cidr =
+                    matches!(kind.get().as_str(), "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR")
+                        && pattern
+                            .get()
+                            .trim()
+                            .parse::<ipnet::IpNet>()
+                            .is_ok_and(crate::config::compile::is_non_public_net);
+                if private_cidr {
+                    view().child(
+                        secondary(
+                            "私网网段与本机局域网重叠时会被 Tailscale 跳过，手动指向 TAILSCALE 将直接拒绝连接；非重叠子网无需手写，会自动接管。",
+                        )
+                        .text_color(danger()),
+                    )
+                } else {
+                    view().child(
+                        secondary(
+                            "Tailscale 域名、节点 IP 和已接受子网会自动接管，并在与本机网段重叠时回退常规规则；手动指向 TAILSCALE 仅用于出口节点。",
+                        )
+                        .text_color(accent()),
+                    )
+                }
+            })
+        },
+    )
+}
+
+fn has_active_tailscale_rule(sheet: &Sheet) -> bool {
+    sheet.rows.iter().any(|row| {
+        !row.deleted
+            && Form::parse_rule(&row.raw).is_ok_and(|form| form.target.trim() == "TAILSCALE")
+    })
+}
+
 fn proxy_target(book: Stored<Arc<Book>>, category: Signal<String>, target: Signal<String>) -> View {
     view()
         .gap_2()
@@ -275,6 +318,7 @@ pub(super) fn connection_panel(
                 )))
                 .child(field("匹配内容", "可修改匹配内容", pattern, false))
                 .child(proxy_target(book, category, target))
+                .child(tailscale_target_hint(kind, pattern, target))
                 .child(secondary(
                     "新规则将添加到所选范围的前置规则，保存后应用于后续连接。",
                 )),
@@ -590,7 +634,10 @@ impl Editor {
                         move |v| target.set(v),
                     ));
                 }
-                proxy_target(self.book, self.category, target)
+                view()
+                    .gap_2()
+                    .child(proxy_target(self.book, self.category, target))
+                    .child(tailscale_target_hint(kind, pattern, target))
             }))
             .child(when(supports_flag, move || {
                 view()
@@ -600,6 +647,17 @@ impl Editor {
                         move || no_resolve.get(),
                         move || no_resolve.update(|v| *v = !*v),
                     )))
+                    .child(when(
+                        move || {
+                            matches!(kind.get().as_str(), "IP-CIDR" | "IP-CIDR6")
+                                && !no_resolve.get()
+                        },
+                        || {
+                            secondary(
+                                "前置 IP 规则建议开启「不解析域名」，避免对所有域名提前触发本地 DNS 解析。",
+                            )
+                        },
+                    ))
                     .child(row().child(secondary("匹配源地址").flex_1()).child(toggle(
                         "src",
                         move || src.get(),
@@ -761,6 +819,12 @@ impl Editor {
         .estimated_item_size(px(61.))
         .flex_1()
         .empty(empty("没有匹配的规则", "可添加规则或清除搜索内容。"));
+        let tailscale_on = move || {
+            self.state
+                .config()
+                .is_some_and(|c| c.control["mesh"]["tailscale"]["enable"] == true)
+        };
+        let has_ts_rule = move || tailscale_on() && self.sheet.with(has_active_tailscale_rule);
         view()
             .flex_1()
             .min_w(px(0.))
@@ -775,6 +839,19 @@ impl Editor {
                             .w(px(200.)),
                     ),
             )
+            .child(when(has_ts_rule, || {
+                view()
+                    .rounded(px(8.))
+                    .bg(inset())
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(
+                        secondary(
+                            "检测到手动 TAILSCALE 规则：仅用于出口节点；若匹配 Tailscale 自身域名或局域网子网，在本机同网段内会拒绝连接。",
+                        )
+                        .text_color(accent()),
+                    )
+            }))
             .child(body)
     }
 }

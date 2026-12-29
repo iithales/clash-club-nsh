@@ -23,15 +23,64 @@ use tokio::{
     time::sleep,
 };
 
+fn has_tailscale_secret(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("tskey-")
+        || lower.contains("login.tailscale.com/")
+        || lower.contains("to authenticate")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("mkey:")
+        || lower.contains("nodekey:")
+        || lower.contains("privkey:")
+        || lower.contains("authkey")
+        || lower.contains("auth-key")
+}
+
+fn is_safe_tailscale_diagnostic(text: &str) -> bool {
+    if has_tailscale_secret(text) {
+        return false;
+    }
+    let Some((_, rest)) = text.split_once("[Tailscale]") else {
+        return false;
+    };
+    let detail = if let Some(after) = rest.strip_prefix('(') {
+        let Some((_, after)) = after.split_once(") ") else {
+            return false;
+        };
+        after
+    } else if let Some(after) = rest.strip_prefix(' ') {
+        after
+    } else {
+        return false;
+    };
+    [
+        "the route ",
+        "state: ",
+        "start failed: ",
+        "stopped: ",
+        "login failed: ",
+        "bad netmap digest: ",
+        "bad login report: ",
+        "resolving ",
+        "preparing a socket failed: ",
+        "send ended: ",
+        "stack send task ended abnormally: ",
+        "remembering the tailnet's DNS suffixes failed: ",
+    ]
+    .iter()
+    .any(|prefix| detail.starts_with(prefix))
+}
+
 // Script output and login challenges may contain credentials. Filter the
 // original message before either the history queue or disk receives it.
 fn public_text(text: &str) -> &str {
     if text.contains("[MITM]") {
         "[MITM] 本地诊断内容已隐藏"
-    } else if text.contains("[Tailscale]")
-        || text.contains("[tsnet]")
+    } else if text.contains("[tsnet]")
         || text.contains("tskey-")
         || text.contains("login.tailscale.com/")
+        || (text.contains("[Tailscale]") && !is_safe_tailscale_diagnostic(text))
     {
         "[Tailscale] 组网详情已隐藏"
     } else {
@@ -363,12 +412,23 @@ mod tests {
         for line in [
             "[MITM] script: secret",
             "[Tailscale] https://login.example/secret",
+            "[Tailscale](TAILSCALE) to authenticate, visit: http://127.0.0.1:8080/register/mkey:secret",
+            "[Tailscale](TAILSCALE) login failed: dial https://control.example/secret",
+            "[Tailscale](TAILSCALE) arbitrary userlogf secret",
+            "[tsnet] raw line secret",
             "see https://login.tailscale.com/secret",
             "tskey-auth-secret",
         ] {
-            assert!(!public_text(line).contains("secret"));
+            assert!(!public_text(line).contains("secret"), "{line}");
         }
-        assert_eq!(public_text("started"), "started");
+        for safe in [
+            "started",
+            "[Tailscale] the route 192.168.9.0/24 of router is left out: it overlaps this device's own network 192.168.9.101/24",
+            "[Tailscale](TAILSCALE) state: Running",
+            "[Tailscale] start failed: library missing",
+        ] {
+            assert_eq!(public_text(safe), safe);
+        }
     }
     use crate::storage::Workspace;
     use serde_json::json;

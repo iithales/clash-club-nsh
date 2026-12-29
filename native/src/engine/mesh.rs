@@ -46,6 +46,28 @@ impl Peer {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedRoute {
+    pub route: String,
+    pub peer_name: String,
+    pub local_link: String,
+}
+
+impl SkippedRoute {
+    fn parse(v: &Value) -> Option<Self> {
+        let route = label(string(v, "route"));
+        let local_link = label(string(v, "localLink"));
+        if route.is_empty() || local_link.is_empty() {
+            return None;
+        }
+        Some(Self {
+            route,
+            peer_name: label(string(v, "peerName")),
+            local_link,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub state: String,
@@ -55,6 +77,7 @@ pub struct Status {
     pub has_exit: bool,
     pub count: usize,
     pub peers: Arc<[Peer]>,
+    pub skipped_routes: Arc<[SkippedRoute]>,
 }
 
 fn label(value: &str) -> String {
@@ -81,6 +104,19 @@ impl Status {
                 .filter_map(|p| Peer::parse(p, exit))
                 .take(4096)
                 .collect(),
+            skipped_routes: array(v, "skippedRoutes")
+                .iter()
+                .filter_map(SkippedRoute::parse)
+                .take(256)
+                .collect(),
+        }
+    }
+    pub fn summary(&self) -> String {
+        let base = self.description();
+        if self.state == "running" && !self.skipped_routes.is_empty() {
+            format!("{base} · {} 条子网与本地重叠", self.skipped_routes.len())
+        } else {
+            base.to_owned()
         }
     }
     pub fn description(&self) -> &'static str {
@@ -305,6 +341,26 @@ mod tests {
         assert!(login_url("https://192.0.2.1:33425/a/private", &control).is_none());
         assert!(parse_login_url("http://192.0.2.1:40183/a/private").is_some());
         assert!(parse_login_url("file:///secret").is_none());
+    }
+
+    #[test]
+    fn skipped_routes_parse_and_update_summary() {
+        let running = Status::parse(&json!({
+            "state": "running",
+            "skippedRoutes": [
+                {"route": "192.168.9.0/24", "peerId": "r", "peerName": "router", "localLink": "192.168.9.101/24"},
+                {"route": "", "localLink": "192.168.9.101/24"}
+            ]
+        }));
+        assert_eq!(running.skipped_routes.len(), 1);
+        assert_eq!(running.skipped_routes[0].route, "192.168.9.0/24");
+        assert_eq!(running.skipped_routes[0].peer_name, "router");
+        assert_eq!(running.skipped_routes[0].local_link, "192.168.9.101/24");
+        assert_eq!(running.summary(), "已连接 · 1 条子网与本地重叠");
+
+        let legacy = Status::parse(&json!({"state": "running"}));
+        assert!(legacy.skipped_routes.is_empty());
+        assert_eq!(legacy.summary(), "已连接");
     }
 
     #[test]
