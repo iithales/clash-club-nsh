@@ -166,20 +166,133 @@ pub(super) fn cleanup(data: &Path) {
 }
 
 #[cfg(target_os = "macos")]
-fn current_team_id() -> Option<String> {
-    let exe = env::current_exe().ok()?.canonicalize().ok()?;
-    let bundle = exe.ancestors().nth(3)?;
+#[derive(Debug, PartialEq, Eq)]
+struct BundleSignature {
+    identifier: Option<String>,
+    team_id: Option<String>,
+    is_developer_id: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn parse_bundle_signature(stderr: &str) -> BundleSignature {
+    let mut identifier = None;
+    let mut team_id = None;
+    let mut is_developer_id = false;
+    for line in stderr.lines() {
+        if let Some(id) = line.strip_prefix("Identifier=") {
+            let id = id.trim();
+            if !id.is_empty() {
+                identifier = Some(id.to_owned());
+            }
+        } else if let Some(team) = line.strip_prefix("TeamIdentifier=") {
+            let team = team.trim();
+            if !team.is_empty() && team != "not set" {
+                team_id = Some(team.to_owned());
+            }
+        } else if let Some(auth) = line.strip_prefix("Authority=")
+            && auth.trim().starts_with("Developer ID Application:")
+        {
+            is_developer_id = true;
+        }
+    }
+    BundleSignature {
+        identifier,
+        team_id,
+        is_developer_id,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_signature(bundle: &Path) -> Option<BundleSignature> {
     let output = std::process::Command::new("/usr/bin/codesign")
-        .args(["-dv"])
+        .args(["-dvv"])
         .arg(bundle)
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&output.stderr);
-    text.lines()
-        .find_map(|line| line.strip_prefix("TeamIdentifier="))
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && *id != "not set")
-        .map(str::to_owned)
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_bundle_signature(&String::from_utf8_lossy(
+        &output.stderr,
+    )))
+}
+
+#[cfg(target_os = "macos")]
+fn current_bundle_signature() -> Option<BundleSignature> {
+    let exe = env::current_exe().ok()?.canonicalize().ok()?;
+    let bundle = exe.ancestors().nth(3)?;
+    bundle_signature(bundle)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_expanded_pkg(path: &Path, expected_team: Option<&str>) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let expanded = tmp.path().join("expanded");
+    let status = std::process::Command::new("/usr/sbin/pkgutil")
+        .arg("--expand-full")
+        .arg(path)
+        .arg(&expanded)
+        .status()?;
+    ensure!(status.success(), "macOS 安装包解包校验失败");
+    let component = expanded.join("ClashClub.pkg");
+    let app = component.join("Payload/Clash Club.app");
+    ensure!(
+        app.symlink_metadata().is_ok_and(|m| m.is_dir()),
+        "macOS 安装包缺少 Clash Club.app"
+    );
+    let verify_app = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&app)
+        .status()?;
+    ensure!(
+        verify_app.success(),
+        "macOS 安装包内应用代码签名校验失败，请从发布页手动核对"
+    );
+    let sig = bundle_signature(&app).context("无法读取安装包内应用签名信息")?;
+    ensure!(
+        sig.identifier.as_deref() == Some("org.clash.club"),
+        "安装包内应用标识不匹配，请从发布页手动核对"
+    );
+    if let Some(team) = expected_team {
+        ensure!(
+            sig.team_id.as_deref() == Some(team),
+            "安装包内应用签名团队与当前应用不一致，请从发布页手动核对"
+        );
+    }
+    let scripts = component.join("Scripts");
+    for script in ["preinstall", "postinstall"] {
+        let file = scripts.join(script);
+        if file.symlink_metadata().is_ok() {
+            ensure!(
+                file.symlink_metadata().is_ok_and(|m| m.is_file()),
+                "macOS 安装包脚本格式异常"
+            );
+        }
+    }
+    let daemon = scripts.join("org.clash.club.network");
+    if daemon.symlink_metadata().is_ok() {
+        ensure!(
+            daemon.symlink_metadata().is_ok_and(|m| m.is_file()),
+            "macOS 安装包内网络服务格式异常"
+        );
+        let verify_daemon = std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(&daemon)
+            .status()?;
+        ensure!(verify_daemon.success(), "安装包内网络服务签名校验失败");
+        let daemon_sig = bundle_signature(&daemon).context("无法读取安装包内网络服务签名")?;
+        ensure!(
+            daemon_sig.identifier.as_deref() == Some("org.clash.club.network"),
+            "安装包内网络服务标识不匹配"
+        );
+        if let Some(team) = expected_team {
+            ensure!(
+                daemon_sig.team_id.as_deref() == Some(team),
+                "安装包内网络服务签名团队与当前应用不一致"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -192,26 +305,33 @@ pub(super) struct Staged {
 impl Staged {
     pub(super) fn prepare(path: tempfile::TempPath) -> Result<Self> {
         let metadata = path.symlink_metadata()?;
-        ensure!(
-            metadata.is_file()
-                && std::process::Command::new("/usr/sbin/spctl")
-                    .args(["--assess", "--type", "install"])
+        ensure!(metadata.is_file(), "下载的安装包无效");
+        let current = current_bundle_signature();
+        let team = current.as_ref().and_then(|s| s.team_id.as_deref());
+        let spctl_ok = std::process::Command::new("/usr/sbin/spctl")
+            .args(["--assess", "--type", "install"])
+            .arg(&path)
+            .status()?
+            .success();
+        if spctl_ok {
+            if let Some(team) = team {
+                let output = std::process::Command::new("/usr/sbin/pkgutil")
+                    .arg("--check-signature")
                     .arg(&path)
-                    .status()?
-                    .success(),
+                    .output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                ensure!(
+                    output.status.success() && stdout.contains(&format!("({team})")),
+                    "安装包签名发布者与当前应用不一致，请从发布页手动核对"
+                );
+            }
+            return Ok(Self { path, metadata });
+        }
+        ensure!(
+            !current.as_ref().is_some_and(|s| s.is_developer_id),
             "macOS 未通过安装包安全检查，请从发布页核对来源和签名"
         );
-        if let Some(team) = current_team_id() {
-            let output = std::process::Command::new("/usr/sbin/pkgutil")
-                .arg("--check-signature")
-                .arg(&path)
-                .output()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            ensure!(
-                output.status.success() && stdout.contains(&format!("({team})")),
-                "安装包签名发布者与当前应用不一致，请从发布页手动核对"
-            );
-        }
+        verify_expanded_pkg(&path, team)?;
         Ok(Self { path, metadata })
     }
 
@@ -303,6 +423,64 @@ mod tests {
         staged.validate()?;
         fs::write(&staged.path, b"changed")?;
         assert!(staged.validate().is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parse_bundle_signature_distinguishes_developer_id_personal_and_adhoc() {
+        let dev_id = parse_bundle_signature(
+            "Identifier=org.clash.club\n\
+             Authority=Developer ID Application: Example Corp (ABCDE12345)\n\
+             TeamIdentifier=ABCDE12345\n",
+        );
+        assert_eq!(
+            dev_id,
+            BundleSignature {
+                identifier: Some("org.clash.club".into()),
+                team_id: Some("ABCDE12345".into()),
+                is_developer_id: true,
+            }
+        );
+
+        let personal = parse_bundle_signature(
+            "Identifier=org.clash.club\n\
+             Authority=Apple Development: dev@example.com (12345ABCDE)\n\
+             TeamIdentifier=XYY33Y8L79\n",
+        );
+        assert_eq!(
+            personal,
+            BundleSignature {
+                identifier: Some("org.clash.club".into()),
+                team_id: Some("XYY33Y8L79".into()),
+                is_developer_id: false,
+            }
+        );
+
+        let adhoc = parse_bundle_signature(
+            "Identifier=org.clash.club\n\
+             Signature=adhoc\n\
+             TeamIdentifier=not set\n",
+        );
+        assert_eq!(
+            adhoc,
+            BundleSignature {
+                identifier: Some("org.clash.club".into()),
+                team_id: None,
+                is_developer_id: false,
+            }
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verify_expanded_pkg_rejects_invalid_archive() -> Result<()> {
+        let path = tempfile::Builder::new()
+            .suffix(".pkg")
+            .tempfile()?
+            .into_temp_path();
+        fs::write(&path, b"not-a-pkg")?;
+        assert!(verify_expanded_pkg(&path, Some("XYY33Y8L79")).is_err());
         Ok(())
     }
 

@@ -1,0 +1,143 @@
+name: Resign Release Manifest
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to verify and re-sign (e.g. v4.4.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: resign-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  resign:
+    name: Verify assets and re-sign manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Nub and Node.js
+        uses: nubjs/setup-nub@8c7bade1432a9acf9a7ad169aa7288713d046161 # v0.6.2
+        with:
+          nub-version: '0.11.4'
+          node-version: 22
+          cache: false
+
+      - name: Verify release assets, re-sign manifest, and update release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid release tag: $TAG (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          ver="${TAG#v}"
+          commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq .sha)
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Unable to resolve commit SHA for tag $TAG" >&2
+            exit 1
+          fi
+
+          release_json=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+          mapfile -t uploaded < <(printf '%s' "$release_json" | jq -r '.assets[].name')
+
+          candidates=(
+            "clash-club-${ver}-windows-x86_64-setup.exe"
+            "clash-club-${ver}-windows-x86_64.zip"
+            "clash-club-${ver}-linux-x86_64.tar.gz"
+            "clash-club-${ver}-1-x86_64.pkg.tar.zst"
+            "clash-club-${ver}-macos-aarch64.pkg"
+            "clash-club-${ver}-macos-x86_64.pkg"
+          )
+
+          has_asset() {
+            local target="$1"
+            for name in "${uploaded[@]}"; do
+              if [ "$name" = "$target" ]; then
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          release_files=()
+          for file in "${candidates[@]}"; do
+            if has_asset "$file"; then
+              if ! has_asset "${file}.sha256"; then
+                echo "Missing checksum file ${file}.sha256 for ${file}" >&2
+                exit 1
+              fi
+              release_files+=("$file")
+            fi
+          done
+
+          if [ "${#release_files[@]}" -eq 0 ]; then
+            echo "No known release packages found on ${TAG}" >&2
+            exit 1
+          fi
+
+          stage=$(mktemp -d "${RUNNER_TEMP}/resign.XXXXXX")
+          trap 'rm -rf "$stage"' EXIT
+
+          download_args=()
+          for file in "${release_files[@]}"; do
+            download_args+=(-p "$file" -p "${file}.sha256")
+          done
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$stage" "${download_args[@]}"
+
+          (
+            cd "$stage"
+            for file in "${release_files[@]}"; do
+              sha256sum -c "${file}.sha256"
+            done
+          )
+
+          node scripts/sign-release.mjs --sign \
+            --tag "$TAG" \
+            --commit "$commit" \
+            --pubkey native/release-signing.pub \
+            --dir "$stage" \
+            "${release_files[@]}"
+
+          node scripts/sign-release.mjs --verify \
+            --pubkey native/release-signing.pub \
+            --tag "$TAG" \
+            --commit "$commit" \
+            --dir "$stage"
+
+          gh release upload "$TAG" \
+            "${stage}/release-manifest.json" \
+            "${stage}/release-manifest.json.sig" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+          # Add macOS download links to release notes when macOS PKGs are present and not yet listed.
+          repo_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          body=$(printf '%s' "$release_json" | jq -r '.body // ""')
+          extra_lines=""
+          for arch_label in "aarch64:Apple Silicon" "x86_64:Intel"; do
+            arch="${arch_label%%:*}"
+            label="${arch_label#*:}"
+            pkg="clash-club-${ver}-macos-${arch}.pkg"
+            if has_asset "$pkg" && [[ "$body" != *"$pkg"* ]]; then
+              extra_lines+="- [下载 macOS (${label}) 安装包](${repo_url}/releases/download/${TAG}/${pkg})（本地签名构建，已纳入 Ed25519 发布清单）"$'\n'
+            fi
+          done
+          if [ -n "$extra_lines" ]; then
+            printf '%s%s\n' "$extra_lines" "$body" > "${stage}/notes.md"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "${stage}/notes.md"
+          fi

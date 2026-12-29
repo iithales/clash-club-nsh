@@ -134,6 +134,12 @@ fn asset_url(repo: &str, tag: &str, name: &str) -> String {
     format!("https://github.com/{repo}/releases/download/{tag}/{name}")
 }
 
+pub(super) enum AssetLookup {
+    Available(Asset),
+    NotFound,
+    Invalid(anyhow::Error),
+}
+
 /// The NSH release job publishes the exact output of sha256sum beside each
 /// package along with an Ed25519-signed `release-manifest.json`.
 pub(super) async fn published_asset(
@@ -141,7 +147,7 @@ pub(super) async fn published_asset(
     repo: &'static str,
     tag: &str,
     name: String,
-) -> Result<Asset> {
+) -> Result<AssetLookup> {
     let url = asset_url(repo, tag, &name);
     let manifest_url = asset_url(repo, tag, MANIFEST_NAME);
     let sig_url = asset_url(repo, tag, MANIFEST_SIG_NAME);
@@ -154,38 +160,49 @@ pub(super) async fn published_asset(
     )
     .map_err(|e| e.without_url())
     .context("无法读取发布文件，请检查网络")?;
-    ensure!(
-        head.status().is_success(),
-        "未找到当前系统的安装包，HTTP {}",
-        head.status()
-    );
-    let size = head
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse().ok())
-        .context("无法读取安装包大小")?;
-    let data = read_body(checksum, 1024)
-        .await
-        .context("无法获取 SHA-256 校验文件")?;
-    let manifest_bytes = read_body(manifest_resp, 64 * 1024)
-        .await
-        .context("无法获取发布签名清单")?;
-    let sig_bytes = read_body(sig_resp, 512)
-        .await
-        .context("无法获取发布清单签名")?;
-    let signed = verify_manifest(
-        &manifest_bytes,
-        &sig_bytes,
-        RELEASE_SIGNING_PUBKEY,
-        tag,
-        &name,
-    )?;
-    let asset = Asset::from_checksum(name, size, &data)?;
-    ensure!(
-        signed.size == asset.size && signed.sha256.eq_ignore_ascii_case(asset.checksum()?),
-        "安装包元信息与签名清单不一致"
-    );
-    Ok(asset)
+    if head.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(AssetLookup::NotFound);
+    }
+    if !head.status().is_success() {
+        return Ok(AssetLookup::Invalid(anyhow::anyhow!(
+            "无法读取当前系统的安装包，HTTP {}",
+            head.status()
+        )));
+    }
+    let verify = async {
+        let size = head
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse().ok())
+            .context("无法读取安装包大小")?;
+        let data = read_body(checksum, 1024)
+            .await
+            .context("无法获取 SHA-256 校验文件")?;
+        let manifest_bytes = read_body(manifest_resp, 64 * 1024)
+            .await
+            .context("无法获取发布签名清单")?;
+        let sig_bytes = read_body(sig_resp, 512)
+            .await
+            .context("无法获取发布清单签名")?;
+        let signed = verify_manifest(
+            &manifest_bytes,
+            &sig_bytes,
+            RELEASE_SIGNING_PUBKEY,
+            tag,
+            &name,
+        )?;
+        let asset = Asset::from_checksum(name, size, &data)?;
+        ensure!(
+            signed.size == asset.size && signed.sha256.eq_ignore_ascii_case(asset.checksum()?),
+            "安装包元信息与签名清单不一致"
+        );
+        Ok(asset)
+    }
+    .await;
+    Ok(match verify {
+        Ok(asset) => AssetLookup::Available(asset),
+        Err(err) => AssetLookup::Invalid(err),
+    })
 }
 
 // Callers match the exact release tag and filename. Never follow a download

@@ -439,10 +439,41 @@ test(
     const capSpec = readFileSync(privilege, 'utf8').match(/CAP_SPEC:\s*&str\s*=\s*"([^"]+)"/)?.[1]
     assert.ok(capSpec, 'CAP_SPEC must be declared in privilege.rs')
     const installScript = readFileSync(install, 'utf8')
-    assert.ok(
+    assert.equal(
       installScript.includes(capSpec),
+      true,
       `clash-club.install must apply ${capSpec} matching privilege.rs`
     )
     assert.doesNotMatch(installScript, /FlClash|systemctl/i)
   }
 )
+
+test('publish-macos validates local pkg and sha256 checksums', async (t) => {
+  const { parseArgs, resolveArch, verifyLocalPkg } = await import('../../scripts/publish-macos.mjs')
+  assert.equal(resolveArch('arm64'), 'aarch64')
+  assert.equal(resolveArch('aarch64'), 'aarch64')
+  assert.equal(resolveArch('x64'), 'x86_64')
+  assert.equal(resolveArch('x86_64'), 'x86_64')
+  assert.equal(resolveArch('mips'), null)
+
+  const parsed = parseArgs(['v4.4.0', '--arch', 'arm64', '--no-wait'])
+  assert.equal(parsed.tag, 'v4.4.0')
+  assert.equal(parsed.arch, 'arm64')
+  assert.equal(parsed.wait, false)
+
+  const dir = mkdtempSync(join(tmpdir(), 'club-publish-macos-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const name = 'clash-club-4.4.0-macos-aarch64.pkg'
+  const pkgPath = join(dir, name)
+  const payload = Buffer.from('fixture-macos-pkg')
+  const sha = createHash('sha256').update(payload).digest('hex')
+  writeFileSync(pkgPath, payload)
+  writeFileSync(pkgPath + '.sha256', `${sha}  ${name}\n`)
+
+  const verified = await verifyLocalPkg(dir, 'v4.4.0', 'aarch64')
+  assert.equal(verified.name, name)
+  assert.equal(verified.sha256, sha)
+
+  writeFileSync(pkgPath + '.sha256', `${'0'.repeat(64)}  ${name}\n`)
+  await assert.rejects(() => verifyLocalPkg(dir, 'v4.4.0', 'aarch64'), /SHA-256 mismatch/)
+})

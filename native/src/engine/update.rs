@@ -4,7 +4,7 @@ mod package;
 
 use super::{
     events::Event,
-    github::{self, Asset},
+    github::{self, Asset, AssetLookup},
 };
 use anyhow::{Context, Result, ensure};
 use package::Ready;
@@ -156,11 +156,20 @@ async fn check(data: PathBuf, proxy_port: Option<u16>) -> Result<Outcome> {
     let name = archive(&version, env::consts::OS, env::consts::ARCH);
     Ok(
         match github::published_asset(&client, REPO, &tag, name).await {
-            Ok(asset) => Outcome::Available(Offer { tag, asset, notes }),
-            Err(_) => Outcome::Manual(
+            Ok(AssetLookup::Available(asset)) => Outcome::Available(Offer { tag, asset, notes }),
+            Ok(AssetLookup::NotFound) => Outcome::Manual(
                 tag,
                 format!(
                     "当前平台（{}/{}）暂无预编译安装包，可查看更新说明或前往 GitHub 拉取源码自行编译。",
+                    env::consts::OS,
+                    env::consts::ARCH
+                ),
+                notes,
+            ),
+            Ok(AssetLookup::Invalid(err)) | Err(err) => Outcome::Manual(
+                tag,
+                format!(
+                    "当前平台（{}/{}）的安装包未通过发布校验（{err}），请前往 GitHub 发布页核对或手动下载。",
                     env::consts::OS,
                     env::consts::ARCH
                 ),
