@@ -498,13 +498,17 @@ fn tile(s: State, plugin: &Plugin, library: &Store, example: Option<Example>) ->
                 muted(),
                 move || {
                     let store = s.themes.library.get_untracked();
-                    s.confirm(
+                    let fallback = store.classic().name.clone();
+                    s.confirm_destructive(
                         format!("移除「{name}」"),
                         if selected {
-                            "将恢复经典主题。原始 JS 文件不受影响。"
+                            format!(
+                                "移除后将切回「{fallback}」主题，并清除该主题的个性化偏好。原始 JS 文件不受影响。"
+                            )
                         } else {
-                            "只移除本地安装的主题，原始 JS 文件不受影响。"
+                            "只从应用内移除该主题及其个性化偏好，原始 JS 文件不受影响。".into()
                         },
+                        "移除主题",
                         Action::SaveThemes(Arc::new(store.remove(&id))),
                     );
                 },

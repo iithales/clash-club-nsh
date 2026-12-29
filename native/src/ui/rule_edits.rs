@@ -1050,7 +1050,9 @@ pub(super) fn panel(s: State, book: Arc<Book>, global: bool) -> View {
                     })
                 },
             ))
-            .child(forms::submit(s, "保存", move || editor.save())),
+            .child(forms::submit(s, "保存规则覆写", move || {
+                editor.save()
+            })),
         body,
     )
 }

@@ -363,9 +363,10 @@ fn filter_rule_row(
         )
         .child(
             button("删除", move || {
-                s.confirm(
+                s.confirm_destructive(
                     format!("删除「{name_del}」"),
-                    "删除后该定时筛选代理组及其本地筛选状态将被移除。",
+                    "将永久删除该定时筛选代理组及其本地筛选缓存，无法撤销。",
+                    "删除筛选组",
                     Action::filter_group(FilterGroupAction::Remove(id_del.clone())),
                 );
             })
@@ -561,9 +562,10 @@ fn override_plugin_row(s: State, plugin: OverridePlugin) -> View {
         )
         .child(
             button("删除", move || {
-                s.confirm(
+                s.confirm_destructive(
                     format!("删除「{name_del}」"),
-                    "删除后该自定义覆写插件将不再参与订阅配置编译。",
+                    "将删除应用内保存的覆写插件并触发配置重载，无法撤销。外部原始 .js 文件不受影响。",
+                    "删除覆写插件",
                     Action::Plugin(PluginAction::RemoveOverridePlugin(id_remove.clone())),
                 );
             })
@@ -667,9 +669,29 @@ pub(super) fn plugins_tab(s: State) -> View {
             .gap(px(2.))
             .child(secondary("自定义覆写插件").text_size(px(12.)).mb(px(4.)));
         if items.is_empty() {
+            let show_api = signal(false);
             custom_card = custom_card.child(
-                secondary("尚未导入自定义覆写插件。脚本需调用 defineOverridePlugin({ id, name, description, stage: 'pre' | 'post', apply(config, ctx) { return config; } })，可在同步沙盒中通过 ctx.probe.filter(...) 编排动态代理组，并在「覆写」页统一启停与调整作用域。")
-                    .py(px(8.)),
+                view()
+                    .py(px(8.))
+                    .gap(px(6.))
+                    .child(secondary(
+                        "尚未导入自定义覆写插件。可导入或拖入 .js 脚本，利用节点探测缓存动态编排代理组，并在「覆写」页统一启停与调整作用域。",
+                    ))
+                    .child(row().child(disclosure(
+                        "脚本接口格式参考",
+                        move || show_api.get(),
+                        move || show_api.update(|v| *v = !*v),
+                    )))
+                    .child(when(
+                        move || show_api.get(),
+                        || {
+                            secondary(
+                                "defineOverridePlugin({ id, name, description, stage: 'pre' | 'post', apply(config, ctx) { return config; } })",
+                            )
+                            .font_family("monospace")
+                            .text_size(px(11.5))
+                        },
+                    )),
             );
         } else {
             for (idx, plugin) in items.into_iter().enumerate() {
@@ -1233,14 +1255,14 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
     let header_actions = row()
         .gap(px(8.))
         .child(
-            button("保存并筛选", move || {
+            button("保存并立即筛选", move || {
                 if let Some(rule) = build_save_run() {
                     s.send(Action::filter_group(FilterGroupAction::SaveAndRun(rule)));
                 }
             })
             .disabled(move || s.saving() || s.busy.get()),
         )
-        .child(forms::submit(s, "保存", move || {
+        .child(forms::submit(s, "保存筛选组", move || {
             if let Some(rule) = build_save() {
                 s.send(Action::filter_group(FilterGroupAction::Save(rule)));
             }

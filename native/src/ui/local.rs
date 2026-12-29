@@ -193,18 +193,21 @@ impl Browser {
         let data = self.data.get();
         let value = &data.entries[i];
         let name = value.as_str().unwrap_or_else(|| string(value, "name"));
+        let kind = data.target.section.label();
         view()
             .flex_1()
             .gap_3()
             .child(
                 self.title(
-                    format!("删除{}", data.target.section.label()),
-                    destructive("确认删除", move || self.send(Operation::Remove(i)))
-                        .disabled(move || self.state.busy.get()),
+                    format!("删除{kind}"),
+                    destructive(format!("删除{kind}"), move || {
+                        self.send(Operation::Remove(i))
+                    })
+                    .disabled(move || self.state.busy.get()),
                 ),
             )
             .child(card().child(label(name.to_owned())).child(secondary(
-                "将从本地订阅中移除此条目。仍有引用的节点或代理组无法删除。",
+                "将从本地订阅中永久移除此条目，无法撤销。仍有引用的节点或代理组无法删除。",
             )))
     }
 
@@ -332,12 +335,17 @@ impl Browser {
                 ));
         }
         let verb = if i.is_some() { "编辑" } else { "添加" };
+        let save_label = match section {
+            Section::Nodes => "保存节点",
+            Section::Groups => "保存代理组",
+            Section::Rules => "保存规则",
+        };
         view()
             .flex_1()
             .gap_3()
             .child(self.title(
                 format!("{verb}{}", section.label()),
-                forms::submit(self.state, "保存条目", save),
+                forms::submit(self.state, save_label, save),
             ))
             .child(scrolled(body))
     }

@@ -1316,7 +1316,8 @@ fn proxy_progress_keeps_routes_browsable_and_ignores_stale_tickets() -> Result<(
     app.wait_for("就绪")?;
     app.wait_for("Example A")?;
     assert!(app.screen().press_target("Example A")?.is_none());
-    assert!(app.screen().press_target("就绪")?.is_some());
+    assert!(app.screen().press_target("就绪")?.is_none());
+    assert!(app.screen().press_target("label:重启内核")?.is_some());
     app.press(toggle)?;
     app.wait_for("启用端口")?;
     let route = "label:查看全部节点";
@@ -1496,10 +1497,10 @@ fn ready_update_waits_for_confirmation_and_can_be_dismissed() -> Result<(), Stri
     } else {
         app.press("安装并重启")?;
         app.wait_for("安装 v3.1.0 并重启")?;
-        app.wait_for("确认安装并重启")?;
+        app.wait_for("role:alertdialog >> label:安装并重启")?;
         DesktopCommand::Restart
     };
-    app.press("返回")?;
+    app.press("取消")?;
     app.wait_for("丢弃更新")?;
     let exit = nsh_core::Command::Desktop(Box::new(command));
     assert!(!app.screen().sent(&exit));
@@ -1639,7 +1640,7 @@ fn purity_checks_cache_filter_and_keep_unmeasured_cards_clean() -> Result<(), St
     // Progressive disclosure: unmeasured cards do not show a permanent purity button.
     assert!(!app.shows(badge_a));
     app.press("label:节点纯净度")?;
-    app.press("label:检测全部")?;
+    app.press("label:检测全部 3 个节点")?;
     app.wait_for(badge_a)?;
     app.wait_for("96")?;
     app.wait_for("25")?;
@@ -1647,7 +1648,7 @@ fn purity_checks_cache_filter_and_keep_unmeasured_cards_clean() -> Result<(), St
     app.wait_for("纯净度 96 / 100   ·   风险 4% 极度纯净")?;
     app.press_key("Escape")?;
     app.press("label:节点纯净度")?;
-    app.press("label:检测全部")?;
+    app.press("label:检测全部 3 个节点")?;
     app.wait_for("全部节点已有近期结果，可点击分数重新检测")?;
     app.press("label:节点显示设置")?;
     app.press("仅显示纯净节点（≥ 76）")?;
@@ -1777,7 +1778,7 @@ fn proxy_grid_can_expand_search_locate_and_show_hidden() -> Result<(), String> {
 }
 
 #[test]
-fn main_window_error_disappears_after_five_seconds() -> Result<(), String> {
+fn main_window_error_persists_until_dismissed_and_supports_copy() -> Result<(), String> {
     let mut config = EngineConfig::new(Root::of::<RunningFixture>());
     config.environment.os = nsh_core::platform::Os::MacOs;
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
@@ -1790,7 +1791,15 @@ fn main_window_error_disappears_after_five_seconds() -> Result<(), String> {
     app.press("label:系统代理开关")?;
     app.run_for(Duration::from_secs(4))?;
     assert!(app.shows("后台服务没有启动"));
-    app.run_for(Duration::from_millis(1200))?;
+    // Errors stay visible beyond 5 seconds so users never miss diagnostics.
+    app.run_for(Duration::from_secs(3))?;
+    assert!(app.shows("后台服务没有启动"));
+    let copy = app
+        .screen()
+        .layout("label:复制错误信息")?
+        .expect("copy error button should be rendered");
+    assert!(!copy.clipped && !copy.hidden, "{copy:?}");
+    app.press("label:关闭")?;
     assert!(!app.shows("后台服务没有启动"));
     Ok(())
 }
@@ -1861,8 +1870,8 @@ fn connection_controls_share_the_title_row() -> Result<(), String> {
         let input = app.screen().layout("label:筛选")?.unwrap().bounds;
         assert!(input.size.width.0 >= 52., "{width}: {input:?}");
         app.press("label:关闭全部")?;
-        app.wait_for("关闭所有连接")?;
-        app.press("返回")?;
+        app.wait_for("关闭全部 5000 条连接")?;
+        app.press("取消")?;
         app.wait_for("5000 条连接")?;
     }
     Ok(())
@@ -1875,20 +1884,21 @@ fn connection_owners_combine_with_search_and_split_helpers() -> Result<(), Strin
     app.press("连接")?;
     app.wait_for("5000 条连接")?;
     app.press("label:筛选 · Browser")?;
-    app.wait_for("2 条连接")?;
+    app.wait_for("显示 2 / 共 5000 条")?;
+    app.wait_for("label:关闭全部 5000 条")?;
     for name in ["label:筛选 · Browser", "site-2.invalid:443"] {
         assert!(!app.screen().layout(name)?.unwrap().clipped, "{name}");
     }
     app.type_text("label:筛选", "site-1.")?;
-    app.wait_for("1 条连接")?;
+    app.wait_for("显示 1 / 共 5000 条")?;
     app.wait_for("site-1.invalid:443")?;
     assert!(!app.screen().layout("label:关闭连接")?.unwrap().clipped);
     app.press("清除")?;
-    app.wait_for("2 条连接")?;
+    app.wait_for("显示 2 / 共 5000 条")?;
     app.press("label:进程")?;
     app.wait_for("5000 条连接")?;
     app.press("label:筛选 · Browser Helper")?;
-    app.wait_for("1 条连接")?;
+    app.wait_for("显示 1 / 共 5000 条")?;
     app.wait_for("site-2.invalid:443")?;
     app.press("label:筛选 · 未知进程")?;
     app.wait_for("site-0.invalid:443")?;
@@ -1913,7 +1923,7 @@ fn native_lists_filter_pause_and_clear() -> Result<(), String> {
     app.press("暂停")?;
     app.wait_for("继续")?;
     app.type_text("label:筛选", "site-1782.")?;
-    app.wait_for("1 条连接")?;
+    app.wait_for("显示 1 / 共 5000 条")?;
     app.wait_for("site-1782.invalid:443")?;
     app.press("清除")?;
     app.wait_for("5000 条连接")?;
@@ -1921,8 +1931,8 @@ fn native_lists_filter_pause_and_clear() -> Result<(), String> {
     app.wait_for("offline.invalid")?;
     app.wait_for("已关闭")?;
     app.press("规则集工具")?;
-    app.wait_for("MRS 导出文本")?;
-    app.press("返回")?;
+    app.wait_for("将 MRS 导出为文本")?;
+    app.press("关闭")?;
     app.press("外部资源")?;
     app.wait_for("LocalProvider")?;
     app.wait_for("更新")?;
@@ -1931,13 +1941,13 @@ fn native_lists_filter_pause_and_clear() -> Result<(), String> {
     app.wait_for("载入本地文件")?;
     app.press("恢复上一份")?;
     app.wait_for("恢复集合内容")?;
-    app.press("返回")?;
+    app.press("取消")?;
     app.press("清除")?;
     app.press("管理订阅")?;
     app.wait_for("新建聚合")?;
     app.press("日志")?;
     app.wait_for("Offline log entry")?;
-    app.press("清空")?;
+    app.press("清空列表")?;
     app.wait_for("暂无日志")?;
     Ok(())
 }
@@ -2020,7 +2030,7 @@ fn details_and_page_changes_keep_per_page_context() -> Result<(), String> {
     app.type_text("label:筛选", "Inline")?;
     app.wait_for_gone("LocalProvider", Duration::from_secs(1))?;
     app.press("连接")?;
-    app.wait_for("1 条连接")?;
+    app.wait_for("显示 1 / 共 5000 条")?;
     assert_eq!(
         app.screen().input_field_text("label:筛选")?,
         Some("site-1782.")
@@ -2109,7 +2119,7 @@ fn connection_rule_edits_prepend_selected_match_to_scope() -> Result<(), String>
     );
     app.wait_for("5000 条连接")?;
     app.type_text("label:筛选", "site-1.invalid")?;
-    app.wait_for("1 条连接")?;
+    app.wait_for("显示 1 / 共 5000 条")?;
     app.press("label:查看连接详情")?;
     app.press("label:添加前置规则")?;
     app.wait_for("role:dialog[添加前置规则]")?;
@@ -2162,7 +2172,7 @@ fn windows_shortcuts_target_the_current_page_and_respect_dialogs() -> Result<(),
     app.type_text("label:搜索命令", "logs")?;
     app.press_key("enter")?;
     app.wait_for("Offline log entry")?;
-    app.press("清空")?;
+    app.press("清空列表")?;
     app.wait_for("暂无日志")?;
     app.press_key("ctrl+f")?;
     app.press_key("ctrl+z")?;
@@ -2341,7 +2351,7 @@ fn late_download_does_not_dismiss_a_new_draft_and_log_undo_keeps_new_data() -> R
     app.press("关闭弹窗")?;
     app.press("日志")?;
     app.wait_for("Offline log entry")?;
-    app.press("清空")?;
+    app.press("清空列表")?;
     app.press_key("f9")?;
     app.wait_for("New log entry")?;
     app.press_key("mod+z")?;
@@ -2598,10 +2608,11 @@ fn sunset_preview_keeps_navigation_and_services_in_view() -> Result<(), String> 
         app.wait_for("label:查看 Gemini 服务状态")?;
         assert!(app.shows("运行中") && app.shows("Example A"));
         assert!(app.screen().press_target("Example A")?.is_none());
-        assert!(app.screen().press_target("运行中")?.is_some());
-        app.press("运行中")?;
-        app.wait_for("将重新启动内核并中断当前连接，确定要重启吗？")?;
-        app.press("返回")?;
+        assert!(app.screen().press_target("运行中")?.is_none());
+        assert!(app.screen().press_target("label:重启内核")?.is_some());
+        app.press("label:重启内核")?;
+        app.wait_for("重启期间会中断当前所有网络连接，约数秒后自动恢复。")?;
+        app.press("取消")?;
         app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
         assert!(app.shows("服务状态") && !app.screen().enabled("label:重新检测服务")?);
         assert!(!app.shows("Offline") && !app.shows("本地配置"));
@@ -2874,7 +2885,8 @@ fn traffic_cards_only_count_the_current_core_session() -> Result<(), String> {
     app.press_key("f9")?;
     app.wait_for("本次累计 1.0 KiB")?;
     app.press_key("f7")?;
-    app.wait_for("本次累计 —")?;
+    app.wait_for("内核未运行")?;
+    app.wait_for("label:启动内核")?;
     app.press_key("f8")?;
     app.wait_for("本次累计 0 B")?;
     assert_eq!(app.screen().count("本次累计 0 B")?, 2);
@@ -3017,7 +3029,7 @@ fn hovering_controls_does_not_add_floating_text() -> Result<(), String> {
     config.clock = nsh_core::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let mut app = Headless::start(config).unwrap();
     app.wait_for("🇯🇵 日本 · 东京")?;
-    app.wait_for("10% 极度纯净")?;
+    app.wait_for("风险 10% 极度纯净")?;
     app.pause_clock()?;
     app.run_for(Duration::from_secs(1))?;
     let before = app
@@ -3059,7 +3071,7 @@ fn sunset_shows_per_service_flags_addresses_and_refreshes_shared_results() -> Re
     app.wait_for(first)?;
     assert!(!app.shows("Offline") && !app.shows("本地配置"));
     app.wait_for("🇯🇵 日本 · 东京")?;
-    app.wait_for("10% 极度纯净")?;
+    app.wait_for("风险 10% 极度纯净")?;
     app.wait_for("🇸🇬  203.0.113.32")?;
     app.wait_for("🇭🇰  192.0.2.90")?;
     for (width, height) in [(892., 600.), (1050., 600.), (1120., 740.), (1586., 992.)] {
@@ -3077,7 +3089,7 @@ fn sunset_shows_per_service_flags_addresses_and_refreshes_shared_results() -> Re
         let up = app.screen().layout("label:上传速率")?.unwrap();
         let exit = app.screen().layout("label:查看全部节点")?.unwrap().bounds;
         let icon = app.screen().layout("id:exit-switch-icon")?.unwrap().bounds;
-        let badge = app.screen().layout("10% 极度纯净")?.unwrap().bounds;
+        let badge = app.screen().layout("风险 10% 极度纯净")?.unwrap().bounds;
         let detail = app.screen().layout("商业网络 · 192.0.2.8")?.unwrap().bounds;
         assert!(icon.size.width.0 >= 20.);
         assert!(icon.origin.x.0 + icon.size.width.0 + 12. <= exit.origin.x.0 + exit.size.width.0);
@@ -3152,7 +3164,7 @@ fn sunset_shows_per_service_flags_addresses_and_refreshes_shared_results() -> Re
             "label:查看全部节点",
             "🇯🇵 日本 · 东京",
             "商业网络 · 192.0.2.8",
-            "10% 极度纯净",
+            "风险 10% 极度纯净",
             "Example A",
             first,
         ] {
@@ -3180,7 +3192,7 @@ fn sunset_shows_per_service_flags_addresses_and_refreshes_shared_results() -> Re
     let long_name = "🇯🇵 日本 · 东京 · Chiyoda City, Marunouchi";
     app.wait_for(long_name)?;
     let location = app.screen().layout(long_name)?.unwrap().bounds;
-    let badge = app.screen().layout("10% 极度纯净")?.unwrap().bounds;
+    let badge = app.screen().layout("风险 10% 极度纯净")?.unwrap().bounds;
     let icon = app.screen().layout("id:exit-switch-icon")?.unwrap().bounds;
     assert!(
         location.size.width.0 > 0.
@@ -3300,7 +3312,7 @@ fn service_layout_follows_visible_cards_and_reuses_cached_probes() -> Result<(),
         740.,
     );
     app.wait_for("台湾")?;
-    app.wait_for("0% 极度纯净")?;
+    app.wait_for("风险 0% 极度纯净")?;
     app.wait_for("192.0.2.2")?;
     let flag = "label:台湾旗";
     let item = app.screen().layout(flag)?.unwrap();
@@ -3353,7 +3365,7 @@ fn service_layout_follows_visible_cards_and_reuses_cached_probes() -> Result<(),
     app.wait_for("label:查看 Google 服务状态")?;
     assert!(!app.shows("label:查看 Netflix 服务状态"));
     app.press("label:重新检测服务")?;
-    app.wait_for("1% 极度纯净")?;
+    app.wait_for("风险 1% 极度纯净")?;
     Ok(())
 }
 
@@ -3447,13 +3459,14 @@ fn mesh_unknown_presence_keeps_ping_and_exit_confirmation_available() -> Result<
     assert!(app.screen().enabled("探测延迟")?);
     app.press("设为出口")?;
     app.wait_for("切换组网出口")?;
-    app.press("label:返回 >> nth=0")?;
+    app.wait_for("label:切换出口")?;
+    app.press("label:取消 >> nth=0")?;
     app.wait_for("探测延迟")?;
     app.press("label:返回Tailscale 组网")?;
     app.wait_for("已连接")?;
     app.press("label:退出登录")?;
     app.wait_for("退出 Tailscale 登录")?;
-    app.press("label:返回 >> nth=0")?;
+    app.press("label:取消 >> nth=0")?;
     app.press("label:返回应用设置")?;
     app.wait_for("打开主题商店")?;
     Ok(())
@@ -3573,7 +3586,7 @@ fn mesh_enabling_requires_local_confirmation() -> Result<(), String> {
     }
     app.press("label:启用 Tailscale")?;
     app.wait_for("role:alertdialog")?;
-    app.press("label:返回 >> nth=0")?;
+    app.press("label:取消 >> nth=0")?;
     app.wait_for("label:返回应用设置")?;
     assert!(!app.shows("label:刷新组网状态"));
     Ok(())
@@ -3588,8 +3601,8 @@ fn https_diagnostic_actions_require_confirmation() -> Result<(), String> {
     for action in ["创建本机 CA", "本机签发自检"] {
         app.scroll("检查 MITM 配置", px(150.))?;
         app.press(action)?;
-        app.wait_for("label:返回 >> nth=0")?;
-        app.press("label:返回 >> nth=0")?;
+        app.wait_for("label:取消 >> nth=0")?;
+        app.press("label:取消 >> nth=0")?;
     }
     app.wait_for("查看模块状态")?;
     Ok(())
@@ -3605,7 +3618,8 @@ fn http_test_requires_a_valid_port_and_explicit_consent() -> Result<(), String> 
     app.type_text("label:本机 HTTP 服务端口", "8081")?;
     app.press("开始回环测试")?;
     app.wait_for("记录本机 HTTP 测试")?;
-    app.press("label:返回 >> nth=0")?;
+    app.wait_for("label:开始本机抓包")?;
+    app.press("label:取消 >> nth=0")?;
     app.wait_for("开始回环测试")?;
     Ok(())
 }
@@ -3663,22 +3677,22 @@ fn subscription_toolbar_opens_dialog_and_downloads_clipboard() -> Result<(), Str
     app.press("label:取消")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
     app.set_clipboard(Some("invalid".into()));
-    app.press("label:粘贴")?;
+    app.press("label:从剪贴板导入订阅")?;
     app.wait_for("请输入 HTTP 或 HTTPS 地址")?;
     app.set_clipboard(Some("https://first.example/sub".into()));
-    app.press("label:粘贴")?;
+    app.press("label:从剪贴板导入订阅")?;
     app.wait_for("下载配置失败。模拟下载失败")?;
-    app.press("label:粘贴")?;
+    app.press("label:从剪贴板导入订阅")?;
     app.wait_for("已下载并保存配置")?;
     app.press("label:添加订阅")?;
     app.wait_for("role:dialog[添加订阅]")?;
     app.press("label:关闭弹窗")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
     app.set_clipboard(None);
-    app.press("label:粘贴")?;
+    app.press("label:从剪贴板导入订阅")?;
     app.wait_for("剪贴板中没有订阅地址")?;
     app.set_clipboard(Some("  https://clipboard.example/sub  ".into()));
-    app.press("label:粘贴")?;
+    app.press("label:从剪贴板导入订阅")?;
     app.wait_for("已下载并保存配置")?;
     assert!(!app.shows("role:dialog[添加订阅]"));
     Ok(())
@@ -3751,7 +3765,11 @@ fn inactive_subscription_preview_and_test_stay_separate_from_activation() -> Res
         let title = app.screen().layout("text:订阅管理")?.unwrap().bounds;
         let aggregate = app.screen().layout("label:新建聚合")?.unwrap().bounds;
         let backup = app.screen().layout("label:导入与备份")?.unwrap().bounds;
-        let paste = app.screen().layout("label:粘贴")?.unwrap().bounds;
+        let paste = app
+            .screen()
+            .layout("label:从剪贴板导入订阅")?
+            .unwrap()
+            .bounds;
         let add = app.screen().layout("label:添加订阅")?.unwrap().bounds;
         let center_y = |bounds: Bounds<Points>| bounds.origin.y.0 + bounds.size.height.0 / 2.;
         for control in [aggregate, backup, paste] {
@@ -3800,7 +3818,7 @@ fn inactive_subscription_preview_and_test_stay_separate_from_activation() -> Res
         );
         app.press("label:订阅测速 Other endpoint")?;
         app.wait_for("24 ms")?;
-        app.press("全部测速")?;
+        app.press("测速全部 1 个")?;
         app.wait_for("24 ms")?;
         app.press("代理组")?;
         app.wait_for("代理组与节点")?;
@@ -4063,18 +4081,18 @@ fn mcp_connection_edits_preserve_permissions_only_for_the_same_token() -> Result
     let auto = "label:MCP 操作免确认";
     assert!(!app.screen().enabled(auto)?);
     app.press("label:允许 MCP 编辑和操作")?;
-    app.wait_for("label:允许本机操作")?;
-    app.press("label:允许本机操作")?;
+    app.wait_for("label:允许 MCP 写入")?;
+    app.press("label:允许 MCP 写入")?;
     app.wait_for_gone("role:alertdialog", Duration::from_secs(2))?;
     app.press(auto)?;
     app.wait_for("label:允许免确认写入")?;
     app.press("label:允许免确认写入")?;
     app.wait_for_gone("role:alertdialog", Duration::from_secs(2))?;
     app.press("label:连接设置")?;
-    app.wait_for("label:保存")?;
+    app.wait_for("label:保存连接设置")?;
     app.clear("label:MCP 端口")?;
     app.type_text("label:MCP 端口", "20001")?;
-    app.press("label:保存")?;
+    app.press("label:保存连接设置")?;
     app.wait_for("text:http://127.0.0.1:20001/mcp")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
     assert_eq!(
@@ -4083,12 +4101,12 @@ fn mcp_connection_edits_preserve_permissions_only_for_the_same_token() -> Result
     );
     app.press("label:连接设置")?;
     app.clear("label:访问令牌")?;
-    app.press("label:返回")?;
+    app.press("label:取消")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
     assert!(app.screen().enabled(auto)?);
     app.press("label:连接设置")?;
     app.clear("label:访问令牌")?;
-    app.press("label:保存")?;
+    app.press("label:保存连接设置")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
     assert!(!app.screen().enabled(auto)?);
     app.press("label:本机 MCP 服务")?;
@@ -4200,21 +4218,22 @@ fn mesh_can_edit_device_credentials_and_filter_profile_targets() -> Result<(), S
         900.,
     );
     app.wait_for("Tailscale 设置")?;
-    for (field, value, expected) in [
-        ("设备名称", "work-laptop", "work-laptop"),
-        ("TCP 端口", "8080,443,8080", "443, 8080"),
-        ("UDP 端口", "5353", "5353"),
+    for (field, save_label, value, expected) in [
+        ("设备名称", "保存设备名", "work-laptop", "work-laptop"),
+        ("TCP 端口", "保存 TCP 端口", "8080,443,8080", "443, 8080"),
+        ("UDP 端口", "保存 UDP 端口", "5353", "5353"),
         (
             "控制服务器",
+            "保存服务器",
             "https://local.invalid",
             "https://local.invalid",
         ),
-        ("认证密钥", "test-key", "••••••••"),
+        ("认证密钥", "保存密钥", "test-key", "••••••••"),
     ] {
         app.press(&format!("label:{field}"))?;
-        app.wait_for("label:保存")?;
+        app.wait_for(&format!("label:{save_label}"))?;
         app.type_text(&format!("label:{field}"), value)?;
-        app.press("label:保存")?;
+        app.press(&format!("label:{save_label}"))?;
         app.wait_for(&format!("text:{expected}"))?;
     }
     assert!(!app.shows("test-key"));
@@ -4227,7 +4246,7 @@ fn mesh_can_edit_device_credentials_and_filter_profile_targets() -> Result<(), S
     app.wait_for("Tokyo")?;
     assert!(!app.shows("Paris"));
     app.press("label:选择前置代理 Tokyo")?;
-    app.press("label:保存")?;
+    app.press("label:应用前置代理")?;
     app.wait_for_gone("label:搜索前置代理", Duration::from_secs(2))?;
     app.wait_for("Tokyo")?;
     Ok(())
@@ -4367,7 +4386,7 @@ fn rule_edits_manage_another_profile_and_both_scopes() -> Result<(), String> {
         "规则类型",
         "代理目标",
         "添加后置规则",
-        "保存",
+        "保存规则覆写",
         "搜索规则",
         "删除规则 2",
     ] {
@@ -4416,7 +4435,7 @@ fn rule_edits_manage_another_profile_and_both_scopes() -> Result<(), String> {
     app.press("label:绑定覆写")?;
     app.press("role:dialog[规则覆写] >> text:Custom")?;
     app.wait_for("规则绑定已修改")?;
-    app.press("label:保存")?;
+    app.press("label:保存规则覆写")?;
     app.wait_for_gone("role:dialog[规则覆写]", Duration::from_secs(2))?;
     Ok(())
 }
@@ -4445,7 +4464,7 @@ fn rule_edits_preserve_yaml_and_validate_from_overrides_and_rules() -> Result<()
     app.type_text(input, "rule-overrides:\n  prepend: [2]")?;
     app.press("label:图形编辑")?;
     app.wait_for("订阅规则：prepend 应为规则字符串列表")?;
-    app.press("label:保存")?;
+    app.press("label:保存规则覆写")?;
     app.wait_for("订阅规则：prepend 应为规则字符串列表")?;
     assert_eq!(
         app.screen().input_field_text(input)?,
@@ -4711,7 +4730,7 @@ fn custom_node_plugin_result_renders_both_exit_summary_and_custom_badges() -> Re
     );
     app.wait_for("AbuseIPDB 信誉报告 · Example A")?;
     app.wait_for("出口 IP   🇯🇵 日本 · 东京 · 住宅网络 · 198.51.100.42")?;
-    app.wait_for("8% 极度纯净")?;
+    app.wait_for("风险 8% 极度纯净")?;
     app.wait_for("滥用置信度 5%")?;
     app.wait_for("住宅 ISP")?;
     app.wait_for("Fixed Line ISP")?;
@@ -4968,8 +4987,8 @@ fn dns_page_discloses_kernel_params_and_resets_recommended_dns() -> Result<(), S
     app.press("label:使用内核 DNS 设置")?;
     app.wait_for("内核 DNS 覆写已生效")?;
     app.wait_for("内核 DNS 参数")?;
-    app.wait_for("label:恢复推荐默认")?;
-    app.press("label:恢复推荐默认")?;
+    app.wait_for("label:重置为推荐 DNS")?;
+    app.press("label:重置为推荐 DNS")?;
     app.settle();
     assert!(*RESET_CALLED.lock().unwrap());
     Ok(())
@@ -5061,7 +5080,7 @@ fn subscription_page_configures_multi_ua_and_protocol_priority() -> Result<(), S
     app.press("label:常用多协议组合")?;
     app.press("label:推荐顺序")?;
     app.wait_for("1. AnyTLS")?;
-    app.press("label:保存并重新拉取")?;
+    app.press("label:保存并立即拉取")?;
     app.settle();
 
     let events = std::mem::take(&mut *SAVED.lock().unwrap());
@@ -5152,7 +5171,7 @@ fn subscription_card_export_menu_and_redesigned_add_modal() -> Result<(), String
     app.wait_for("role:dialog[添加订阅]")?;
     app.wait_for("label:关闭弹窗")?;
     app.wait_for("label:取消")?;
-    app.wait_for("label:保存并检查")?;
+    app.wait_for("label:下载并添加")?;
     app.wait_for("默认 UA · 仅手动更新 · 直连下载")?;
 
     app.set_clipboard(Some("  https://pasted.example/sub  ".into()));
@@ -5704,8 +5723,8 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
     app.wait_for(
         "当前订阅共 3 个手动选择组将自动接入本筛选组（其中 1 个默认直连/拦截组将插在 DIRECT / REJECT 之后）。",
     )?;
-    app.wait_for("label:保存并筛选")?;
-    app.wait_for("label:保存")?;
+    app.wait_for("label:保存并立即筛选")?;
+    app.wait_for("label:保存筛选组")?;
     app.scroll("label:代理组名称", px(460.))?;
     app.wait_for("role:switch[排除 Google 送中节点]")?;
     app.wait_for("label:Cursor · 自定义")?;
@@ -5723,7 +5742,7 @@ fn dynamic_filter_group_plugins_editor_and_proxies_integration() -> Result<(), S
     app.wait_for("label:100")?;
     app.wait_for("label:200")?;
     app.press("label:100")?;
-    app.press("label:保存")?;
+    app.press("label:保存筛选组")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
     app.wait_for("不送中 · Gemini + ChatGPT + Claude · 每 1 小时 · 淘汰 3 天复查 · 上次 2 分钟前 · 已附加到全部手动组")?;
 
@@ -6143,7 +6162,7 @@ fn windows_uwp_loopback_modal_only_shows_on_windows_and_preserves_unknown_sids()
     assert!(!win.shows("microsoft.windowsstore_8wekyb3d8bbwe"));
     win.press("role:switch[UWP 回环豁免 Microsoft Copilot]")?;
     win.wait_for("· 1 项待保存")?;
-    win.press("label:保存更改")?;
+    win.press("label:授权并应用 1 项")?;
     win.settle();
 
     let recorded = std::mem::take(&mut *ACTIONS.lock().unwrap());
@@ -6165,7 +6184,7 @@ fn windows_uwp_loopback_modal_only_shows_on_windows_and_preserves_unknown_sids()
     win.wait_for_gone("role:dialog[UWP 应用回环豁免]", Duration::from_secs(1))?;
     win.press("label:一键全部豁免")?;
     win.wait_for("role:alertdialog[为全部 UWP 应用开启回环豁免]")?;
-    win.press("label:继续")?;
+    win.press("label:开启全部豁免")?;
     win.settle();
     let recorded = std::mem::take(&mut *ACTIONS.lock().unwrap());
     assert!(recorded.contains(&UwpAction::ExemptAll), "{recorded:?}");
@@ -6177,5 +6196,65 @@ fn windows_uwp_loopback_modal_only_shows_on_windows_and_preserves_unknown_sids()
         .unwrap();
     assert!(schemes.iter().any(|v| v == "https"));
     assert!(schemes.iter().any(|v| v == "http"));
+    Ok(())
+}
+
+#[test]
+fn sunset_more_page_exposes_logs_and_providers_and_services_back_steps_out_of_subtab()
+-> Result<(), String> {
+    let mut app = fixture_on(
+        Root::of::<ThemePagesFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1120.,
+        740.,
+    );
+    app.wait_for("label:更多")?;
+    app.press("label:更多")?;
+    app.wait_for("label:前往日志")?;
+    app.wait_for("label:前往外部资源")?;
+    app.wait_for("节点探测、机场登录与定时筛选覆写")?;
+    app.press("label:前往日志")?;
+    app.wait_for("Offline log entry")?;
+
+    // Return to Overview, open Services modal, enter sub-tabs, and verify ← 返回 steps back to tab 0.
+    app.press("label:网络概览")?;
+    app.wait_for("label:查看全部服务")?;
+    app.press("label:查看全部服务")?;
+    app.wait_for("role:dialog[服务状态]")?;
+    app.press("label:排序与展示")?;
+    app.wait_for("恢复默认顺序")?;
+    app.press("label:返回")?;
+    app.wait_for("role:dialog[服务状态]")?;
+    app.wait_for("label:排序与展示")?;
+    app.press("label:自定义服务")?;
+    app.wait_for("label:新增服务")?;
+    app.press("label:返回")?;
+    app.wait_for("role:dialog[服务状态]")?;
+    app.wait_for("label:排序与展示")?;
+    app.press("label:返回")?;
+    app.wait_for_gone("role:dialog", Duration::from_secs(1))?;
+    Ok(())
+}
+
+#[test]
+fn filtered_logs_show_true_bulk_scope_and_explicit_confirm_verbs_never_fall_back_to_continue()
+-> Result<(), String> {
+    let mut app = fixture(1120., 740.);
+    app.wait_for("代理组与节点")?;
+
+    // Logs page with active filter must disclose full clear count.
+    app.press("日志")?;
+    app.wait_for("Offline log entry")?;
+    app.type_text("label:筛选", "no-match-zzz")?;
+    app.wait_for("label:清空全部 1 条")?;
+    app.press("label:清空全部 1 条")?;
+    app.wait_for("已清空日志列表 · 离开此页前可撤销")?;
+
+    // Plugins page custom script empty states collapse raw JS signature behind disclosure.
+    app.press("label:应用设置")?;
+    app.press("label:前往插件")?;
+    app.wait_for("label:覆写插件")?;
+    app.press("label:节点插件")?;
+    app.wait_for("label:脚本接口格式参考")?;
     Ok(())
 }

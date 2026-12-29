@@ -60,9 +60,10 @@ fn node_plugin_row(s: State, plugin: NodePlugin) -> View {
         let name_del = name.clone();
         actions = actions.child(
             button("删除", move || {
-                s.confirm(
+                s.confirm_destructive(
                     format!("删除「{name_del}」"),
-                    "删除后该自定义节点插件将从右键菜单移除。",
+                    "将删除应用内保存的节点脚本并从右键菜单移除，无法撤销。外部原始 .js 文件不受影响。",
+                    "删除节点插件",
                     Action::Plugin(PluginAction::RemoveNodePlugin(id_remove.clone())),
                 );
             })
@@ -189,9 +190,29 @@ fn node_plugins_tab(s: State) -> View {
             .gap(px(2.))
             .child(secondary("自定义脚本插件").text_size(px(12.)).mb(px(4.)));
         if custom.is_empty() {
+            let show_api = signal(false);
             custom_card = custom_card.child(
-                secondary("尚未导入自定义节点脚本。脚本需调用 defineNodePlugin({ id, name, description, needs: ['exit', 'services'], lookup?: { url, headers, via: 'core' | 'node' }, run(ctx) { ... } })，支持接入 AbuseIPDB、Scamalytics、IPQualityScore 等第三方信誉源。")
-                    .py(px(8.)),
+                view()
+                    .py(px(8.))
+                    .gap(px(6.))
+                    .child(secondary(
+                        "尚未导入自定义节点插件。可导入或拖入 .js 脚本，接入 AbuseIPDB、Scamalytics、IPQualityScore 等第三方信誉源。",
+                    ))
+                    .child(row().child(disclosure(
+                        "脚本接口格式参考",
+                        move || show_api.get(),
+                        move || show_api.update(|v| *v = !*v),
+                    )))
+                    .child(when(
+                        move || show_api.get(),
+                        || {
+                            secondary(
+                                "defineNodePlugin({ id, name, description, needs: ['exit', 'services'], lookup?: { url, headers, via: 'core' | 'node' }, run(ctx) { ... } })",
+                            )
+                            .font_family("monospace")
+                            .text_size(px(11.5))
+                        },
+                    )),
             );
         } else {
             for (idx, plugin) in custom.into_iter().enumerate() {
@@ -268,9 +289,10 @@ fn provider_card(s: State, provider: ProviderPlugin) -> View {
         )
         .child(
             button("卸载", move || {
-                s.confirm(
+                s.confirm_destructive(
                     format!("卸载「{name_del}」"),
-                    "将尝试解绑当前设备并移除关联的机场插件订阅与本地密钥。",
+                    "将尝试解绑当前设备，并永久移除关联的机场插件订阅与本地密钥，无法撤销。",
+                    "卸载插件",
                     Action::Plugin(PluginAction::RemoveProvider(id_remove.clone())),
                 );
             })
@@ -328,7 +350,7 @@ fn mesl_provider_card(s: State) -> View {
         }
         if logged_in {
             right = right.child(
-                button("清除登录", move || {
+                button("退出登录", move || {
                     s.send(Action::Plugin(PluginAction::LogoutMesl))
                 })
                 .disabled(move || s.busy.get()),
@@ -703,16 +725,20 @@ pub(super) fn mesl_login_panel(s: State, profile_id: String, profile_name: Strin
 
     let pid_body = profile_id.clone();
     let pname_body = profile_name.clone();
+    let pid_action = profile_id;
+    let pname_action = profile_name;
+
+    let close_panel = move || {
+        s.mesl_challenge.set(None);
+        s.close();
+    };
+
     let body = dynamic_view(move || {
         let active_challenge = s
             .mesl_challenge
             .get()
             .filter(|ch| ch.profile_id.as_deref() == Some(pid_body.as_str()));
         if let Some(ch) = active_challenge {
-            let pid_submit = pid_body.clone();
-            let pname_submit = pname_body.clone();
-            let ticket = ch.ticket.clone();
-            let kind = ch.kind;
             return view()
                 .flex_1()
                 .gap(px(14.))
@@ -726,90 +752,96 @@ pub(super) fn mesl_login_panel(s: State, profile_id: String, profile_name: Strin
                         .child(secondary(ch.prompt.clone()))
                         .child(text_field("验证码", "输入验证码", code, false, true)),
                 )
-                .child(spacer())
                 .child(
-                    row()
-                        .gap(px(8.))
-                        .justify_end()
-                        .child(
-                            button("返回重填", move || {
-                                code.set(String::new());
-                                s.mesl_challenge.set(None);
-                            })
-                            .disabled(move || s.busy.get()),
-                        )
-                        .child(
-                            primary_button(
-                                if s.busy.get() {
-                                    "验证中…"
-                                } else {
-                                    "验证并更新"
-                                },
-                                move || {
-                                    s.send(Action::Plugin(PluginAction::MeslVerify {
-                                        profile_id: Some(pid_submit.clone()),
-                                        profile_name: pname_submit.clone(),
-                                        ticket: ticket.clone(),
-                                        kind,
-                                        code: code.get_untracked(),
-                                    }));
-                                },
-                            )
-                            .disabled(move || s.busy.get()),
-                        ),
+                    row().justify_end().child(
+                        button("返回重填", move || {
+                            code.set(String::new());
+                            s.mesl_challenge.set(None);
+                        })
+                        .disabled(move || s.busy.get()),
+                    ),
                 );
         }
 
-        let pid_submit = pid_body.clone();
-        let pname_submit = pname_body.clone();
         let email_empty = email.get_untracked().trim().is_empty();
         view()
             .flex_1()
             .gap(px(12.))
             .child(secondary(format!(
-                "登录 MESL 账号后将自动开启临时订阅、替换「{}」的地址并更新配置（仅保存会话凭据，不保存明文密码）。",
+                "登录后将自动开启临时订阅，替换「{}」的订阅地址并更新配置。",
                 pname_body
             )))
             .child(
                 view()
                     .gap(px(6.))
                     .child(secondary("邮箱"))
-                    .child(text_field("邮箱", "name@example.com", email, false, email_empty)),
+                    .child(text_field(
+                        "邮箱",
+                        "name@example.com",
+                        email,
+                        false,
+                        email_empty,
+                    )),
             )
             .child(secret_field("密码", "输入登录密码", password, !email_empty))
-            .child(spacer())
-            .child(
-                row()
-                    .gap(px(8.))
-                    .justify_end()
-                    .child(button("取消", move || {
-                        s.mesl_challenge.set(None);
-                        s.close();
-                    }))
-                    .child(
-                        primary_button(
-                            if s.busy.get() {
-                                "登录中…"
-                            } else {
-                                "登录并更新"
-                            },
-                            move || {
-                                code.set(String::new());
-                                s.send(Action::Plugin(PluginAction::MeslLogin {
-                                    profile_id: Some(pid_submit.clone()),
-                                    profile_name: pname_submit.clone(),
-                                    email: email.get_untracked(),
-                                    password: password.get_untracked(),
-                                }));
-                            },
-                        )
-                        .disabled(move || s.busy.get()),
-                    ),
-            )
     });
 
-    forms::content_with_back(s, "MESL 登录更新", view(), body, move || {
-        s.mesl_challenge.set(None);
-        s.close();
-    })
+    let action = dynamic(move || {
+        let active_challenge = s
+            .mesl_challenge
+            .get()
+            .filter(|ch| ch.profile_id.as_deref() == Some(pid_action.as_str()));
+        if let Some(ch) = active_challenge {
+            let pid_submit = pid_action.clone();
+            let pname_submit = pname_action.clone();
+            let ticket = ch.ticket.clone();
+            let kind = ch.kind;
+            return primary_button(
+                if s.busy.get() {
+                    "验证中…"
+                } else {
+                    "验证并更新"
+                },
+                move || {
+                    s.send(Action::Plugin(PluginAction::MeslVerify {
+                        profile_id: Some(pid_submit.clone()),
+                        profile_name: pname_submit.clone(),
+                        ticket: ticket.clone(),
+                        kind,
+                        code: code.get_untracked(),
+                    }));
+                },
+            )
+            .disabled(move || s.busy.get());
+        }
+        let pid_submit = pid_action.clone();
+        let pname_submit = pname_action.clone();
+        primary_button(
+            if s.busy.get() {
+                "登录中…"
+            } else {
+                "登录并更新"
+            },
+            move || {
+                code.set(String::new());
+                s.send(Action::Plugin(PluginAction::MeslLogin {
+                    profile_id: Some(pid_submit.clone()),
+                    profile_name: pname_submit.clone(),
+                    email: email.get_untracked(),
+                    password: password.get_untracked(),
+                }));
+            },
+        )
+        .disabled(move || s.busy.get())
+    });
+
+    forms::framed_dialog_with_close(
+        s,
+        "MESL 登录更新",
+        "仅保存会话凭据，不保存明文密码",
+        action,
+        body,
+        "取消",
+        close_panel,
+    )
 }

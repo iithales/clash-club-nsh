@@ -44,11 +44,12 @@ fn peer_row(s: State, peer: &Peer) -> View {
             "将先探测设备，无法连通时保留当前出口。"
         };
         line = line.child(button("设为出口", move || {
-            s.confirm(
+            s.confirm_action(
                 "切换组网出口",
                 format!(
                     "将当前 Tailscale 网络的出口切换到 {name}（{addr}）。{check}请只使用可信设备。"
                 ),
+                "切换出口",
                 action(Request::SetExit(Some(target.clone()))),
             )
         }));
@@ -73,9 +74,10 @@ fn login_actions(s: State, status: &crate::engine::mesh::Status, mut actions: Vi
         "running" | "needsApproval" => {
             if status.has_exit {
                 actions = actions.child(button("清除出口", move || {
-                    s.confirm(
+                    s.confirm_action(
                         "清除组网出口",
                         "当前 Tailscale 网络将停止使用出口设备。",
+                        "清除出口",
                         action(Request::SetExit(None)),
                     )
                 }));
@@ -199,13 +201,30 @@ fn switch(s: State, key: &'static str, title: &'static str) -> View {
         let on = !flag(s, key);
         let action = Action::Change(Change::Set(json!({"mesh":{"tailscale":{key:on}}})));
         match key {
-            "enable" if on => s.confirm("启用 Tailscale",
-                "内核将联系组网控制服务器，登录后可改变设备间的路由和名称解析。请先核对本机组网设置。", action),
-            "enable" => s.confirm("停用 Tailscale",
-                "停止组网，保留本机登录状态。如需移除设备，请先退出登录。", action),
-            _ if enabled(s) && s.running() => s.confirm("更改 Tailscale 设置",
-                if key == "ephemeral" { "更改设备类型将中断当前连接，可能需要重新登录。" }
-                else { "更改路由时，当前组网连接可能会短暂中断。" }, action),
+            "enable" if on => s.confirm_action(
+                "启用 Tailscale",
+                "内核将联系组网控制服务器，登录后可改变设备间的路由和名称解析。请先核对本机组网设置。",
+                "启用 Tailscale",
+                action,
+            ),
+            "enable" => s.confirm_destructive(
+                "停用 Tailscale",
+                "停止组网并中断组网连接，保留本机登录状态。如需移除设备，请先退出登录。",
+                "停用 Tailscale",
+                action,
+            ),
+            "ephemeral" if enabled(s) && s.running() => s.confirm_destructive(
+                "更改 Tailscale 设备类型",
+                "更改设备类型将中断当前组网连接，可能需要重新登录。",
+                "应用设置",
+                action,
+            ),
+            _ if enabled(s) && s.running() => s.confirm_action(
+                "更改 Tailscale 路由设置",
+                "更改路由时，当前组网连接可能会短暂中断。",
+                "应用设置",
+                action,
+            ),
             _ => s.send(action),
         }
     }).disabled(move || s.busy.get())
@@ -346,9 +365,9 @@ pub(super) fn settings(s: State) -> View {
         .child(when(move || enabled(s) && s.running() && s.mesh.with(|st| matches!(st.state.as_str(), "running" | "needsApproval")),
             move || destructive("退出登录", move || {
                 let has_key = s.config().is_some_and(|c| !string(&c.control["mesh"]["tailscale"], "auth-key").is_empty());
-                s.confirm("退出 Tailscale 登录", if has_key {
-                    "此设备将退出当前网络。已保存的认证密钥会保留，如需停止自动登录，请在登录设置中清除密钥。"
-                } else { "此设备将退出当前网络，组网连接会中断。" }, action(Request::Logout))
+                s.confirm_destructive("退出 Tailscale 登录", if has_key {
+                    "此设备将退出当前网络并中断组网连接。已保存的认证密钥会保留，如需停止自动登录，请在登录设置中清除密钥。"
+                } else { "此设备将退出当前网络并中断组网连接，重新接入需再次登录。" }, "退出登录", action(Request::Logout))
             }))))
 }
 
@@ -365,7 +384,15 @@ pub(super) fn editor(s: State, revision: u64, field: Field) -> View {
         Field::Tcp | Field::Udp => "多个端口用逗号分隔，留空关闭转发",
         Field::Proxy => unreachable!(),
     };
-    let save = forms::submit(s, "保存", move || {
+    let save_label = match field {
+        Field::AuthKey => "保存密钥",
+        Field::ControlUrl => "保存服务器",
+        Field::Hostname => "保存设备名",
+        Field::Tcp => "保存 TCP 端口",
+        Field::Udp => "保存 UDP 端口",
+        Field::Proxy => unreachable!(),
+    };
+    let save = forms::submit(s, save_label, move || {
         let value = s.draft.get_untracked();
         if has_key && value.trim().is_empty() {
             s.error("请输入新密钥，或选择清除密钥。".into());
@@ -387,10 +414,24 @@ pub(super) fn editor(s: State, revision: u64, field: Field) -> View {
             })));
         }
     }
-    if enabled(s) && s.running() {
-        body = body.child(secondary("保存后组网连接可能中断，部分更改需要重新登录。"));
-    }
-    forms::content(s, field.title(), save, body)
+    let footer_hint = if enabled(s) && s.running() {
+        "保存后组网连接可能中断，部分更改需重新登录"
+    } else {
+        ""
+    };
+    forms::framed_dialog(
+        s,
+        field.title(),
+        move || {
+            if s.saving() {
+                "正在保存…".to_owned()
+            } else {
+                footer_hint.to_owned()
+            }
+        },
+        save,
+        body,
+    )
 }
 
 pub(super) fn picker(s: State, revision: u64, targets: Arc<[Target]>) -> View {
@@ -411,7 +452,7 @@ pub(super) fn picker(s: State, revision: u64, targets: Arc<[Target]>) -> View {
             })
             .collect::<Vec<_>>()
     });
-    let save = forms::submit(s, "保存", move || {
+    let save = forms::submit(s, "应用前置代理", move || {
         let name = chosen.get_untracked();
         if name == current {
             s.close();

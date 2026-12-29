@@ -238,51 +238,52 @@ fn targets(s: State, single: &Option<String>) -> Vec<String> {
 }
 
 pub(super) fn setup(s: State, single: Option<String>) -> View {
-    let scope = single.clone().unwrap_or_else(|| {
-        format!(
-            "全部 {} 个节点（含隐藏组，不含直连和代理组）",
-            targets(s, &single).len()
-        )
-    });
+    let count = targets(s, &single).len();
+    let scope = single
+        .clone()
+        .unwrap_or_else(|| format!("全部 {count} 个节点（含隐藏组，不含直连与代理组）"));
     let force = single.is_some();
-    let start = primary_button(
-        if force {
-            "开始检测"
-        } else {
-            "检测全部"
-        },
-        move || {
-            let names = targets(s, &single);
-            if names.is_empty() {
-                s.error("没有可检测的节点，请先启动内核并刷新代理组".into());
-                return;
-            }
-            s.close();
-            s.send(Action::Purity { names, force });
-        },
-    )
+    let action_label = if force {
+        "检测此节点".to_owned()
+    } else if count > 0 {
+        format!("检测全部 {count} 个节点")
+    } else {
+        "检测全部节点".to_owned()
+    };
+    let start = primary_button(action_label, move || {
+        let names = targets(s, &single);
+        if names.is_empty() {
+            s.error("没有可检测的节点，请先启动内核并刷新代理组".into());
+            return;
+        }
+        s.close();
+        s.send(Action::Purity { names, force });
+    })
     .disabled(move || s.purity.busy() || !s.running());
-    forms::content(
+    forms::framed_dialog(
         s,
-        "节点纯净度",
+        "节点纯净度检测",
+        "不切换当前节点，批量检测自动跳过 30 分钟内已评分的节点",
         start,
         scrolled(
-            stack()
+            view()
+                .gap(px(12.))
+                .pb(px(4.))
                 .child(
                     card()
-                        .child(label(scope).truncate())
+                        .child(label(scope).font_weight(FontWeight::MEDIUM).truncate())
                         .child(secondary(
-                            "批量检测优先通过指定节点访问 IPPure，仅在缺失风险分或失败时回退 ipapi.is，不切换当前节点；右键单节点检测会并行查询两项并补齐代理/滥用标记。",
+                            "批量检测优先查询 IPPure，缺失或失败时回退 ipapi.is；单节点右键检测并行查询两项并补齐代理与滥用标记。",
                         ))
                         .child(secondary(
-                            "纯净度 = 100 − 风险分，与概览和右键「节点状态检测」共享统一分档与引擎侧 30 分钟内存缓存。未测节点不在卡片占位。",
+                            "纯净度 = 100 − 风险分，与概览出口风险共享 30 分钟内存缓存。",
                         ))
                         .child(
                             row()
-                                .child(secondary("批量检测自动跳过 30 分钟内已评分的节点。").flex_1())
-                                .child(button("清除缓存", move || {
+                                .child(secondary("如需强制重测全部节点，可先清除缓存。").flex_1())
+                                .child(button("清除纯净度缓存", move || {
                                     s.send(Action::ClearPurityCache);
-                                    s.notify("缓存已清除");
+                                    s.notify("已清除节点纯净度缓存");
                                 })),
                         ),
                 )
@@ -290,7 +291,7 @@ pub(super) fn setup(s: State, single: Option<String>) -> View {
                     card()
                         .child(label("第三方信誉源扩展"))
                         .child(secondary(
-                            "如需接入 AbuseIPDB、Scamalytics、IPQualityScore 等自定义信誉接口，请在「插件」页面导入 QuickJS 节点脚本（支持声明式 lookup，路由由内核统一管理）。",
+                            "支持在「插件」页导入自定义 .js 节点脚本，接入 AbuseIPDB、Scamalytics、IPQualityScore 等接口。",
                         ))
                         .child(row().child(button("前往插件管理", move || {
                             s.close();

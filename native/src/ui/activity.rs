@@ -349,19 +349,39 @@ fn connection_tools(s: State, rows: Memo<Vec<usize>>) -> View {
         .gap(px(8.))
         .child(s.connection_owner.modes())
         .child(filter)
-        .child(secondary(move || format!("{} 条连接", rows.with(Vec::len))).flex_shrink_0())
+        .child(
+            secondary(move || {
+                let shown = rows.with(Vec::len);
+                let total = s.connections.with(|v| v.connections.len());
+                if shown < total {
+                    format!("显示 {shown} / 共 {total} 条")
+                } else {
+                    format!("{total} 条连接")
+                }
+            })
+            .flex_shrink_0(),
+        )
         .child(order)
         .child(pause(s))
-        .child(
-            destructive("关闭全部", move || {
-                s.confirm(
-                    "关闭所有连接",
-                    "将中断所有正在进行的网络请求，包括当前筛选结果之外的连接。",
+        .child(dynamic(move || {
+            let shown = rows.with(Vec::len);
+            let total = s.connections.with(|v| v.connections.len());
+            let label_text = if shown < total {
+                format!("关闭全部 {total} 条")
+            } else {
+                "关闭全部".to_owned()
+            };
+            destructive(label_text, move || {
+                let count = s.connections.with_untracked(|v| v.connections.len());
+                s.confirm_destructive(
+                    format!("关闭全部 {count} 条连接"),
+                    "将中断所有正在进行的网络请求，包括当前筛选结果之外的连接。无法撤销。",
+                    "关闭全部连接",
                     Action::Close(None),
                 )
             })
-            .disabled(move || s.connections.with(|v| v.connections.is_empty())),
-        )
+            .disabled(total == 0)
+        }))
 }
 
 pub(super) fn connections(s: State) -> View {
@@ -431,10 +451,18 @@ pub(super) fn logs(s: State) -> View {
             .flex_1()
             .gap_3()
             .child(
-                toolbar(s, "搜索日志内容或级别").child(pause(s)).child(
-                    button("清空", move || s.clear_logs())
-                        .disabled(move || s.logs.with(|v| v.is_empty())),
-                ),
+                toolbar(s, "搜索日志内容或级别")
+                    .child(pause(s))
+                    .child(dynamic(move || {
+                        let total = s.logs.with(|v| v.len());
+                        let shown = indices.with(Vec::len);
+                        let title = if shown < total {
+                            format!("清空全部 {total} 条")
+                        } else {
+                            "清空列表".to_owned()
+                        };
+                        button(title, move || s.clear_logs()).disabled(total == 0)
+                    })),
             )
             .child(
                 table()
@@ -518,20 +546,24 @@ pub(super) fn rule_tools(s: State) -> View {
             library::save_as(s, "rules.txt", move |out| run(Request::Dump(input, out)))
         })
     };
-    forms::content(
+    forms::framed_dialog_with_close(
         s,
         "规则集工具",
-        button("核对运行规则", move || run(Request::Compare)).disabled(move || !s.running()),
+        "文件在临时目录处理，导出结果仅保存到新文件",
+        primary_button("核对运行规则", move || run(Request::Compare))
+            .disabled(move || !s.running()),
         card()
-            .child(heading("本地文件"))
+            .child(heading("本地规则集文件"))
             .child(secondary(
-                "检查类型和格式，或导出 MRS 条目。文件在临时目录处理，输出仅保存到新文件。",
+                "检查类型与语法格式，或将二进制 MRS 规则集导出为可读文本。",
             ))
             .child(
                 row()
-                    .child(button("检查文件", inspect))
-                    .child(button("MRS 导出文本", dump)),
+                    .child(button("检查本地文件", inspect))
+                    .child(button("将 MRS 导出为文本", dump)),
             ),
+        "关闭",
+        move || s.close(),
     )
 }
 
@@ -572,7 +604,13 @@ pub(super) fn rules(s: State) -> View {
             table()
                 .child(
                     secondary(move || {
-                        format!("共 {} 条规则，开关仅在本次运行生效。", ids.with(Vec::len))
+                        let shown = ids.with(Vec::len);
+                        let total = s.rules.with(|r| r.len());
+                        if shown < total {
+                            format!("匹配 {shown} / 共 {total} 条规则，开关仅在本次运行生效。")
+                        } else {
+                            format!("共 {total} 条规则，开关仅在本次运行生效。")
+                        }
                     })
                     .px(px(9.)),
                 )
@@ -673,6 +711,7 @@ fn provider_action(s: State, request: Request) -> Action {
 pub(super) fn provider(s: State, p: Provider) -> View {
     let proxy = p.kind == "proxies";
     let name = p.name.clone();
+    let count = p.count;
     let initial = provider_action(s, Request::Health(p.name.clone()));
     let restore = provider_action(
         s,
@@ -682,65 +721,73 @@ pub(super) fn provider(s: State, p: Provider) -> View {
             source: None,
         },
     );
-    let mut panel = view()
-        .flex_1()
-        .gap_3()
-        .child(heading(p.name.clone()).truncate())
-        .child(secondary(format!(
-            "{} · {} · {} 项",
-            if proxy { "节点集" } else { "规则集" },
-            p.driver,
-            p.count
-        )));
-    if proxy {
-        panel = panel.child(row().child(button("健康检查", move || {
-            s.confirm(
-                "检查集合节点",
-                format!("将按「{name}」配置的测速地址检查集合中的节点。"),
-                initial.clone(),
-            );
-        })));
-    }
+    let mut body = view().flex_1().gap_3().child(secondary(format!(
+        "{} · {} · {} 项",
+        if proxy { "节点集" } else { "规则集" },
+        p.driver,
+        p.count
+    )));
     if p.format.eq_ignore_ascii_case("mrs") {
-        panel = panel.child(secondary(
+        body = body.child(secondary(
             "MRS 为二进制规则集，请从来源更新或使用规则集工具导出文本。",
         ));
     } else if matches!(p.driver.as_str(), "File" | "HTTP") {
         let profile = s
             .config()
             .map_or_else(String::new, |c| c.current().to_owned());
+        let load_name = p.name.clone();
+        let load_kind = p.kind.clone();
+        let undo_name = p.name.clone();
         let load = move || {
-            let (name, kind, profile) = (p.name.clone(), p.kind.clone(), profile.clone());
+            let (name, kind, profile) = (load_name.clone(), load_kind.clone(), profile.clone());
             library::pick(s, "选择集合文本文件", false, move |path| {
                 let request = Request::Load {
                     kind,
                     name: name.clone(),
                     source: Some(path),
                 };
-                let message = format!("确认将所选文件载入「{name}」？请仅使用可信文件。");
-                s.confirm(
+                let message = format!(
+                    "将用所选文件替换「{name}」的集合缓存并立即生效。仅保留一份回滚副本，下次来源更新会覆盖缓存。请仅使用可信文件。"
+                );
+                s.confirm_destructive(
                     "替换集合内容",
                     message,
+                    "替换集合缓存",
                     Action::Tool(Tool::Provider { profile, request }),
                 );
             })
         };
         let undo = move || {
-            s.confirm(
+            s.confirm_action(
                 "恢复集合内容",
-                "将用当前订阅保留的上一份内容替换集合缓存。",
+                format!("将用当前订阅保留的上一份内容替换「{undo_name}」的缓存并立即生效。"),
+                "恢复上一份",
                 restore.clone(),
             )
         };
-        let description =
-            "本地载入会替换集合缓存并立即生效。仅保留上一份文本内容，来源更新可能再次替换缓存。";
-        panel = panel.child(secondary(description)).child(
-            row()
-                .child(button("载入本地文件", load))
-                .child(button("恢复上一份", undo)),
-        );
+        body = body
+            .child(secondary(
+                "本地载入会替换集合缓存并立即生效。仅保留上一份文本内容，来源更新会再次覆盖。",
+            ))
+            .child(
+                row()
+                    .child(button("载入本地文件", load))
+                    .child(button("恢复上一份", undo)),
+            );
     }
-    panel.child(row().justify_end().child(button("关闭", move || s.close())))
+    let primary = if proxy {
+        primary_button("健康检查", move || {
+            s.confirm_action(
+                "检查集合节点",
+                format!("将按「{name}」配置的测速地址检查集合中全部 {count} 个节点。"),
+                "开始健康检查",
+                initial.clone(),
+            );
+        })
+    } else {
+        view()
+    };
+    forms::framed_dialog_with_close(s, p.name, "", primary, body, "关闭", move || s.close())
 }
 
 pub(super) fn providers(s: State) -> View {
@@ -773,9 +820,10 @@ pub(super) fn providers(s: State) -> View {
                 toolbar(s, "搜索名称、类型或来源")
                     .child(button("刷新列表", move || s.send(Action::Refresh)))
                     .child(button("清理副本", move || {
-                        s.confirm(
-                            "清理当前订阅的集合副本",
-                            "删除本地载入前保留的所有恢复副本。运行中的集合和其他订阅不受影响。",
+                        s.confirm_destructive(
+                            "删除当前订阅的集合恢复副本",
+                            "将永久删除本地载入前保留的所有恢复副本，删除后无法再「恢复上一份」。运行中的集合和其他订阅不受影响。",
+                            "删除全部恢复副本",
                             provider_action(s, Request::Clear),
                         );
                     }))

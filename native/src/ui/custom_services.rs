@@ -309,9 +309,10 @@ pub(super) fn list_view(s: State) -> View {
                             )
                             .child(
                                 button("删除", move || {
-                                    s.confirm(
+                                    s.confirm_destructive(
                                         format!("删除「{name_del}」"),
-                                        "删除后该自定义服务将从概览服务状态、右键节点检测与定时筛选条件中移除。",
+                                        "将永久删除该自定义服务（无法撤销），并从概览服务状态、右键节点检测与定时筛选条件中移除。",
+                                        "删除服务",
                                         Action::custom_service(CustomServiceAction::Remove(
                                             id_remove.clone(),
                                         )),
@@ -1028,7 +1029,15 @@ pub(super) fn editor_panel(s: State, id: Option<String>) -> View {
                 || s.custom_service_test
                     .with(|st| matches!(st, Some((_, None))))
         }))
-        .child(forms::submit(s, "保存", save_action));
+        .child(forms::submit(
+            s,
+            if editing {
+                "保存服务"
+            } else {
+                "创建服务"
+            },
+            save_action,
+        ));
 
     let preset_strip = (!editing).then(|| {
         let mut chips = row().flex_wrap().gap(px(6.));

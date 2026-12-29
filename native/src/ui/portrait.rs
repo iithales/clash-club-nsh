@@ -322,9 +322,29 @@ pub(super) fn page(s: State) -> View {
             ))
             .child(when(
                 move || s.portrait.with(|p| p.unsaved),
-                || {
-                    secondary("画像文件无法读写，本次记录可能无法保存。请检查数据目录。")
-                        .text_color(danger())
+                move || {
+                    row()
+                        .gap(px(10.))
+                        .child(
+                            secondary(
+                                "画像文件无法读写，本次记录可能无法保存。请检查数据目录权限。",
+                            )
+                            .text_color(danger())
+                            .flex_1(),
+                        )
+                        .child(button(
+                            "打开数据目录",
+                            move || match crate::storage::data_dir() {
+                                Ok(path) => {
+                                    spawn(async move {
+                                        if let Err(e) = open_path(path).await {
+                                            s.error(e)
+                                        }
+                                    });
+                                }
+                                Err(err) => s.error(err.to_string()),
+                            },
+                        ))
                 },
             )),
     )

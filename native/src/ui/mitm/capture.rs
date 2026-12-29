@@ -7,9 +7,10 @@ fn confirm(s: State, target: u16) {
         独立内核将在本机监听临时端口，内存中最多保留 64 条、共 2 MiB。\n\
         离开本页或两分钟后结束并清理。"
     );
-    s.confirm(
+    s.confirm_action(
         "记录本机 HTTP 测试",
         message,
+        "开始本机抓包",
         Action::LocalHttp(Command::Start(target)),
     );
 }
@@ -72,9 +73,10 @@ fn live(s: State, report: &Report) -> View {
             let message = format!(
                 "读取回环记录 #{record} 的请求和响应正文，各限 64 KiB。仅显示字节数、编码与截断情况，不显示或导出内容。"
             );
-            s.confirm(
+            s.confirm_action(
                 "检查测试正文",
                 message,
+                "读取正文统计",
                 Action::LocalHttp(Command::Read(id, Query::Bodies(record))),
             );
         });

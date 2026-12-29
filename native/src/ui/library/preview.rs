@@ -311,16 +311,24 @@ pub(super) fn panel(s: State) -> View {
                         )
                     },
                 ))
-                .child(
-                    button("全部测速", move || {
-                        p.request(
-                            s,
-                            p.nodes
-                                .with_untracked(|v| v.iter().map(|n| n.name.clone()).collect()),
-                        )
-                    })
-                    .disabled(move || p.nodes.with(|v| v.is_empty())),
-                ),
+                .child(dynamic(move || {
+                    let count = p.nodes.with(|v| v.len());
+                    button(
+                        if count > 0 {
+                            format!("测速全部 {count} 个")
+                        } else {
+                            "全部测速".into()
+                        },
+                        move || {
+                            p.request(
+                                s,
+                                p.nodes
+                                    .with_untracked(|v| v.iter().map(|n| n.name.clone()).collect()),
+                            )
+                        },
+                    )
+                    .disabled(count == 0)
+                })),
         )
         .child(dynamic(move || {
             let counts = protocol_summary.get();
@@ -420,11 +428,13 @@ pub(super) fn panel(s: State) -> View {
                             .border_t_1()
                             .border_color(border())
                             .child(
-                                button("仅保存", move || save_strategy(false))
-                                    .disabled(move || s.busy.get()),
+                                button("保存（下次更新生效）", move || {
+                                    save_strategy(false)
+                                })
+                                .disabled(move || s.busy.get()),
                             )
                             .child(
-                                primary_button("保存并重新拉取", move || {
+                                primary_button("保存并立即拉取", move || {
                                     save_strategy(true)
                                 })
                                 .disabled(move || s.busy.get()),

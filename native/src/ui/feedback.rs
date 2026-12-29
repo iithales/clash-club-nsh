@@ -13,7 +13,7 @@ pub(super) enum Intent {
     Profile(String),
     Proxy(String, String),
     Rule(usize, bool),
-    Save,
+    Save(String),
     Download,
     QuickDownload,
     Geo,
@@ -46,34 +46,79 @@ impl Intent {
                     .map(|v| string(v, "name").to_string())
                     .unwrap_or_default(),
             ),
-            A::Change(
-                Change::Add(..)
-                | Change::Write(_)
-                | Change::RuleOverrides { .. }
-                | Change::Tailscale(..)
-                | Change::Rename(..)
-                | Change::Source(..)
-                | Change::Aggregate { .. }
-                | Change::UserAgentPreset { .. }
-                | Change::WireGuard { .. },
-            ) => Self::Save,
+            A::Change(Change::Add(kind, ..)) => Self::Save(
+                match kind {
+                    Kind::Profile => "已添加订阅",
+                    Kind::Override => "已添加覆写",
+                }
+                .into(),
+            ),
+            A::Change(Change::Write(editor)) => Self::Save(
+                match (&editor.document, s.running()) {
+                    (Document::App, _) => "已保存应用配置",
+                    (Document::Control, true) => "已保存内核配置并重载",
+                    (Document::Control, false) => "已保存内核配置",
+                    (Document::Profile(_), true) => "已保存订阅配置",
+                    (Document::Profile(_), false) => "已保存订阅配置",
+                    (Document::Override(_), _) => "已保存覆写配置",
+                    (Document::Rules(_) | Document::GlobalRules, _) => "已保存规则覆写",
+                    (Document::Runtime, _) => "已保存配置",
+                }
+                .into(),
+            ),
+            A::Change(Change::RuleOverrides { .. }) => Self::Save("已保存规则覆写".into()),
+            A::Change(Change::Tailscale(..)) => Self::Save("已保存 Tailscale 设置".into()),
+            A::Change(Change::Rename(_, _, name)) => {
+                let trimmed = name.trim();
+                Self::Save(if trimmed.is_empty() {
+                    "已重命名".into()
+                } else {
+                    format!("已重命名为「{trimmed}」")
+                })
+            }
+            A::Change(Change::Source(kind, ..)) => Self::Save(
+                match kind {
+                    Kind::Profile => "已保存订阅设置，下次更新时生效",
+                    Kind::Override => "已保存覆写设置，下次更新时生效",
+                }
+                .into(),
+            ),
+            A::Change(Change::Aggregate { original, .. }) => Self::Save(
+                if original.is_some() {
+                    "已保存订阅聚合"
+                } else {
+                    "已创建订阅聚合"
+                }
+                .into(),
+            ),
+            A::Change(Change::UserAgentPreset { id, .. }) => Self::Save(
+                if id.is_some() {
+                    "已保存 User-Agent"
+                } else {
+                    "已添加 User-Agent"
+                }
+                .into(),
+            ),
+            A::Change(Change::WireGuard { .. }) => Self::Save("已导入 WireGuard 覆写".into()),
             A::CustomService(action) if matches!(action.as_ref(), CustomServiceAction::Save(_)) => {
-                Self::Save
+                Self::Save("已保存自定义服务".into())
+            }
+            A::FilterGroup(action) if matches!(action.as_ref(), FilterGroupAction::Save(_)) => {
+                Self::Save("已保存定时筛选组".into())
             }
             A::FilterGroup(action)
-                if matches!(
-                    action.as_ref(),
-                    FilterGroupAction::Save(_) | FilterGroupAction::SaveAndRun(_)
-                ) =>
+                if matches!(action.as_ref(), FilterGroupAction::SaveAndRun(_)) =>
             {
-                Self::Save
+                Self::Save("已保存筛选组并开始筛选".into())
             }
-            A::Change(Change::Settings(p)) if p.get("webdavUrl").is_some() => Self::Save,
+            A::Change(Change::Settings(p)) if p.get("webdavUrl").is_some() => {
+                Self::Save("已保存 WebDAV 设置".into())
+            }
             A::Change(Change::Settings(p))
                 if p.get("mcpPort").is_some()
                     && matches!(s.panel.get_untracked(), Some(Panel::McpConnection)) =>
             {
-                Self::Save
+                Self::Save("已保存 MCP 连接设置".into())
             }
             A::Fetch(Kind::Profile, _) if s.panel.with_untracked(Option::is_none) => {
                 Self::QuickDownload
@@ -116,7 +161,7 @@ impl Intent {
             Self::Profile(_) => "正在切换订阅…",
             Self::Proxy(..) => "正在切换节点…",
             Self::Rule(..) => "正在更新规则…",
-            Self::Save => "正在保存…",
+            Self::Save(_) => "正在保存…",
             Self::Download | Self::QuickDownload => "正在下载配置…",
             Self::Geo => "正在更新地理数据…",
             Self::Tool => "正在等待内核工具结果…",
@@ -187,7 +232,10 @@ impl Feedback {
                 (Proxy(group, _), Proxy(g, _)) => group == g,
                 (Rule(i, _), Rule(j, _)) => i == j,
                 (Core(..), Core(..)) => true,
-                (Profile(_), Profile(_)) | (Mode(_), Mode(_)) | (Remove(_), Remove(_)) => true,
+                (Profile(_), Profile(_))
+                | (Mode(_), Mode(_))
+                | (Remove(_), Remove(_))
+                | (Save(_), Save(_)) => true,
                 (Download | QuickDownload, Download | QuickDownload) => true,
                 (Test, Test) => false, // a new test cancels and replaces the previous batch
                 _ => current == next,
@@ -196,7 +244,7 @@ impl Feedback {
     }
 
     pub fn start(self, id: u64, intent: Intent) {
-        if matches!(intent, Intent::Save | Intent::Download) {
+        if matches!(intent, Intent::Save(_) | Intent::Download) {
             self.form_notice.set(None);
             self.submitting.set(Some(id));
         }
@@ -339,18 +387,20 @@ impl State {
         }
         #[cfg(target_os = "windows")]
         if on && page == Page::Tun && !self.core_authorized() {
-            self.confirm(
+            self.confirm_action(
                 "需要管理员权限",
-                "开启虚拟网卡需要管理员权限。确认后将请求 UAC 授权并以管理员身份重新启动应用，重启后自动开启虚拟网卡。",
+                "开启虚拟网卡需要管理员权限。确认后将请求 UAC 授权并以管理员身份重启应用，重启后自动开启虚拟网卡。",
+                "以管理员身份重启",
                 Action::Tun(true),
             );
             return;
         }
         #[cfg(target_os = "linux")]
         if on && page == Page::Tun && !self.core_authorized() {
-            self.confirm(
+            self.confirm_action(
                 "需要网络权限",
                 "开启虚拟网卡需要为内核授予网络能力（cap_net_admin）。确认后将弹出系统认证窗口，授权后无需重复输入密码。",
+                "授予权限并开启",
                 Action::Tun(true),
             );
             return;
@@ -444,7 +494,7 @@ impl State {
             Intent::QuickDownload => {
                 self.notice.set(Some((false, "已下载并保存配置".into())));
             }
-            Intent::Save | Intent::Download => {
+            Intent::Save(done_msg) => {
                 let returned_to_services = from_form
                     && matches!(
                         self.panel.get_untracked(),
@@ -459,17 +509,17 @@ impl State {
                 } else if from_form {
                     self.close()
                 }
-                let message = if matches!(intent, Intent::Download) {
-                    "已下载并保存配置"
-                } else {
-                    "已保存"
-                }
-                .into();
                 if returned_to_services {
-                    self.feedback.form_notice.set(Some((false, message)));
+                    self.feedback.form_notice.set(Some((false, done_msg)));
                 } else {
-                    self.notice.set(Some((false, message)));
+                    self.notice.set(Some((false, done_msg)));
                 }
+            }
+            Intent::Download => {
+                if from_form {
+                    self.close()
+                }
+                self.notice.set(Some((false, "已下载并保存配置".into())));
             }
             Intent::Update(..) => self.notice.set(Some((false, "已更新配置".into()))),
             Intent::Profile(id) => {

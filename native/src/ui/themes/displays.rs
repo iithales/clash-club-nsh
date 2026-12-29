@@ -143,7 +143,7 @@ pub(super) fn engine(s: State, show_node: bool) -> View {
         }
         .flex_row()
         .items_center()
-        .gap(px(if frame::compact() { 10. } else { 15. }))
+        .gap(px(if frame::compact() { 10. } else { 14. }))
         .child(
             dot(move || {
                 if running && !s.feedback.core_pending() {
@@ -188,20 +188,30 @@ pub(super) fn engine(s: State, show_node: bool) -> View {
             .font_weight(FontWeight::MEDIUM)
             .truncate();
             if show_node && running {
-                control("重启内核", move || {
-                    s.confirm(
-                        "重启内核",
-                        "将重新启动内核并中断当前连接，确定要重启吗？",
-                        Action::Restart,
-                    );
-                })
-                .flex_shrink_0()
-                .px(px(4.))
-                .py(px(1.))
-                .disabled(move || s.busy.get() || s.feedback.core_pending())
-                .disabled_style(|v| v.opacity(1.))
-                .hover(|v| v.opacity(0.8))
-                .child(badge)
+                row().gap(px(4.)).flex_shrink_0().child(badge).child(
+                    icon_button("重启内核", REFRESH_ICON, muted(), move || {
+                        s.confirm_destructive(
+                            "重启内核",
+                            "重启期间会中断当前所有网络连接，约数秒后自动恢复。",
+                            "重启内核",
+                            Action::Restart,
+                        );
+                    })
+                    .disabled(move || s.busy.get() || s.feedback.core_pending())
+                    .hover(|v| v.bg(surface().map(|c| c.alpha(0.56)))),
+                )
+            } else if show_node && configured {
+                primary_button("启动内核", move || s.start_stop())
+                    .min_h(px(30.))
+                    .py(px(3.))
+                    .px(px(11.))
+                    .disabled(move || s.busy.get() || s.feedback.core_pending())
+            } else if show_node {
+                primary_button("添加订阅", move || s.add(Kind::Profile))
+                    .min_h(px(30.))
+                    .py(px(3.))
+                    .px(px(11.))
+                    .disabled(move || s.busy.get())
             } else {
                 view().flex_shrink_0().child(badge)
             }
@@ -448,7 +458,7 @@ pub(super) fn counter(
         header = header.child(
             secondary(move || {
                 if !s.running() {
-                    return "本次累计 —".to_owned();
+                    return "内核未运行".to_owned();
                 }
                 let total = s.summary.with(|v| {
                     if uploading {

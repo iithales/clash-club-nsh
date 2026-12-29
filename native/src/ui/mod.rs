@@ -466,16 +466,28 @@ fn pin(s: State) -> View {
     })
 }
 
-fn status_line(error: bool, message: String, action: View) -> View {
+fn status_line(error: bool, message: String, compact_single_line: bool, action: View) -> View {
     let tone = if error { danger() } else { good() };
     let long = message.chars().count() > 32 || message.contains('\n');
-    let text = label(message).text_color(tone).role(if error {
+    let display = if compact_single_line && long {
+        message
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        message
+    };
+    let text = label(display).text_color(tone).role(if error {
         AccessibilityRole::Alert
     } else {
         AccessibilityRole::Summary
     });
     let line = row().py_1();
-    let line = if long {
+    let line = if compact_single_line && long {
+        line.child(text.flex_1().min_w(px(0.)).truncate())
+    } else if long {
         line.child(
             scroll()
                 .fade_edges()
@@ -509,9 +521,11 @@ fn feedback_bar(s: State) -> View {
                 );
         }
         let mut bars = view().gap(px(4.));
+        let in_panel = s.panel.with(Option::is_some);
         let notice = s.messages();
         if let Some((error, msg)) = notice.get() {
-            if s.panel.with(Option::is_none) && !s.quitting.get() {
+            // Keep errors visible until dismissed or superseded; auto-dismiss non-errors after 5s.
+            if !error && !in_panel && !s.quitting.get() {
                 let expected = (error, msg.clone());
                 let hide =
                     nsh_core::element::set_timeout(std::time::Duration::from_secs(5), move || {
@@ -521,33 +535,68 @@ fn feedback_bar(s: State) -> View {
                     });
                 cleanup(move || hide.cancel());
             }
-            bars = bars.child(status_line(
-                error,
-                msg,
-                icon_button(
-                    "关闭",
-                    CLOSE_ICON,
-                    if error { danger() } else { good() },
-                    move || notice.set(None),
-                ),
+            let long = msg.chars().count() > 32 || msg.contains('\n');
+            let fixed_dashboard = !in_panel
+                && s.page.get() == Page::Overview
+                && s.themes
+                    .current(|p| p.dashboard_scroll == Some(false) && p.layouts.is_some());
+            let mut actions = row().gap(px(4.)).flex_shrink_0();
+            if error && long && !in_panel {
+                let detail = msg.clone();
+                actions = actions.child(
+                    button("查看详情", move || {
+                        s.panel
+                            .set(Some(Panel::Detail("错误详情".into(), detail.clone())));
+                    })
+                    .min_h(px(28.))
+                    .py(px(2.)),
+                );
+            }
+            if error {
+                let copy_text = msg.clone();
+                actions = actions.child(icon_button(
+                    "复制错误信息",
+                    COPY_ICON,
+                    danger(),
+                    move || {
+                        let text = copy_text.clone();
+                        spawn(async move {
+                            match set_clipboard_text(text).await {
+                                ClipboardWrite::Failed => {}
+                                _ => s.notify("已复制错误信息"),
+                            }
+                        });
+                    },
+                ));
+            }
+            actions = actions.child(icon_button(
+                "关闭",
+                CLOSE_ICON,
+                if error { danger() } else { good() },
+                move || notice.set(None),
             ));
+            bars = bars.child(status_line(error, msg, fixed_dashboard, actions));
         }
-        if s.panel.with(Option::is_none)
+        if !in_panel
             && let Some((page, message)) = f.load_error.get()
             && page == s.page.get()
         {
+            let fixed_dashboard = page == Page::Overview
+                && s.themes
+                    .current(|p| p.dashboard_scroll == Some(false) && p.layouts.is_some());
             bars = bars.child(status_line(
                 true,
                 message,
+                fixed_dashboard,
                 button("重试", move || s.send(Action::Refresh)),
             ));
         }
-        if !s.panel.with(Option::is_some) && s.can_undo() {
+        if !in_panel && s.can_undo() {
             let info = if f.can_restore_logs.get() {
-                "已清空日志 · 离开此页前可撤销".to_owned()
+                "已清空日志列表 · 离开此页前可撤销".to_owned()
             } else {
                 let (_, name) = f.removal.get().unwrap();
-                format!("已删除「{name}」 · 下次修改配置前可撤销")
+                format!("已删除「{name}」 · 下次修改配置或退出前可撤销")
             };
             bars = bars.child(transitions::appear(
                 row()

@@ -2522,7 +2522,7 @@ impl Service {
                 session.auth_data = None;
                 super::plugins::mesl::save_session(&path, &session)?;
                 self.emit_plugins().await;
-                self.emit(Event::Notice("已清除 MESL 登录状态".into()))
+                self.emit(Event::Notice("已退出 MESL 登录，已有订阅保留".into()))
                     .await;
             }
             MeslLogin {

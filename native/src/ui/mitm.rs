@@ -37,7 +37,12 @@ fn modules(s: State, offset: Signal<usize>) -> View {
                 let message = format!(
                     "内核将重新请求「{name}」在本机配置的资源，更新内容可能改变规则或脚本。仅刷新可信模块。"
                 );
-                s.confirm("刷新模块资源", message, action(Request::Fetch(target.clone())))
+                s.confirm_action(
+                    "刷新模块资源",
+                    message,
+                    "刷新资源",
+                    action(Request::Fetch(target.clone())),
+                )
             }));
         }
         body = body.child(line);
@@ -57,9 +62,10 @@ fn modules(s: State, offset: Signal<usize>) -> View {
 }
 
 pub(super) fn confirm_script(s: State, review: crate::engine::mitm::Review) {
-    s.confirm(
+    s.confirm_action(
         "试运行本机脚本",
         review.description(),
+        "试运行脚本",
         action(Request::RunScript(review)),
     )
 }
@@ -87,7 +93,12 @@ fn certificates(s: State) -> View {
     let request = move |op| action(Request::Certificate(op));
     let create = button("创建本机 CA", move || {
         let note = "证书和私钥将保存在当前内核工作目录，已有文件会阻止创建。不会修改系统信任。";
-        s.confirm("创建本机 CA", note, request(Certificate::Create))
+        s.confirm_action(
+            "创建本机 CA",
+            note,
+            "创建本机 CA",
+            request(Certificate::Create),
+        )
     });
     let export = button("导出公开 CA", move || {
         library::save_as(s, "concord-ca.crt", move |path| {
@@ -98,7 +109,12 @@ fn certificates(s: State) -> View {
     });
     let check = button("本机签发自检", move || {
         let note = "将用已有 CA 为 localhost 签发测试证书，仅显示指纹，不发送网络请求。";
-        s.confirm("本机签发自检", note, request(Certificate::TestLocalhost))
+        s.confirm_action(
+            "本机签发自检",
+            note,
+            "签发测试证书",
+            request(Certificate::TestLocalhost),
+        )
     });
     row()
         .flex_wrap()

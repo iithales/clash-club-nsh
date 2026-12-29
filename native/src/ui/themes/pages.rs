@@ -118,14 +118,21 @@ pub(super) fn nav_order(s: State) -> View {
     view()
         .gap(px(8.))
         .child(
-            row().child(heading("顶部栏顺序")).child(spacer()).child(
-                button("恢复默认顺序", move || {
-                    s.themes.change(s, |prefs| prefs.order.clear())
-                })
-                .disabled(move || {
-                    pending(s) || s.themes.preferences.with(|prefs| prefs.order.is_empty())
-                }),
-            ),
+            row()
+                .child(heading("顶部栏顺序"))
+                .child(
+                    secondary("调整立即生效，仅影响当前主题顶栏")
+                        .flex_1()
+                        .truncate(),
+                )
+                .child(
+                    button("恢复默认顺序", move || {
+                        s.themes.change(s, |prefs| prefs.order.clear())
+                    })
+                    .disabled(move || {
+                        pending(s) || s.themes.preferences.with(|prefs| prefs.order.is_empty())
+                    }),
+                ),
         )
         .child(dynamic(move || {
             let order = order.get();

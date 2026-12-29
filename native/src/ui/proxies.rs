@@ -467,6 +467,8 @@ fn header(layout: Layout, name: String, live: bool) -> View {
     let title = name.clone();
     let n = name.clone();
     let count = name.clone();
+    let count_visible = name.clone();
+    let test_visible = name.clone();
     let locate = name.clone();
     let find = name.clone();
     let test = name.clone();
@@ -535,12 +537,26 @@ fn header(layout: Layout, name: String, live: bool) -> View {
                 .items_center()
                 .child(
                     secondary(move || {
-                        s.groups.with(|data| {
-                            data.proxies
-                                .get(&count)
-                                .map_or(0, |p| p.all.len())
-                                .to_string()
-                        })
+                        let total = s
+                            .groups
+                            .with(|data| data.proxies.get(&count).map_or(0, |p| p.all.len()));
+                        if open.get() {
+                            let visible: usize = layout.rows.with(|lines| {
+                                lines
+                                    .iter()
+                                    .filter_map(|line| match line {
+                                        Line::Cards(g, nodes) if g == &count_visible => {
+                                            Some(nodes.len())
+                                        }
+                                        _ => None,
+                                    })
+                                    .sum()
+                            });
+                            if visible < total {
+                                return format!("{visible}/{total}");
+                            }
+                        }
+                        total.to_string()
                     })
                     .text_size(px(11.)),
                 ),
@@ -655,12 +671,14 @@ fn header(layout: Layout, name: String, live: bool) -> View {
             muted(),
             move || layout.locate(&locate),
         ))
-        .child(icon_button(
-            format!("组测速 {test}"),
-            TEST_ICON,
-            muted(),
-            move || layout.test(&test),
-        ))
+        .child(
+            icon_button(format!("组测速 {test}"), TEST_ICON, muted(), move || {
+                layout.test(&test)
+            })
+            .accessibility_description(format!(
+                "测速「{test_visible}」中当前可见的节点（受搜索与隐藏筛选影响）"
+            )),
+        )
 }
 
 fn node(
@@ -1134,7 +1152,7 @@ pub(super) fn page(s: State) -> View {
                         move || {
                             row()
                                 .child(secondary("尚未检测纯净度，当前按默认顺序显示").flex_1())
-                                .child(button("检测全部", move || {
+                                .child(button("检测节点纯净度", move || {
                                     s.panel.set(Some(Panel::Purity(None)))
                                 }))
                         },

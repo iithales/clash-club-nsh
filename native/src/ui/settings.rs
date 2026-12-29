@@ -201,30 +201,43 @@ fn capabilities(s: State) -> View {
 fn maintenance(s: State) -> View {
     use crate::engine::maintenance::Maintenance::*;
     let mut actions = row().flex_wrap();
-    for (title, message, operation) in [
+    for (title, verb, danger_tone, message, operation) in [
         (
             "重置流量计数",
+            "重置计数",
+            false,
             "只重置当前内核的上传和下载计数。流量记录与使用画像将继续累计。",
             ResetTraffic,
         ),
         (
             "释放内存",
+            "释放内存",
+            false,
             "内核将尝试回收空闲内存，保留正在使用的出站会话。",
             ReleaseMemory,
         ),
         (
             "内存压力警告",
+            "发送警告信号",
+            false,
             "向内核报告警告级压力并回收缓冲池。信号持续约 60 秒，无法手动提前解除。",
             Pressure { critical: false },
         ),
         (
             "严重内存压力",
+            "发送严重压力信号",
+            true,
             "向内核报告严重压力。将回收资源并限制部分功能，连接可能中断。信号持续约 60 秒，无法手动提前解除。",
             Pressure { critical: true },
         ),
     ] {
         actions = actions.child(button(title, move || {
-            s.confirm(title, message, Action::Maintain(operation.clone()))
+            let action = Action::Maintain(operation.clone());
+            if danger_tone {
+                s.confirm_destructive(title, message, verb, action);
+            } else {
+                s.confirm_action(title, message, verb, action);
+            }
         }));
     }
     list::group("内核维护", list::form().child(actions))
@@ -248,9 +261,10 @@ fn network_tools(s: State) -> View {
                         s.send(Action::Maintain(ResetResolvers))
                     }))
                     .child(button("清空 Fake IP", move || {
-                        s.confirm(
+                        s.confirm_destructive(
                             "清空 Fake IP 映射",
-                            "已缓存的地址可能暂时无法访问，应用需要重新解析域名。",
+                            "已缓存的 Fake IP 映射将被清空，正在访问的连接可能短暂中断并需重新解析域名。",
+                            "清空 Fake IP",
                             Action::Maintain(FlushFakeIp),
                         )
                     })),
@@ -282,18 +296,25 @@ fn network_tools(s: State) -> View {
                                     "刷新网络信息"
                                 };
                                 button(label, move || {
-                                    s.confirm(
-                                        label,
-                                        if interface {
-                                            "关闭内核全部连接、重置出站会话和 DNS 缓存，并更新网络信息。"
-                                        } else {
-                                            "刷新内核的网络接口信息、DNS 上游连接和解析缓存。"
-                                        },
-                                        Action::Maintain(Network {
-                                            servers: servers.get_untracked(),
-                                            interface,
-                                        }),
-                                    )
+                                    let action = Action::Maintain(Network {
+                                        servers: servers.get_untracked(),
+                                        interface,
+                                    });
+                                    if interface {
+                                        s.confirm_destructive(
+                                            label,
+                                            "关闭内核全部连接、重置出站会话和 DNS 缓存，并更新网络信息。",
+                                            "断开连接并切换",
+                                            action,
+                                        )
+                                    } else {
+                                        s.confirm_action(
+                                            label,
+                                            "刷新内核的网络接口信息、DNS 上游连接和解析缓存。",
+                                            "刷新网络信息",
+                                            action,
+                                        )
+                                    }
                                 })
                             },
                         )))
@@ -354,9 +375,10 @@ fn core(s: State) -> View {
                                 .child(field("节点或代理组", "运行配置中的名称", node, false).flex_1().min_w(px(148.)))
                                 .child(
                                     button("查看定义", move || {
-                                        s.confirm(
+                                        s.confirm_action(
                                             "查看节点定义",
                                             "将显示此节点的明文配置，可能包含密码和密钥。",
+                                            "显示明文定义",
                                             Action::Profile(crate::engine::profiles::Request::Definition(
                                                 node.get_untracked().trim().to_owned(),
                                             )),
@@ -366,6 +388,7 @@ fn core(s: State) -> View {
                                 )
                                 .children([false, true].map(move |services| {
                                     let label = if services { "检查服务" } else { "探测出口 IP" };
+                                    let verb = if services { "开始检查服务" } else { "开始探测出口" };
                                     button(label, move || {
                                         let proxy = node.get_untracked().trim().to_owned();
                                         let target = if services {
@@ -373,9 +396,10 @@ fn core(s: State) -> View {
                                         } else {
                                             "外部 IP 查询服务"
                                         };
-                                        s.confirm(
+                                        s.confirm_action(
                                             label,
                                             format!("将通过「{proxy}」访问{target}。结果仅代表指定出口，概览页仍按实际分流探测。"),
+                                            verb,
                                             Action::Tool(crate::engine::tools::Tool::Probe { proxy, services }),
                                         );
                                     })
@@ -726,9 +750,10 @@ fn proxy(s: State) -> View {
                                     )
                                     .child(
                                         button("一键全部豁免", move || {
-                                            s.confirm(
+                                            s.confirm_action(
                                                 "为全部 UWP 应用开启回环豁免",
-                                                "将允许本机所有 UWP / 商店应用访问本地回环代理（127.0.0.1）。若当前未以管理员身份运行，确认后将请求 Windows UAC 授权。",
+                                                "将允许本机所有 UWP / 商店应用访问本地回环代理（127.0.0.1）。若当前未以管理员身份运行，确认后将请求 Windows UAC 授权，不会重启应用。",
+                                                "开启全部豁免",
                                                 Action::Uwp(
                                                     crate::engine::uwp::UwpAction::ExemptAll,
                                                 ),
@@ -982,7 +1007,7 @@ fn dns(s: State) -> View {
                                                 }
                                             })));
                                         }))
-                                        .child(button("恢复推荐默认", move || {
+                                        .child(button("重置为推荐 DNS", move || {
                                             let rec = crate::config::recommended_dns();
                                             nameservers.set(join(&rec, "nameserver"));
                                             direct_nameservers.set(join(&rec, "direct-nameserver"));
@@ -1244,23 +1269,32 @@ pub(super) fn updates(s: State) -> View {
                         actions = actions.child(button("取消更新", move || s.send(Action::CancelAppUpdate)));
                     }
                     Update::Ready(tag) => {
-                        let (button_text, title, detail) = if cfg!(target_os = "macos") {
+                        let (button_text, title, verb, detail) = if cfg!(target_os = "macos") {
                             (
                                 "打开安装器",
                                 format!("安装 {tag} 并退出"),
+                                "打开安装器并退出",
                                 "应用会关闭自己设置的系统代理、停止内核并退出。请在 macOS 安装器中完成更新，然后重新打开 Clash Club。订阅与设置会保留。",
                             )
                         } else {
                             (
                                 "安装并重启",
                                 format!("安装 {tag} 并重启"),
+                                "安装并重启",
                                 "安装时会关闭系统代理并停止内核，连接将中断。订阅与设置会保留，重启后按启动设置运行内核。",
                             )
                         };
                         actions = actions
                             .child(
-                                primary_button(button_text, move || s.confirm(title.clone(), detail, Action::InstallAppUpdate(tag.clone())))
-                                    .disabled(move || s.busy.get()),
+                                primary_button(button_text, move || {
+                                    s.confirm_action(
+                                        title.clone(),
+                                        detail,
+                                        verb,
+                                        Action::InstallAppUpdate(tag.clone()),
+                                    )
+                                })
+                                .disabled(move || s.busy.get()),
                             )
                             .child(button("丢弃更新", move || s.send(Action::CancelAppUpdate)));
                     }
@@ -1703,16 +1737,18 @@ pub(super) fn update_modal(s: State) -> View {
             }
             Update::Ready(tag) => {
                 let tag = tag.clone();
-                let (button_text, confirm_title, detail) = if cfg!(target_os = "macos") {
+                let (button_text, confirm_title, verb, detail) = if cfg!(target_os = "macos") {
                     (
                         "打开安装器",
                         format!("安装 {tag} 并退出"),
+                        "打开安装器并退出",
                         "应用会关闭自己设置的系统代理、停止内核并退出。请在 macOS 安装器中完成更新，然后重新打开 Clash Club。订阅与设置会保留。",
                     )
                 } else {
                     (
                         "安装并重启",
                         format!("安装 {tag} 并重启"),
+                        "安装并重启",
                         "安装时会关闭系统代理并停止内核，连接将中断。订阅与设置会保留，重启后按启动设置运行内核。",
                     )
                 };
@@ -1721,9 +1757,10 @@ pub(super) fn update_modal(s: State) -> View {
                     .child(button("稍后安装", move || s.close()))
                     .child(
                         primary_button(button_text, move || {
-                            s.confirm(
+                            s.confirm_action(
                                 confirm_title.clone(),
                                 detail,
+                                verb,
                                 Action::InstallAppUpdate(tag.clone()),
                             );
                         })
@@ -1823,23 +1860,36 @@ fn backup(s: State) -> View {
                     s.panel.set(Some(Panel::WebDav))
                 }))
                 .child(button("上传备份", move || {
-                    s.confirm(
-                        "上传到 WebDAV",
-                        "将上传包含订阅和节点配置的备份，覆盖远程目录中的 native.zip。",
+                    let encrypted = s
+                        .config()
+                        .is_some_and(|c| !string(&c.app, "webdavPassphrase").is_empty());
+                    let mode_note = if encrypted {
+                        "已启用 age 加密上传。"
+                    } else {
+                        "当前未设置加密口令，将以明文 ZIP 上传。"
+                    };
+                    s.confirm_destructive(
+                        "上传并覆盖远程备份",
+                        format!(
+                            "将覆盖远程目录中的 native.zip（含订阅、覆写与规则；不含本机凭据、Tailscale/MITM、插件、主题与流量记录）。{mode_note}"
+                        ),
+                        "覆盖远程备份",
                         Action::Upload,
                     )
                 }))
                 .child(button("恢复备份", move || {
-                    s.confirm(
-                        "从 WebDAV 恢复",
-                        "请确认信任备份中的脚本。将替换订阅、覆写和规则。替换前会自动备份。",
+                    s.confirm_destructive(
+                        "从 WebDAV 恢复并替换配置",
+                        "将替换订阅、覆写和规则；替换前会自动备份至数据目录的 backups/ 文件夹。\n恢复后会自动关闭系统代理、虚拟网卡、允许局域网、MCP 与开机自启，保留本机 Tailscale、MITM 与 WebDAV 凭据。\n请确认信任备份中的 JavaScript 脚本。",
+                        "恢复并替换配置",
                         Action::Restore,
                     )
                 })),
         ),
     );
-    list::group("数据与备份", list::entries([directory, local, cloud]))
-        .child(list::note("ZIP 包含订阅地址、脚本和节点密钥，请妥善保管。"))
+    list::group("数据与备份", list::entries([directory, local, cloud])).child(list::note(
+        "ZIP 包含订阅地址、脚本和节点密钥，请妥善保管；不包含本机 WebDAV/MCP 凭据、Tailscale/MITM、插件、主题与流量记录。",
+    ))
 }
 
 fn link(s: State, page: Page) -> View {

@@ -51,8 +51,24 @@ pub(super) fn panel(s: State) -> View {
             })
             .disabled(move || s.busy.get()),
         )
-        .child(
-            primary_button("保存更改", move || {
+        .child(dynamic(move || {
+            let (dirty, elevated) = s.uwp_loopback.with(|st| {
+                let Some(snap) = st.as_ref() else {
+                    return (0usize, true);
+                };
+                (
+                    draft.with(|selected| dirty_count(snap, selected)),
+                    snap.elevated,
+                )
+            });
+            let title = if dirty == 0 {
+                "应用豁免".to_owned()
+            } else if elevated {
+                format!("应用 {dirty} 项豁免")
+            } else {
+                format!("授权并应用 {dirty} 项")
+            };
+            primary_button(title, move || {
                 let Some(snap) = s.uwp_loopback.get_untracked() else {
                     return;
                 };
@@ -62,16 +78,8 @@ pub(super) fn panel(s: State) -> View {
                     unknown: snap.unknown_exempt_sids.clone(),
                 }));
             })
-            .disabled(move || {
-                s.busy.get()
-                    || s.uwp_loopback.with(|st| {
-                        let Some(snap) = st.as_ref() else {
-                            return true;
-                        };
-                        draft.with(|selected| dirty_count(snap, selected) == 0)
-                    })
-            }),
-        );
+            .disabled(s.busy.get() || dirty == 0)
+        }));
 
     let body = dynamic_view(move || {
         let Some(snap) = s.uwp_loopback.get() else {
@@ -144,11 +152,24 @@ pub(super) fn panel(s: State) -> View {
         let mut top = view().gap(px(8.)).child(summary_row);
         if !snap.elevated {
             top = top.child(
-                secondary("当前为普通权限，点击「保存更改」时将请求 Windows UAC 管理员授权，不会重启应用。")
-                    .text_size(px(12.)),
+                secondary(
+                    "当前为普通权限，应用修改时将请求 Windows UAC 管理员授权，不会重启应用。",
+                )
+                .text_size(px(12.)),
             );
         }
 
+        let visible_count = visible.len();
+        let select_label = if visible_count < total {
+            format!("勾选当前 {visible_count} 项")
+        } else {
+            "全选当前".to_owned()
+        };
+        let clear_label = if visible_count < total {
+            format!("取消当前 {visible_count} 项")
+        } else {
+            "取消当前".to_owned()
+        };
         let toolbar = row()
             .gap(px(8.))
             .flex_wrap()
@@ -168,7 +189,7 @@ pub(super) fn panel(s: State) -> View {
                 }),
             )
             .child(
-                button("全选当前", move || {
+                button(select_label, move || {
                     let sids = visible_sids_select.clone();
                     draft.update(|set| {
                         for sid in sids {
@@ -179,7 +200,7 @@ pub(super) fn panel(s: State) -> View {
                 .disabled(visible.is_empty()),
             )
             .child(
-                button("取消当前", move || {
+                button(clear_label, move || {
                     let sids = visible_sids_clear.clone();
                     draft.update(|set| {
                         for sid in &sids {

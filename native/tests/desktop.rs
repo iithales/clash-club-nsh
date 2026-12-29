@@ -13,10 +13,10 @@ fn theme_shop(app: &mut Headless) -> Result<(), String> {
     app.press("label:主题商店")?;
     app.wait_for("label:预览主题 日落橘猫")?;
     app.press("label:预览主题 日落橘猫")?;
-    app.wait_for("暂无实时流量")?;
+    app.wait_for("内核未运行")?;
     app.wait_for("已停止")?;
     assert!(app.screen().press_target("已停止")?.is_none());
-    assert!(!app.shows("label:启动内核"));
+    app.wait_for("label:启动内核")?;
     app.wait_for("label:切换虚拟网卡")?;
     app.press("使用主题")?;
     app.wait_for_gone("返回商店", Duration::from_secs(2))?;
@@ -166,7 +166,7 @@ fn retry_remote_import(app: &mut Headless) -> Result<(), String> {
         app.screen().input_field_text("label:名称")?,
         Some("下载重试")
     );
-    app.press("保存并检查")?;
+    app.press("下载并添加")?;
     app.wait_for("已下载并保存配置")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
     app.press("label:更多操作 下载重试")?;
@@ -194,7 +194,7 @@ fn user_agent_presets(app: &mut Headless) -> Result<(), String> {
     app.press("label:新增 User-Agent")?;
     app.type_text("label:预设名称", "测试请求标识")?;
     app.type_text("label:User-Agent", "First-Agent")?;
-    app.press("label:保存")?;
+    app.press("label:添加 User-Agent")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
     app.press("label:测试请求标识")?;
     app.press("label:编辑 User-Agent 测试请求标识")?;
@@ -205,7 +205,7 @@ fn user_agent_presets(app: &mut Headless) -> Result<(), String> {
     app.type_text("label:User-Agent", "")?;
     app.press_key("mod+a")?;
     app.type_text("label:User-Agent", "Second-Agent")?;
-    app.press("label:保存")?;
+    app.press("label:保存 User-Agent")?;
     app.wait_for_gone("role:dialog", Duration::from_secs(2))?;
     app.wait_for("Second-Agent")?;
     app.press("label:自动（FlClash v0.9.7）")?;
@@ -391,21 +391,21 @@ fn native_desktop() -> Result<(), String> {
     app.type_text("label:类型", "socks5")?;
     app.type_text("label:服务器", "node.invalid")?;
     app.type_text("label:端口", "1080")?;
-    app.press("保存条目")?;
+    app.press("保存节点")?;
     app.wait_for("1    Offline")?;
     app.press("role:dialog >> 代理组")?;
     app.wait_for("添加代理组")?;
     app.press("添加代理组")?;
     app.type_text("label:名称", "Group")?;
     app.type_text("label:代理组成员", "Offline")?;
-    app.press("保存条目")?;
+    app.press("保存代理组")?;
     app.wait_for("1    Group")?;
     app.press("role:dialog >> 规则")?;
     app.wait_for("1    MATCH,DIRECT")?;
     app.press("添加规则")?;
     app.type_text("label:匹配内容", "site.invalid")?;
     app.type_text("label:目标", "Group")?;
-    app.press("保存条目")?;
+    app.press("保存规则")?;
     app.wait_for("1    DOMAIN-SUFFIX,site.invalid,Group")?;
     app.wait_for("2    MATCH,DIRECT")?;
     app.press("返回")?;

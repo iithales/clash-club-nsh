@@ -93,20 +93,25 @@ pub(super) fn page(s: State) -> View {
             .child(when(
                 move || !s.config().is_some_and(|c| c.has_profile()),
                 move || {
-                    row()
+                    view()
                         .pt(px(12.))
                         .px(px(if s.themes.full_bleed() { 20. } else { 0. }))
                         .pb(px(if s.themes.full_bleed() { 12. } else { 0. }))
-                        .flex_wrap()
-                        .child(heading("添加第一份订阅"))
-                        .child(spacer())
-                        .child(primary_button("添加订阅", move || s.add(Kind::Profile)))
-                        .child(when(
-                            move || s.plugins.get().mesl_enabled,
-                            move || button("MESL 登录", move || s.add_mesl()),
-                        ))
-                        .child(button("从旧版导入", move || library::migrate(s)))
-                        .child(button("导入备份", move || library::restore(s)))
+                        .gap(px(4.))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .child(heading("添加第一份订阅"))
+                                .child(spacer())
+                                .child(primary_button("添加订阅", move || s.add(Kind::Profile)))
+                                .child(when(
+                                    move || s.plugins.get().mesl_enabled,
+                                    move || button("MESL 登录", move || s.add_mesl()),
+                                ))
+                                .child(button("从旧版导入", move || library::migrate(s)))
+                                .child(button("导入备份", move || library::restore(s))),
+                        )
+                        .child(secondary("导入后不会自动开启系统代理或虚拟网卡。"))
                 },
             ))
             .child(themes::overview(s));

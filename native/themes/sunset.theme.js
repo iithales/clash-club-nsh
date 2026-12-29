@@ -4,7 +4,7 @@ defineTheme({
   apiVersion: 1,
   id: 'example.sunset',
   name: '日落橘猫',
-  version: '1.5.1',
+  version: '1.6.0',
   author: 'Clash Party',
   fullBleed: true,
   dashboardScroll: false,
@@ -96,7 +96,7 @@ defineTheme({
               ui.when('running', traffic, ui.text('按时间、域名和进程查看历史用量', 'muted', 13))
             ],
             ['overrides', ui.preview('overrides')],
-            ['plugins', ui.text('右键节点探测与 cpx 机场插件', 'muted', 13)]
+            ['plugins', ui.text('节点探测、机场登录与定时筛选覆写', 'muted', 13)]
           ],
           [
             ['dns', ui.preview('dns')],
@@ -109,6 +109,10 @@ defineTheme({
             ['proxy', ui.preview('proxy')],
             ['tun', ui.preview('tun')],
             ['custom:preferences', ui.preview('navigation')]
+          ],
+          [
+            ['logs', ui.text('实时内核运行事件与排错记录', 'muted', 13)],
+            ['providers', ui.text('管理外部规则集、节点集与地理数据', 'muted', 13)]
           ]
         ]
         return rows.map((cards) =>

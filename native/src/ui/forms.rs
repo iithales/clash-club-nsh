@@ -9,7 +9,7 @@ use library::pick;
 pub(super) fn overlay(s: State, value: Panel) -> View {
     let local = matches!(value, Panel::Local(_));
     let (title, width, height) = match &value {
-        Panel::Confirm { title, .. } => (title.clone(), 500., 268.),
+        Panel::Confirm(spec) => (spec.title.clone(), 500., 268.),
         Panel::Services => ("服务状态".into(), 740., 716.),
         Panel::CustomServiceEditor(id) => (
             if id.is_some() {
@@ -31,10 +31,10 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
             740.,
             720.,
         ),
-        Panel::Provider(p) => (p.name.clone(), 590., 368.),
-        Panel::RuleTools => ("规则集工具".into(), 590., 350.),
+        Panel::Provider(p) => (p.name.clone(), 590., 380.),
+        Panel::RuleTools => ("规则集工具".into(), 590., 340.),
         Panel::Detail(title, ..) => (title.clone(), 720., 510.),
-        Panel::Purity(_) => ("节点纯净度".into(), 580., 390.),
+        Panel::Purity(_) => ("节点纯净度检测".into(), 580., 430.),
         Panel::PurityReport(_) => ("纯净度报告".into(), 600., 530.),
         Panel::NodePluginLoading {
             plugin_id,
@@ -53,14 +53,14 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
             if !res.services.is_empty() { 740. } else { 620. },
             if !res.services.is_empty() { 716. } else { 460. },
         ),
-        Panel::MeslLogin { .. } => ("MESL 登录更新".into(), 480., 360.),
+        Panel::MeslLogin { .. } => ("MESL 登录更新".into(), 480., 380.),
         Panel::ConnectionDetail(detail) => (detail.title.clone(), 720., 510.),
         Panel::ConnectionRule(..) => ("添加前置规则".into(), 580., 520.),
-        Panel::Rename(..) => ("重命名".into(), 470., 232.),
-        Panel::MeshField(_, field) => (field.title().into(), 510., 275.),
+        Panel::Rename(..) => ("重命名".into(), 470., 256.),
+        Panel::MeshField(_, field) => (field.title().into(), 510., 296.),
         Panel::MeshProxy(..) => ("前置代理".into(), 560., 590.),
-        Panel::WebDav => ("WebDAV 设置".into(), 620., 540.),
-        Panel::McpConnection => ("MCP 连接设置".into(), 500., 346.),
+        Panel::WebDav => ("WebDAV 设置".into(), 620., 560.),
+        Panel::McpConnection => ("MCP 连接设置".into(), 500., 356.),
         Panel::AppUpdate => ("软件更新".into(), 600., 520.),
         Panel::UwpLoopback => ("UWP 应用回环豁免".into(), 720., 640.),
         Panel::UserAgent(id) => (
@@ -71,7 +71,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
             }
             .into(),
             620.,
-            330.,
+            336.,
         ),
         Panel::Add(Kind::Profile, _) => ("添加订阅".into(), 580., 392.),
         Panel::Add(Kind::Override, _) => ("添加覆写".into(), 640., 436.),
@@ -82,7 +82,7 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
         Panel::Local(_) => ("本地订阅".into(), 920., 790.),
         Panel::Aggregate(_) => ("订阅聚合".into(), 980., 780.),
     };
-    let confirm = matches!(value, Panel::Confirm { .. });
+    let confirm = matches!(value, Panel::Confirm(..));
     let role = if confirm {
         AccessibilityRole::AlertDialog
     } else {
@@ -108,7 +108,20 @@ pub(super) fn overlay(s: State, value: Panel) -> View {
     }
     let adding = matches!(value, Panel::Add(..));
     let app_update = matches!(value, Panel::AppUpdate);
-    let framed_modal = adding || app_update;
+    let framed_modal = matches!(
+        value,
+        Panel::Add(..)
+            | Panel::AppUpdate
+            | Panel::Rename(..)
+            | Panel::WebDav
+            | Panel::Provider(..)
+            | Panel::RuleTools
+            | Panel::Purity(..)
+            | Panel::MeslLogin { .. }
+            | Panel::UserAgent(..)
+            | Panel::MeshField(..)
+            | Panel::McpConnection
+    );
     let preferred_height = signal(height);
     let current_height = move || {
         let mut preferred = if adding {
@@ -216,6 +229,85 @@ pub(super) fn back(title: impl Into<String>, go_back: impl Fn() + 'static) -> Vi
         )
         .child(divider())
         .child(heading(title.into()).text_size(px(18.)).flex_1().truncate())
+}
+
+pub(super) fn framed_dialog(
+    s: State,
+    title: impl Into<String>,
+    hint: impl IntoReactive<SharedString>,
+    action: impl IntoElement,
+    body: impl IntoElement,
+) -> View {
+    framed_dialog_with_close(s, title, hint, action, body, "取消", move || s.close())
+}
+
+pub(super) fn framed_dialog_with_close(
+    s: State,
+    title: impl Into<String>,
+    hint: impl IntoReactive<SharedString>,
+    action: impl IntoElement,
+    body: impl IntoElement,
+    cancel_label: &'static str,
+    on_close: impl Fn() + Copy + 'static,
+) -> View {
+    let header = row()
+        .px(px(20.))
+        .py(px(14.))
+        .border_b_1()
+        .border_color(border())
+        .flex_shrink_0()
+        .child(
+            heading(title.into())
+                .text_size(px(16.5))
+                .flex_1()
+                .truncate(),
+        )
+        .child(
+            icon_button("关闭弹窗", CLOSE_ICON, muted(), on_close)
+                .size(px(30.))
+                .rounded(px(8.)),
+        );
+    let footer = row()
+        .px(px(20.))
+        .py(px(13.))
+        .gap(px(10.))
+        .border_t_1()
+        .border_color(border())
+        .flex_shrink_0()
+        .child(
+            secondary(hint)
+                .text_size(px(12.))
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        )
+        .child(
+            row()
+                .gap(px(8.))
+                .flex_shrink_0()
+                .child(button(cancel_label, on_close))
+                .child(action),
+        );
+    view()
+        .flex_1()
+        .min_h(px(0.))
+        .child(header)
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .px(px(20.))
+                .py(px(16.))
+                .disabled(move || s.saving())
+                .child(body),
+        )
+        .child(when(
+            move || {
+                s.feedback.form_notice.with(Option::is_some) || s.approval.with(Option::is_some)
+            },
+            move || view().px(px(20.)).pb(px(10.)).child(feedback_bar(s)),
+        ))
+        .child(footer)
 }
 
 pub(super) fn content(
@@ -410,86 +502,57 @@ fn panel(s: State, panel: Panel, preferred_height: Signal<f32>) -> View {
             )
         }
         Panel::Source(kind, id) => source(s, kind, id),
-        Panel::Rename(kind, id) => content(
-            s,
-            "重命名",
-            submit(s, "保存", move || {
-                s.change(Change::Rename(kind, id.clone(), s.name.get_untracked()))
-            }),
-            card().child(secondary("名称")).child(text_field(
-                "名称",
-                "请输入名称",
-                s.name,
-                false,
-                true,
-            )),
-        ),
-        Panel::Confirm {
-            title,
-            message,
-            action,
-        } => {
-            let verb = match &action {
-                #[cfg(target_os = "macos")]
-                Action::InstallAppUpdate(_) => "打开安装器并退出",
-                #[cfg(not(target_os = "macos"))]
-                Action::InstallAppUpdate(_) => "确认安装并重启",
-                Action::SaveThemes(_) => "移除主题",
-                Action::Close(_) => "关闭所有连接",
-                Action::Restore => "恢复并替换配置",
-                Action::Upload => "覆盖远程备份",
-                Action::Import(_) => "导入并替换配置",
-                Action::Change(Change::Settings(p)) if p["mcpAutoApprove"] == true => {
-                    "允许免确认写入"
-                }
-                Action::Change(Change::Settings(_)) => "允许本机操作",
-                Action::Change(Change::Remove(kind, _)) => {
-                    if *kind == Kind::Profile
-                        && s.config()
-                            .is_some_and(|c| c.items(Kind::Profile).len() <= 1)
-                    {
-                        "删除并停止内核"
-                    } else {
-                        "删除并切换订阅"
-                    }
-                }
-                Action::Tun(true) => {
-                    if cfg!(target_os = "windows") {
-                        "以管理员身份重启"
-                    } else {
-                        "授予权限并开启"
-                    }
-                }
-                _ => "继续",
+        Panel::Rename(kind, id) => {
+            let hint = if kind == Kind::Profile {
+                "仅修改显示名称，不改变订阅来源与规则绑定"
+            } else {
+                "仅修改显示名称，不影响现有覆写绑定"
             };
-            let destructive_action = matches!(
-                action,
-                Action::Close(_)
-                    | Action::SaveThemes(_)
-                    | Action::Import(_)
-                    | Action::Upload
-                    | Action::Restore
-                    | Action::Change(Change::Remove(..))
-            );
+            let title = if kind == Kind::Profile {
+                "重命名订阅"
+            } else {
+                "重命名覆写"
+            };
+            framed_dialog(
+                s,
+                title,
+                move || {
+                    if s.saving() {
+                        "正在重命名…".to_owned()
+                    } else {
+                        hint.to_owned()
+                    }
+                },
+                submit(s, "重命名", move || {
+                    s.change(Change::Rename(kind, id.clone(), s.name.get_untracked()))
+                }),
+                view()
+                    .gap(px(8.))
+                    .child(secondary("名称"))
+                    .child(text_field("名称", "请输入新名称", s.name, false, true)),
+            )
+        }
+        Panel::Confirm(spec) => {
+            let action = spec.action;
             let confirm = move || {
                 s.close();
                 s.send(action.clone())
             };
-            let button = if destructive_action {
-                destructive(verb, confirm)
-            } else {
-                primary_button(verb, confirm)
+            let confirm_btn = match spec.tone {
+                state::ConfirmTone::Destructive => destructive(spec.confirm_label, confirm),
+                state::ConfirmTone::Primary => primary_button(spec.confirm_label, confirm),
             };
             view()
                 .flex_1()
                 .gap_3()
-                .child(heading(title).text_size(px(17.)).truncate())
-                .child(scroll().fade_edges().flex_1().child(label(message)))
+                .child(heading(spec.title).text_size(px(17.)).truncate())
+                .child(scroll().fade_edges().flex_1().child(label(spec.message)))
                 .child(
                     row()
                         .justify_end()
-                        .child(super::button("返回", move || s.close()))
-                        .child(button),
+                        .gap(px(8.))
+                        .child(super::button(spec.cancel_label, move || s.close()))
+                        .child(confirm_btn),
                 )
         }
         Panel::Detail(title, text) => detail(s, title, text, view()),
@@ -1595,12 +1658,13 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, preferred_height: Signal<f32
             return s.feedback.progress().unwrap_or("正在保存…").to_owned();
         }
         match mode.get() {
-            AddMode::Remote => "保存时下载并校验配置".into(),
-            AddMode::Local => {
-                if profile {
-                    "支持 YAML、分享链接、Base64 与 age 加密".into()
+            AddMode::Remote | AddMode::Local => {
+                if !profile {
+                    "保存时校验语法，可在覆写列表启用".into()
+                } else if !s.has_profile() {
+                    "添加后自动选中，不会自动开启系统代理或虚拟网卡".into()
                 } else {
-                    "保存时校验覆写语法".into()
+                    "添加后保留当前正在使用的订阅".into()
                 }
             }
             AddMode::Mesl => "仅保存会话凭据，不保存明文密码".into(),
@@ -1614,7 +1678,24 @@ fn add(s: State, kind: Kind, initial_mode: AddMode, preferred_height: Signal<f32
     let action_btn = dynamic(move || {
         let save_btn = save.clone();
         let title = match mode.get() {
-            AddMode::Remote | AddMode::Local => "保存并检查",
+            AddMode::Remote => {
+                if s.saving() {
+                    "下载中…"
+                } else if profile {
+                    "下载并添加"
+                } else {
+                    "下载并添加覆写"
+                }
+            }
+            AddMode::Local => {
+                if s.saving() {
+                    "保存中…"
+                } else if profile {
+                    "保存并添加"
+                } else {
+                    "保存覆写"
+                }
+            }
             AddMode::Mesl => {
                 let verifying = s
                     .mesl_challenge
@@ -1832,13 +1913,41 @@ fn webdav(s: State) -> View {
     let user = field_value("webdavUsername");
     let password = field_value("webdavPassword");
     let passphrase = field_value("webdavPassphrase");
-    content(s,"WebDAV 设置",submit(s,"保存",move||s.change(Change::Settings(json!({
-        "webdavUrl":url.get_untracked(),"webdavDir":dir.get_untracked(),"webdavUsername":user.get_untracked(),"webdavPassword":password.get_untracked(),"webdavPassphrase":passphrase.get_untracked()
-    })))),scrolled(stack().child(card()
-        .child(field("服务器","https://…",url,false)).child(field("备份目录","clash-party",dir,false))
-        .child(field("用户名","用户名",user,false)).child(field("密码","应用专用密码",password,true))
-        .child(field("备份加密口令（可选）","留空则不加密，填写后上传时使用 age 加密",passphrase,true))
-        .child(secondary("连接信息和加密口令仅保存在本机私有配置目录，不会写入备份文件。填写加密口令后，上传到 WebDAV 的备份会先经 age 加密。")))))
+    framed_dialog(
+        s,
+        "WebDAV 设置",
+        move || {
+            if s.saving() {
+                "正在保存…".to_owned()
+            } else {
+                "凭据与口令仅存本机，不写入备份文件".to_owned()
+            }
+        },
+        submit(s, "保存 WebDAV 设置", move || {
+            s.change(Change::Settings(json!({
+                "webdavUrl": url.get_untracked(),
+                "webdavDir": dir.get_untracked(),
+                "webdavUsername": user.get_untracked(),
+                "webdavPassword": password.get_untracked(),
+                "webdavPassphrase": passphrase.get_untracked()
+            })))
+        }),
+        scrolled(
+            view()
+                .gap(px(12.))
+                .pb(px(4.))
+                .child(field("服务器", "https://…", url, false))
+                .child(field("备份目录", "clash-party", dir, false))
+                .child(field("用户名", "用户名", user, false))
+                .child(field("密码", "应用专用密码", password, true))
+                .child(field(
+                    "备份加密口令（可选）",
+                    "留空则明文上传；填写后上传时使用 age 加密",
+                    passphrase,
+                    true,
+                )),
+        ),
+    )
 }
 
 fn revealable_url_field(s: State, value: Signal<String>, auto_focus: bool) -> View {

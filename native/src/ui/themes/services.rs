@@ -585,7 +585,7 @@ fn with_risk(line: View, risk: Option<Risk>) -> View {
             .py(px(2.))
             .bg(bg)
             .child(
-                label(text)
+                label(format!("风险 {text}"))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(|| scaled(0.0115, 11., 16.))
                     .text_color(bg.readable_text()),
@@ -593,9 +593,9 @@ fn with_risk(line: View, risk: Option<Risk>) -> View {
     )
 }
 
-fn exit_info(s: State) -> (String, Option<String>, Option<Risk>) {
+fn exit_info(s: State) -> (String, Option<String>, Option<Risk>, bool) {
     if let Some(reason) = s.probe_unavailable() {
-        return (reason.to_owned(), None, None);
+        return (reason.to_owned(), None, None, false);
     }
     s.probes.with(|v| {
         if let Some(r) = v.get(&ServiceId::EXIT) {
@@ -604,59 +604,96 @@ fn exit_info(s: State) -> (String, Option<String>, Option<Risk>) {
                     Some(kind) => format!("{} · {ip}", network_name(kind)),
                     None => ip.to_string(),
                 };
-                return (v.exit_location(r), Some(detail), r.risk);
+                return (v.exit_location(r), Some(detail), r.risk, false);
             }
-            return ("出口查询失败".into(), None, None);
+            return ("出口查询失败".into(), None, None, true);
         }
         let status = if v.pending.contains(&ServiceId::EXIT) {
             "正在查询出口…"
         } else {
             "等待检测"
         };
-        (status.into(), None, None)
+        (status.into(), None, None, false)
     })
 }
 
 pub(super) fn exit(s: State) -> View {
     let info = computed(move || exit_info(s));
-    control("查看全部节点", move || s.goto(Page::Proxies))
+    row()
         .h(|| scaled(0.045, 46., 66.))
-        .flex_row()
-        .items_center()
-        .pr(px(12.))
-        .gap(px(12.))
-        .hover(move |v| {
-            let fill = if s.themes.window_backdrop().is_some() {
-                tint().map(|c| c.alpha(0.14))
-            } else {
-                surface().map(|c| c.alpha(0.56))
-            };
-            v.bg(fill)
-        })
+        .gap(px(4.))
         .child(
-            view()
-                .min_w(px(0.))
+            control("查看全部节点", move || s.goto(Page::Proxies))
                 .flex_1()
-                .gap(px(4.))
-                .child(dynamic_view(move || {
-                    let (name, _, risk) = info.get();
-                    let location =
-                        regional_label(move || name.clone(), || scaled(0.0145, 14., 22.), heading);
-                    with_risk(row().child(location.flex_shrink(1.)), risk)
-                }))
+                .min_w(px(0.))
+                .h_full()
+                .flex_row()
+                .items_center()
+                .pr(px(12.))
+                .gap(px(12.))
+                .hover(move |v| {
+                    let fill = if s.themes.window_backdrop().is_some() {
+                        tint().map(|c| c.alpha(0.14))
+                    } else {
+                        surface().map(|c| c.alpha(0.56))
+                    };
+                    v.bg(fill)
+                })
                 .child(
-                    secondary(move || {
-                        info.with(|v| v.1.as_deref().unwrap_or("查看代理组").to_owned())
-                    })
-                    .text_size(|| scaled(0.012, 12., 18.))
-                    .truncate(),
+                    view()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .gap(px(4.))
+                        .child(dynamic_view(move || {
+                            let (name, _, risk, _) = info.get();
+                            let location = regional_label(
+                                move || name.clone(),
+                                || scaled(0.0145, 14., 22.),
+                                heading,
+                            );
+                            with_risk(row().child(location.flex_shrink(1.)), risk)
+                        }))
+                        .child(
+                            secondary(move || {
+                                info.with(|v| {
+                                    v.1.as_deref()
+                                        .unwrap_or(if !s.running() {
+                                            "查看订阅节点"
+                                        } else if v.3 {
+                                            "可重试检测或切换节点"
+                                        } else {
+                                            "点击切换节点"
+                                        })
+                                        .to_owned()
+                                })
+                            })
+                            .text_size(|| scaled(0.012, 12., 18.))
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    icon("M4 7h16l-4-4M20 17H4l4 4", 20., ink())
+                        .test_id("exit-switch-icon")
+                        .flex_shrink_0(),
                 ),
         )
-        .child(
-            icon("M4 7h16l-4-4M20 17H4l4 4", 20., ink())
-                .test_id("exit-switch-icon")
-                .flex_shrink_0(),
-        )
+        .child(when(
+            move || info.with(|v| v.3),
+            move || {
+                icon_button("重试出口检测", REFRESH_ICON, accent(), move || {
+                    s.check_services(true)
+                })
+                .disabled(move || cannot_refresh(s))
+                .hover(move |v| {
+                    let fill = if s.themes.window_backdrop().is_some() {
+                        tint().map(|c| c.alpha(0.14))
+                    } else {
+                        surface().map(|c| c.alpha(0.56))
+                    };
+                    v.bg(fill)
+                })
+            },
+        ))
 }
 
 fn custom_badge() -> View {
@@ -977,6 +1014,7 @@ pub(super) fn card(s: State, layout: &ServiceLayout) -> View {
     if layout.show_header.unwrap_or(true) {
         let heading_text = layout.title.as_deref().unwrap_or("服务状态").to_owned();
         let hover_alpha = layout.hover_alpha;
+        let visible_count = layout.visible_count();
         block = block.child(
             row()
                 .gap(px(6.))
@@ -986,6 +1024,9 @@ pub(super) fn card(s: State, layout: &ServiceLayout) -> View {
                     icon_button("重新检测服务", REFRESH_ICON, muted(), move || {
                         s.check_services(true)
                     })
+                    .accessibility_description(format!(
+                        "重新检测概览中的 {visible_count} 项服务与出口"
+                    ))
                     .disabled(move || cannot_refresh(s)),
                 )
                 .child(
@@ -1151,11 +1192,11 @@ pub(in crate::ui) fn service_panel(s: State) -> View {
     let layout = computed(move || dashboard::probe_layout(s).services.unwrap_or_default());
     let order = computed(move || layout.with(|layout| service_order(s, layout)));
     let count = move || layout.with(ServiceLayout::visible_count);
-    forms::content(
-        s,
-        "服务状态",
-        dynamic(move || match tab.get() {
-            1 => row()
+    dynamic_view(move || match tab.get() {
+        1 => forms::content_with_back(
+            s,
+            "排序与展示",
+            row()
                 .gap(px(8.))
                 .child(
                     button("恢复默认顺序", move || {
@@ -1166,7 +1207,26 @@ pub(in crate::ui) fn service_panel(s: State) -> View {
                     }),
                 )
                 .child(primary_button("完成", move || tab.set(0)).disabled(move || pending(s))),
-            2 => row()
+            view()
+                .flex_1()
+                .min_h(px(0.))
+                .gap(px(10.))
+                .child(secondary(move || {
+                    format!(
+                        "前 {} 项显示在概览，调整立即生效。移入的服务排在首位，其余依次后移。",
+                        count()
+                    )
+                }))
+                .child(
+                    scrolled(dynamic_view(move || service_editor(s, order, count())))
+                        .disabled(move || pending(s)),
+                ),
+            move || tab.set(0),
+        ),
+        2 => forms::content_with_back(
+            s,
+            "自定义服务",
+            row()
                 .gap(px(8.))
                 .child(primary_button("新增服务", move || {
                     s.custom_service_test.set(None);
@@ -1176,7 +1236,16 @@ pub(in crate::ui) fn service_panel(s: State) -> View {
                     tab.set(0);
                     s.check_services(false);
                 })),
-            _ => row()
+            custom_services::list_view(s),
+            move || {
+                tab.set(0);
+                s.check_services(false);
+            },
+        ),
+        _ => forms::content(
+            s,
+            "服务状态",
+            row()
                 .gap(px(8.))
                 .child(button("自定义服务", move || tab.set(2)))
                 .child(button("排序与展示", move || tab.set(1)))
@@ -1184,26 +1253,11 @@ pub(in crate::ui) fn service_panel(s: State) -> View {
                     button("重新检测全部", move || s.check_services(true))
                         .disabled(move || cannot_refresh(s)),
                 ),
-        }),
-        dynamic(move || match tab.get() {
-            1 => view()
-                .flex_1()
-                .min_h(px(0.))
-                .gap(px(10.))
-                .child(secondary(move || {
-                    format!(
-                        "前 {} 项显示在概览。移入的服务排在首位，其他服务依次后移。",
-                        count()
-                    )
-                }))
-                .child(
-                    scrolled(dynamic_view(move || service_editor(s, order, count())))
-                        .disabled(move || pending(s)),
-                ),
-            2 => custom_services::list_view(s),
-            _ => untracked(|| service_details(s, order)),
-        }),
-    )
+            untracked(|| service_details(s, order)),
+        ),
+    })
+    .flex_1()
+    .min_h(px(0.))
 }
 
 fn service_details(s: State, order: Memo<Vec<ServiceId>>) -> View {
@@ -1212,7 +1266,7 @@ fn service_details(s: State, order: Memo<Vec<ServiceId>>) -> View {
         .min_h(px(0.))
         .gap(px(10.))
         .child(dynamic_view(move || {
-            let (name, detail, risk) = exit_info(s);
+            let (name, detail, risk, _) = exit_info(s);
             let text = if let Some(detail) = detail {
                 format!(
                     "出口 IP   {} · {detail}",

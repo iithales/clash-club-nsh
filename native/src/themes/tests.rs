@@ -3,10 +3,23 @@ use super::*;
 const TIDE: &str = include_str!("../../themes/tidal.theme.js");
 const SUNSET_SERVICES: &str = "ui.slot('services', { limit: 4 })";
 
-fn sunset_150() -> String {
+fn sunset_151() -> String {
     Example::Sunset
         .source()
         .replace("\r\n", "\n")
+        .replace("'1.6.0'", "'1.5.1'")
+        .replace(
+            "            ['plugins', ui.text('节点探测、机场登录与定时筛选覆写', 'muted', 13)]\n",
+            "            ['plugins', ui.text('右键节点探测与 cpx 机场插件', 'muted', 13)]\n",
+        )
+        .replace(
+            "          ],\n          [\n            ['logs', ui.text('实时内核运行事件与排错记录', 'muted', 13)],\n            ['providers', ui.text('管理外部规则集、节点集与地理数据', 'muted', 13)]\n          ]",
+            "          ]",
+        )
+}
+
+fn sunset_150() -> String {
+    sunset_151()
         .replace("'1.5.1'", "'1.5.0'")
         .replace(
             "            ['overrides', ui.preview('overrides')],\n            ['plugins', ui.text('右键节点探测与 cpx 机场插件', 'muted', 13)]\n",
@@ -397,6 +410,9 @@ fn only_unmodified_sunset_gets_the_new_pages() -> Result<()> {
     let tidal = compiler::compile(TIDE)?;
     assert!(has_logs(&tidal.shell.as_ref().unwrap().wide));
     let base = Store::default().select(&tidal);
+    let before_more = compiler::compile(&sunset_151())?;
+    base.select(&before_more).save(dir.path())?;
+    assert_eq!(Store::load(dir.path())?, base.select(&current));
     let before_plugins = compiler::compile(&sunset_150())?;
     base.select(&before_plugins).save(dir.path())?;
     assert_eq!(Store::load(dir.path())?, base.select(&current));

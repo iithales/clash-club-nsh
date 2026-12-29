@@ -43,6 +43,22 @@ pub(super) enum AddMode {
     Mesl,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfirmTone {
+    Primary,
+    Destructive,
+}
+
+#[derive(Clone)]
+pub(super) struct ConfirmSpec {
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub cancel_label: &'static str,
+    pub tone: ConfirmTone,
+    pub action: Action,
+}
+
 #[derive(Clone)]
 pub(super) enum Panel {
     Add(Kind, AddMode),
@@ -53,11 +69,7 @@ pub(super) enum Panel {
     Source(Kind, String),
     WireGuard,
     Local(Arc<crate::config::local::List>),
-    Confirm {
-        title: String,
-        message: String,
-        action: Action,
-    },
+    Confirm(ConfirmSpec),
     Detail(String, String),
     Purity(Option<String>),
     PurityReport(String),
@@ -469,7 +481,9 @@ impl State {
                     feedback::Intent::Download | feedback::Intent::QuickDownload => {
                         self.error("上次添加的配置仍在下载，请等下载完成后再保存。".into())
                     }
-                    feedback::Intent::Save => self.error("上次修改仍在保存，请稍后重试。".into()),
+                    feedback::Intent::Save(_) => {
+                        self.error("上次修改仍在保存，请稍后重试。".into())
+                    }
                     _ => {}
                 }
                 return;
@@ -567,12 +581,37 @@ impl State {
             self.change(Change::Set(json!({"mode":mode})))
         }
     }
-    pub fn confirm(self, title: impl Into<String>, message: impl Into<String>, action: Action) {
-        self.panel.set(Some(Panel::Confirm {
+    pub fn confirm_action(
+        self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm_label: impl Into<String>,
+        action: Action,
+    ) {
+        self.panel.set(Some(Panel::Confirm(ConfirmSpec {
             title: title.into(),
             message: message.into(),
+            confirm_label: confirm_label.into(),
+            cancel_label: "取消",
+            tone: ConfirmTone::Primary,
             action,
-        }));
+        })));
+    }
+    pub fn confirm_destructive(
+        self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm_label: impl Into<String>,
+        action: Action,
+    ) {
+        self.panel.set(Some(Panel::Confirm(ConfirmSpec {
+            title: title.into(),
+            message: message.into(),
+            confirm_label: confirm_label.into(),
+            cancel_label: "取消",
+            tone: ConfirmTone::Destructive,
+            action,
+        })));
     }
     pub fn reset_preview(self) {
         self.preview_serial.update(|v| *v = v.wrapping_add(1));

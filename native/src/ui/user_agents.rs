@@ -120,22 +120,30 @@ pub(super) fn editor(s: State, id: Option<String>) -> View {
         .and_then(|id| user_agent::preset(&config.app, id));
     let name = signal(entry.map_or("", |entry| string(entry, "name")).to_owned());
     let value = signal(entry.map_or("", |entry| string(entry, "value")).to_owned());
-    let title = if id.is_some() {
-        "编辑 User-Agent"
+    let (title, verb) = if id.is_some() {
+        ("编辑 User-Agent", "保存 User-Agent")
     } else {
-        "新增 User-Agent"
+        ("新增 User-Agent", "添加 User-Agent")
     };
-    forms::content(
+    forms::framed_dialog(
         s,
         title,
-        forms::submit(s, "保存", move || {
+        move || {
+            if s.saving() {
+                "正在保存…".to_owned()
+            } else {
+                "保存后可在订阅来源设置中直接选用".to_owned()
+            }
+        },
+        forms::submit(s, verb, move || {
             s.change(Change::UserAgentPreset {
                 id: id.clone(),
                 name: name.get_untracked(),
                 value: value.get_untracked(),
             })
         }),
-        card()
+        view()
+            .gap(px(12.))
             .child(field("预设名称", "例如供应商名称", name, false))
             .child(field("User-Agent", "例如 Mihomo", value, false)),
     )

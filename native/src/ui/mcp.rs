@@ -139,9 +139,10 @@ fn access(s: State) -> View {
         if writes() {
             s.change(action)
         } else {
-            s.confirm(
+            s.confirm_action(
                 "允许 MCP 编辑和操作",
                 "持有令牌的本机客户端可请求修改配置和操作内核。默认每次都需本机确认。",
+                "允许 MCP 写入",
                 Action::Change(action),
             )
         }
@@ -151,9 +152,10 @@ fn access(s: State) -> View {
         if auto() {
             s.send(action)
         } else {
-            s.confirm(
+            s.confirm_destructive(
                 "允许免确认写入",
-                "持有令牌的客户端可直接编辑配置、重载或重启内核。",
+                "持有令牌的本机客户端可直接编辑配置、重载或重启内核，不再逐次弹窗确认。",
+                "允许免确认写入",
                 action,
             )
         }
@@ -198,23 +200,28 @@ pub(super) fn editor(s: State) -> View {
     let port = signal(port(&c.app));
     let token = signal(string(&c.app, "mcpToken").to_owned());
     let save = if c.app["mcpEnabled"] == true {
-        "保存"
+        "保存连接设置"
     } else {
         "保存并启用"
     };
-    forms::content(
+    forms::framed_dialog(
         s,
         "MCP 连接设置",
+        move || {
+            if s.saving() {
+                "正在保存…".to_owned()
+            } else {
+                "更换令牌后需更新客户端配置并重新授权写入".to_owned()
+            }
+        },
         forms::submit(s, save, move || {
             enable_service(s, &port.get_untracked(), token.get_untracked())
         }),
         scrolled(
-            card()
+            view()
+                .gap(px(12.))
                 .child(field("MCP 端口", "28765", port, false))
-                .child(field("访问令牌", "留空自动生成", token, true))
-                .child(secondary(
-                    "令牌留空时自动生成。更换令牌后，需更新客户端配置并重新授权写入。",
-                )),
+                .child(field("访问令牌", "留空自动生成", token, true)),
         ),
     )
 }

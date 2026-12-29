@@ -128,7 +128,15 @@ pub(super) fn backup(s: State) {
 }
 
 pub(super) fn import(s: State, path: PathBuf) {
-    s.confirm("导入备份或旧版配置",format!("将导入选定的订阅、覆写和规则。仅导入已保存的 YAML 配置，旧版内置服务的订阅将保留为本地快照。替换前会自动备份。不会改动源文件。请确认信任其中的 JavaScript 脚本。\n\n{}",path.display()),Action::Import(path));
+    s.confirm_destructive(
+        "导入并替换当前配置",
+        format!(
+            "将替换订阅、覆写和规则，源文件不会改动；旧版内置服务的订阅将保留为本地快照。\n替换前会自动备份至数据目录的 backups/ 文件夹；恢复后将关闭系统代理、虚拟网卡、允许局域网、MCP 与开机自启，保留本机 Tailscale、MITM 与 WebDAV 凭据。\n请确认信任其中的 JavaScript 脚本。\n\n{}",
+            path.display()
+        ),
+        "导入并替换",
+        Action::Import(path),
+    );
 }
 
 fn profile_meta_parts(item: &Value) -> Vec<String> {
@@ -540,17 +548,19 @@ fn more_menu(
                 let action = Action::Change(Change::Remove(kind, id.clone()));
                 if active && s.running() {
                     if let Some(next) = &replacement {
-                        s.confirm(
+                        s.confirm_destructive(
                             format!("删除「{name}」"),
                             format!(
-                                "内核正在使用这份订阅。删除后会立即改用「{next}」，现有连接可能中断。"
+                                "内核正在使用这份订阅。删除后会立即改用「{next}」，现有连接可能中断。下次修改配置或退出前可撤销。"
                             ),
+                            "删除并切换订阅",
                             action,
                         );
                     } else {
-                        s.confirm(
+                        s.confirm_destructive(
                             format!("删除「{name}」"),
-                            "这是最后一份订阅。删除后会停止内核并释放代理，现有连接会中断。",
+                            "这是最后一份订阅。删除后会停止内核并释放代理，现有连接会中断。下次修改配置或退出前可撤销。",
+                            "删除并停止内核",
                             action,
                         );
                     }
@@ -1517,7 +1527,7 @@ pub(super) fn library(s: State, kind: Kind) -> View {
                             .gap(px(8.))
                             .child(toolbar.flex_shrink_0())
                             .child(
-                                control("粘贴", move || paste_subscription(s))
+                                control("从剪贴板导入订阅", move || paste_subscription(s))
                                     .size(px(35.))
                                     .flex_shrink_0()
                                     .items_center()
@@ -1567,7 +1577,7 @@ pub(super) fn library(s: State, kind: Kind) -> View {
                                     if s.running() {
                                         "导入前请先停止内核。运行期间仍可导出备份。"
                                     } else {
-                                        "导入会替换当前配置，替换前会自动备份。"
+                                        "导入会替换当前配置，替换前自动备份至 backups/ 目录。"
                                     }
                                 })),
                         )
