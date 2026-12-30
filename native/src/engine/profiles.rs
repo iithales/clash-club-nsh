@@ -90,7 +90,13 @@ fn deduplicate_proxy_names(nodes: &mut [Value]) {
 }
 
 impl Inspector {
-    async fn convert(&self, lines: &str) -> Result<(String, String)> {
+    pub(super) async fn decode_share_links(&self, lines: &str) -> Result<Vec<Value>> {
+        self.decode_share_links_with_skipped(lines)
+            .await
+            .map(|(nodes, _)| nodes)
+    }
+
+    async fn decode_share_links_with_skipped(&self, lines: &str) -> Result<(Vec<Value>, Skipped)> {
         let mut nodes = Vec::new();
         let mut pending: Vec<(usize, String)> = Vec::new();
         let mut skipped = Skipped::default();
@@ -113,9 +119,14 @@ impl Inspector {
         if !pending.is_empty() {
             self.decode(&pending, &mut nodes, &mut skipped).await?;
         }
+        deduplicate_proxy_names(&mut nodes);
+        Ok((nodes, skipped))
+    }
+
+    async fn convert(&self, lines: &str) -> Result<(String, String)> {
+        let (nodes, skipped) = self.decode_share_links_with_skipped(lines).await?;
         let decoded = nodes.len();
         ensure!(decoded > 0, "没有可导入的分享链接，已保留原配置");
-        deduplicate_proxy_names(&mut nodes);
         let names: Vec<_> = nodes.iter().map(|v| string(v, "name")).collect();
         ensure!(names.iter().all(|n| !n.is_empty()), "节点缺少名称");
         let mut group = "订阅节点".to_owned();

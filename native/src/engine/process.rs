@@ -59,16 +59,20 @@ impl Inspector {
 }
 
 impl CoreFiles {
-    pub fn locate(ws: &Workspace, assets: &Path, c: &Catalog) -> Result<Self> {
-        let binary = core::binary(assets)?;
-        let dir = if c.app["diffWorkDir"] == true && !c.current().is_empty() {
+    pub(crate) fn work_dir(ws: &Workspace, c: &Catalog, id: &str) -> Result<PathBuf> {
+        if c.app["diffWorkDir"] == true && !id.is_empty() && id != "default" {
             child(
                 &ws.root,
-                &format!("work/{}", crate::storage::checked_id(c.current())?),
-            )?
+                &format!("work/{}", crate::storage::checked_id(id)?),
+            )
         } else {
-            child(&ws.root, "work")?
-        };
+            child(&ws.root, "work")
+        }
+    }
+
+    pub fn locate(ws: &Workspace, assets: &Path, c: &Catalog) -> Result<Self> {
+        let binary = core::binary(assets)?;
+        let dir = Self::work_dir(ws, c, c.current())?;
         private_dir(&dir)?;
         for filename in ["country.mmdb", "geoip.metadb", "geosite.dat", "ASN.mmdb"] {
             let target = child(&dir, filename)?;

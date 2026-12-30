@@ -1712,7 +1712,9 @@ impl Service {
                     .catalog
                     .draft()
                     .compile_status_with_context(&self.ws, &self.compile_context())?;
-                let groups = Proxies::preview(&config)?;
+                let work_dir =
+                    CoreFiles::work_dir(&self.ws, &self.catalog, self.catalog.current()).ok();
+                let groups = Proxies::preview_in(&config, work_dir.as_deref())?;
                 self.emit(Event::Proxies(Arc::new(groups))).await;
             }
             return Ok(());

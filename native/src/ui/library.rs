@@ -973,9 +973,9 @@ fn profile_entry(s: State, c: &Catalog, position: usize, managed: &str) -> View 
 
     let target = id.clone();
     let highlight = id.clone();
+    let surface_id = id.clone();
     card()
         .key(id)
-        .relative()
         .role(AccessibilityRole::Button)
         .label(format!("预览订阅 {name}"))
         .focusable(true)
@@ -984,6 +984,18 @@ fn profile_entry(s: State, c: &Catalog, position: usize, managed: &str) -> View 
         .duration(transitions::RESPONSE)
         .p(px(14.))
         .gap(px(10.))
+        .bg(move || {
+            if s.preview.id.with(|v| v == &surface_id) {
+                let base = surface();
+                let warm = tint();
+                AdaptiveColor::new(
+                    warm.light.mix_oklab(base.light, 0.35),
+                    warm.dark.mix_oklab(base.dark, 0.35),
+                )
+            } else {
+                surface()
+            }
+        })
         .focus_visible(|v| v.outline(px(2.)).outline_color(accent()))
         .hover(|v| v.bg(hover()))
         .on_press(move || s.preview.id.set(target.clone()))
@@ -994,22 +1006,6 @@ fn profile_entry(s: State, c: &Catalog, position: usize, managed: &str) -> View 
                 border()
             }
         })
-        .child(when(selected, move || {
-            view()
-                .absolute()
-                .left(px(0.))
-                .top(px(11.))
-                .bottom(px(11.))
-                .w(px(3.))
-                .rounded(px(2.))
-                .bg(move || {
-                    if switching.get() == Some(true) {
-                        accent()
-                    } else {
-                        good()
-                    }
-                })
-        }))
         .child(
             row()
                 .gap(px(10.))

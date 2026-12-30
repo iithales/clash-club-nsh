@@ -205,6 +205,7 @@ pub(super) fn panel(s: State) -> View {
         }
         if let Some((id, _, revision, is_remote)) = selection.get() {
             let cached = p.loaded.get_untracked()
+                && !p.partial.get_untracked()
                 && p.loaded_id.get_untracked() == id
                 && p.revision.get_untracked() == revision;
             if p.id.get_untracked() != id {
@@ -444,7 +445,15 @@ pub(super) fn panel(s: State) -> View {
         ))
         .child(when(
             move || p.partial.get(),
-            || secondary("仅展示静态节点和可直接解析的内联节点，未加载外部或复杂改名节点集。"),
+            move || {
+                row()
+                    .gap(px(8.))
+                    .child(
+                        secondary("部分外部节点集未加载（远程集合尚未缓存或本地文件不可读）。")
+                            .flex_1(),
+                    )
+                    .child(button("重新加载", move || p.request(s, vec![])))
+            },
         ))
         .child(when(
             move || p.error.with(Option::is_some),
