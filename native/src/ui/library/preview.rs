@@ -471,13 +471,23 @@ pub(super) fn panel(s: State) -> View {
             list(
                 move || order.with(Vec::len),
                 move |at| {
-                    order
-                        .with_untracked(|v| v.get(at.index()).copied())
-                        .and_then(|i| p.nodes.with_untracked(|v| v.get(i).cloned()))
-                        .map_or_else(view, |n| node(s, n))
+                    let item = computed(move || {
+                        let idx = at.index();
+                        order
+                            .with(|v| v.get(idx).copied())
+                            .and_then(|i| p.nodes.with(|v| v.get(i).cloned()))
+                    });
+                    view().h(px(44.)).child(dynamic(move || {
+                        item.get().map_or_else(view, |n| node(s, n))
+                    }))
                 },
             )
-            .key_at(move |i| order.with(|v| v.get(i).copied()))
+            .key_at(move |i| {
+                (
+                    p.nodes.with(|v| Arc::as_ptr(v) as usize),
+                    order.with(|v| v.get(i).copied()),
+                )
+            })
             .estimated_item_size(px(44.))
             .flex_1()
             .empty(secondary(move || {

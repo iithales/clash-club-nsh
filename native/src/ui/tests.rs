@@ -3835,6 +3835,101 @@ fn inactive_subscription_preview_and_test_stay_separate_from_activation() -> Res
 }
 
 #[test]
+fn subscription_preview_nodes_sort_strictly_by_delay() -> Result<(), String> {
+    #[component]
+    fn PreviewSortFixture() -> impl IntoElement {
+        let s = sunset_state();
+        let (client, mut actions) = crate::engine::service::Client::capture();
+        s.client.replace(Some(client));
+        s.goto(Page::Profiles);
+        let handle = spawn(async move {
+            while let Some((action, _)) = actions.recv().await {
+                match action {
+                    Action::ProfileNodes(serial, _, names) if names.is_empty() => {
+                        let nodes = ["Node-A", "Node-B", "Node-C", "Node-D", "Node-E", "Node-F"]
+                            .into_iter()
+                            .map(|name| crate::engine::events::ProfileNode {
+                                name: name.into(),
+                                kind: "anytls".into(),
+                                udp: true,
+                            })
+                            .collect();
+                        s.receive(Event::ProfileNodes(serial, nodes, false));
+                    }
+                    Action::ProfileNodes(serial, _, _) => {
+                        // Deliver delays out-of-order so virtual-list cells must reorder
+                        // and recycle across multiple non-LCS permutations.
+                        for (name, ms) in [
+                            ("Node-B", 57),
+                            ("Node-A", 313),
+                            ("Node-C", 179),
+                            ("Node-E", 242),
+                            ("Node-D", 53),
+                            ("Node-F", 52),
+                        ] {
+                            s.receive(Event::ProfileDelay(serial, name.into(), ms));
+                        }
+                        s.receive(Event::ProfileDone(serial, None));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        cleanup(move || handle.cancel());
+        crate::window(s)
+    }
+
+    let mut app = fixture_on(
+        Root::of::<PreviewSortFixture>(),
+        nsh_core::platform::Os::MacOs,
+        1180.,
+        740.,
+    );
+    app.wait_for("Node-A")?;
+    app.press("测速全部 6 个")?;
+    app.wait_for("313 ms")?;
+    app.wait_for("52 ms")?;
+
+    let expected = [
+        ("Node-F", "52 ms"),
+        ("Node-D", "53 ms"),
+        ("Node-B", "57 ms"),
+        ("Node-C", "179 ms"),
+        ("Node-E", "242 ms"),
+        ("Node-A", "313 ms"),
+    ];
+    let mut prev_y = f32::NEG_INFINITY;
+    for (name, ms) in expected {
+        let name_y = app
+            .screen()
+            .layout(&format!("text:{name}"))?
+            .ok_or_else(|| format!("missing {name}"))?
+            .bounds
+            .origin
+            .y
+            .0;
+        let ms_y = app
+            .screen()
+            .layout(&format!("text:{ms}"))?
+            .ok_or_else(|| format!("missing {ms}"))?
+            .bounds
+            .origin
+            .y
+            .0;
+        assert!(
+            (name_y - ms_y).abs() < 12.,
+            "{name} ({name_y}) and {ms} ({ms_y}) should be on the same row"
+        );
+        assert!(
+            name_y > prev_y,
+            "{name} ({ms}) rendered at y={name_y}, expected strictly below prev_y={prev_y}"
+        );
+        prev_y = name_y;
+    }
+    Ok(())
+}
+
+#[test]
 fn proxy_delay_reorders_before_batch_finishes() -> Result<(), String> {
     #[component]
     fn DelayFixture() -> impl IntoElement {
